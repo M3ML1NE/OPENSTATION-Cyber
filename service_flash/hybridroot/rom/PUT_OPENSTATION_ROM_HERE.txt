@@ -1,0 +1,8 @@
+Положите сюда 4 файла образа OpenStation Max (из релиза Olegu621/OPENSTATION):
+  - vbmeta.img  (2 097 152 байт)
+  - logo.img    (2 252 608 байт)
+  - vendor.img  (536 870 912 байт)
+  - system.img  (1 551 892 480 байт)
+
+После этого сгенерируйте персональный misc/misc_openstation.img (scripts/make_misc.py)
+и запустите scripts/flash_worldcup.py.

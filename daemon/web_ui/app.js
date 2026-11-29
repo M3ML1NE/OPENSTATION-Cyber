@@ -173,7 +173,21 @@
       if ($("ringMinAuto")) lr.minAutoBrightness = parseInt($("ringMinAuto").value, 10);
       if ($("ringMaxAuto")) lr.maxAutoBrightness = parseInt($("ringMaxAuto").value, 10);
       if ($("ringSpeed")) lr.speed = parseInt($("ringSpeed").value, 10);
+      if ($("ringAutoBrightness")) lr.autoBrightness = $("ringAutoBrightness").checked;
       payload.ledRing = lr;
+    }
+
+    if ($("nightModeEnabled")) {
+      const nm = {
+        enabled: $("nightModeEnabled").checked,
+        disableRing: $("nightDisableRing") ? $("nightDisableRing").checked : true,
+        useLux: $("nightUseLux") ? $("nightUseLux").checked : true
+      };
+      if ($("nightStartTime")?.value) nm.startTime = $("nightStartTime").value;
+      if ($("nightEndTime")?.value) nm.endTime = $("nightEndTime").value;
+      if ($("nightScreenBri")) nm.screenBrightness = parseInt($("nightScreenBri").value, 10) || 18;
+      if ($("nightMaxVol")) nm.maxAssistantVolume = parseInt($("nightMaxVol").value, 10) || 28;
+      payload.nightMode = nm;
     }
 
     if ($("scrMode")) {
@@ -228,21 +242,27 @@
         wakePhrase: getWakePhrase(),
         voiceName: $("astVoice")?.value || "Aoede",
         systemPrompt: $("astPrompt")?.value || "",
+        omniroutePrompt: $("astPrompt")?.value || "",
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
-      const newGeminiKey = $("astApiKey")?.value.trim() || "";
-      if (newGeminiKey) ast.geminiApiKey = newGeminiKey;
       if ($("astMode")) ast.mode = $("astMode").value;
       if ($("astQuickCommands")) ast.quickCommands = $("astQuickCommands").checked;
-      ast.geminiModel = "gemini-3.8-live";
-      if ($("astModel")) $("astModel").value = "gemini-3.8-live";
-      if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
+      const newGemKey = $("astGeminiKey")?.value.trim() || "";
+      if (newGemKey) ast.geminiApiKey = newGemKey;
+      if ($("astGeminiModel")) ast.geminiModel = $("astGeminiModel").value.trim() || "gemini-3.8-live";
+      if ($("astPrompt")) ast.systemPrompt = $("astPrompt").value || "";
+      if ($("astOmniUrl")) ast.omnirouteUrl = $("astOmniUrl").value.trim();
+      const newOmniKey = $("astOmniKey")?.value.trim() || "";
+      if (newOmniKey) ast.omnirouteApiKey = newOmniKey;
+      if ($("astOmniModel")) ast.omnirouteModel = $("astOmniModel").value.trim();
+      if ($("astOmniMaxTokens")) ast.omnirouteMaxTokens = parseInt($("astOmniMaxTokens").value, 10) || 320;
+      if ($("astTtsHost")) ast.ttsHost = $("astTtsHost").value.trim();
+      if ($("astTtsPort")) ast.ttsPort = parseInt($("astTtsPort").value, 10) || 10200;
       if ($("astFollowUp")) ast.followUpSec = Number.isFinite(parseInt($("astFollowUp").value, 10)) ? parseInt($("astFollowUp").value, 10) : 4;
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
-      if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
       ast.memoryNotes = currentMemoryNotes;
       payload.assistant = ast;
@@ -267,15 +287,6 @@
       };
       const newMqttPassword = $("mqttPass")?.value || "";
       if (newMqttPassword) payload.mqtt.password = newMqttPassword;
-    }
-
-    if ($("otaAutoCheck") || $("otaSyncBootanim")) {
-      const ota = {};
-      if ($("otaAutoCheck")) ota.autoCheck = $("otaAutoCheck").checked;
-      if ($("otaSyncBootanim")) ota.syncBootanimation = $("otaSyncBootanim").checked;
-      if ($("otaRepo")) ota.repo = $("otaRepo").value.trim() || "Olegu621/OPENSTATION";
-      if ($("otaBranch")) ota.branch = $("otaBranch").value.trim() || "main";
-      payload.ota = ota;
     }
 
     if ($("wifiAdbEnabled")) {
@@ -756,8 +767,8 @@
       if (ast?.lastError) {
         ban.textContent = `Ошибка: ${ast.lastError}`;
         ban.className = "status-banner err";
-      } else if (cfgAst && !cfgAst.geminiApiKeySet && !cfgAst.geminiApiKey && cfgAst.mode === "gemini") {
-        ban.textContent = "Укажите Gemini API Key справа и нажмите «Применить и сохранить»";
+      } else if (cfgAst && cfgAst.mode === "omniroute" && !cfgAst.omnirouteUrl) {
+        ban.textContent = "Укажите Omniroute URL справа и нажмите «Применить и сохранить»";
         ban.className = "status-banner warn";
       } else if (ast?.active) {
         ban.textContent = `${cleanName}: ${stRu}`;
@@ -951,6 +962,24 @@
         if ($("lblBrightness")) $("lblBrightness").textContent = $("ringBrightness").value;
       }
       if ($("ringAutoBrightness")) $("ringAutoBrightness").checked = !!cfg.ledRing.autoBrightness;
+      if (cfg.nightMode) {
+        if ($("nightModeEnabled")) $("nightModeEnabled").checked = !!cfg.nightMode.enabled;
+        if ($("nightModeSettings")) $("nightModeSettings").hidden = !cfg.nightMode.enabled;
+        if ($("nightDisableRing")) $("nightDisableRing").checked = cfg.nightMode.disableRing !== false;
+        if ($("nightUseLux")) $("nightUseLux").checked = cfg.nightMode.useLux !== false;
+        if ($("nightStartTime") && document.activeElement !== $("nightStartTime")) {
+          $("nightStartTime").value = cfg.nightMode.startTime || "23:00";
+        }
+        if ($("nightEndTime") && document.activeElement !== $("nightEndTime")) {
+          $("nightEndTime").value = cfg.nightMode.endTime || "07:00";
+        }
+        if ($("nightScreenBri") && document.activeElement !== $("nightScreenBri")) {
+          $("nightScreenBri").value = cfg.nightMode.screenBrightness ?? 18;
+        }
+        if ($("nightMaxVol") && document.activeElement !== $("nightMaxVol")) {
+          $("nightMaxVol").value = cfg.nightMode.maxAssistantVolume ?? 28;
+        }
+      }
       if ($("ringMinAuto")) {
         $("ringMinAuto").value = cfg.ledRing.minAutoBrightness ?? 18;
         if ($("lblMinAuto")) $("lblMinAuto").textContent = $("ringMinAuto").value;
@@ -1036,24 +1065,48 @@
         if ($("astName") && document.activeElement !== $("astName")) {
           $("astName").value = cfg.assistant.name || "Алиса";
         }
-        if ($("astMode")) $("astMode").value = cfg.assistant.mode || "gemini";
+        if ($("astMode")) $("astMode").value = cfg.assistant.mode || "omniroute";
+        const curMode = $("astMode")?.value || "omniroute";
+        if ($("geminiSettings")) $("geminiSettings").hidden = (curMode !== "gemini");
+        if ($("omnirouteSettings")) $("omnirouteSettings").hidden = (curMode !== "omniroute");
+        if ($("ttsSharedSettings")) $("ttsSharedSettings").hidden = (curMode !== "omniroute" && curMode !== "gemini");
+        if ($("astGeminiKey")) {
+          $("astGeminiKey").value = "";
+          $("astGeminiKey").placeholder = cfg.assistant.geminiApiKeySet
+            ? "Ключ уже сохранён; пустое поле оставляет его без изменений"
+            : "AIza... (Gemini API Key)";
+        }
+        if ($("astGeminiModel") && document.activeElement !== $("astGeminiModel")) {
+          $("astGeminiModel").value = cfg.assistant.geminiModel || "gemini-3.8-live";
+        }
         if ($("astQuickCommands")) $("astQuickCommands").checked = cfg.assistant.quickCommands !== false;
-        if ($("astApiKey")) {
-          $("astApiKey").value = "";
-          $("astApiKey").placeholder = cfg.assistant.geminiApiKeySet ? "Ключ уже сохранён; пустое поле оставляет его без изменений" : "Вставьте Gemini API key";
+        if ($("astOmniUrl") && document.activeElement !== $("astOmniUrl")) {
+          $("astOmniUrl").value = cfg.assistant.omnirouteUrl || "http://127.0.0.1:4040/v1";
         }
-        if ($("astModel")) $("astModel").value = "gemini-3.8-live";
-        if ($("astProxyHost")) {
-          $("astProxyHost").value =
-            cfg.assistant.geminiProxyHost !== undefined ? cfg.assistant.geminiProxyHost : "smart-auto";
+        if ($("astOmniKey")) {
+          $("astOmniKey").value = "";
+          $("astOmniKey").placeholder = cfg.assistant.omnirouteApiKeySet
+            ? "Ключ уже сохранён; пустое поле оставляет его без изменений"
+            : "Bearer API key (опционально для прокси)";
         }
-        if ($("astVoice")) $("astVoice").value = cfg.assistant.voiceName || "Aoede";
-        if ($("astPrompt")) $("astPrompt").value = cfg.assistant.systemPrompt || "";
-        syncPromptPresetButtons(cfg.assistant.systemPrompt || "");
+        if ($("astOmniModel") && document.activeElement !== $("astOmniModel")) {
+          $("astOmniModel").value = cfg.assistant.omnirouteModel || "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+        }
+        if ($("astOmniMaxTokens") && document.activeElement !== $("astOmniMaxTokens")) {
+          $("astOmniMaxTokens").value = cfg.assistant.omnirouteMaxTokens ?? 320;
+        }
+        if ($("astTtsHost") && document.activeElement !== $("astTtsHost")) {
+          $("astTtsHost").value = cfg.assistant.ttsHost || "127.0.0.1";
+        }
+        if ($("astTtsPort") && document.activeElement !== $("astTtsPort")) {
+          $("astTtsPort").value = cfg.assistant.ttsPort ?? 10200;
+        }
+        const activePrompt = cfg.assistant.omniroutePrompt || cfg.assistant.systemPrompt || "";
+        if ($("astPrompt") && document.activeElement !== $("astPrompt")) $("astPrompt").value = activePrompt;
+        syncPromptPresetButtons(activePrompt);
         if ($("astWakeEn")) $("astWakeEn").checked = cfg.assistant.wakeWordEnabled !== false;
         syncWakePhraseUI(cfg.assistant.wakePhrase || "alisa");
         if ($("astChime")) $("astChime").checked = cfg.assistant.chimeEnabled !== false;
-        if ($("astSearch")) $("astSearch").checked = cfg.assistant.googleSearch === true;
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfg.assistant.echoGuard !== false;
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfg.assistant.quietWhisperReply === true;
         if ($("astAgentMode")) $("astAgentMode").checked = cfg.assistant.agentMode !== false;
@@ -1091,10 +1144,6 @@
         $("mqttPass").placeholder = cfg.mqtt?.passwordConfigured ? "Пароль сохранён; пустое поле оставляет его без изменений" : "Пароль MQTT";
       }
       if ($("mqttTopic")) $("mqttTopic").value = cfg.mqtt?.baseTopic || "openstation/station_max";
-      if ($("otaRepo")) $("otaRepo").value = cfg.ota?.repo || "Olegu621/OPENSTATION";
-      if ($("otaBranch")) $("otaBranch").value = cfg.ota?.branch || "main";
-      if ($("otaAutoCheck")) $("otaAutoCheck").checked = cfg.ota?.autoCheck !== false;
-      if ($("otaSyncBootanim")) $("otaSyncBootanim").checked = cfg.ota?.syncBootanimation !== false;
     } else if (!saveTimer) {
       if (cfg.ledRing?.mode) {
         document.querySelectorAll("#ringModes .seg").forEach((b) => {
@@ -1462,16 +1511,85 @@
 
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
+    "nightModeEnabled", "nightDisableRing", "nightUseLux", "nightStartTime", "nightEndTime", "nightScreenBri", "nightMaxVol",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "eqPreset", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",
+    "astOmniUrl", "astOmniKey", "astOmniModel", "astOmniMaxTokens", "astTtsHost", "astTtsPort",
     "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astQuietWhisper",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", scheduleConfigPush);
   });
+
+  if ($("wakewordFrame")) {
+    const wwUrl = `${location.protocol}//${location.hostname}:8780/`;
+    $("wakewordFrame").src = wwUrl;
+    if ($("btnOpenWakewordTab")) $("btnOpenWakewordTab").href = wwUrl;
+  }
+  if ($("nightModeEnabled")) {
+    $("nightModeEnabled").addEventListener("change", () => {
+      if ($("nightModeSettings")) $("nightModeSettings").hidden = !$("nightModeEnabled").checked;
+    });
+  }
+  if ($("astMode")) {
+    $("astMode").addEventListener("change", () => {
+      const m = $("astMode").value;
+      if ($("geminiSettings")) $("geminiSettings").hidden = (m !== "gemini");
+      if ($("omnirouteSettings")) $("omnirouteSettings").hidden = (m !== "omniroute");
+      if ($("ttsSharedSettings")) $("ttsSharedSettings").hidden = (m !== "omniroute" && m !== "gemini");
+    });
+  }
+  if ($("btnToggleGeminiKeyVis")) {
+    $("btnToggleGeminiKeyVis").addEventListener("click", () => {
+      const inp = $("astGeminiKey");
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      $("btnToggleGeminiKeyVis").textContent = show ? "Скрыть" : "Показать";
+    });
+  }
+  if ($("btnToggleOmniKeyVis")) {
+    $("btnToggleOmniKeyVis").addEventListener("click", () => {
+      const inp = $("astOmniKey");
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      $("btnToggleOmniKeyVis").textContent = show ? "Скрыть" : "Показать";
+    });
+  }
+  if ($("btnRefreshOmniModels")) {
+    $("btnRefreshOmniModels").addEventListener("click", async () => {
+      const btn = $("btnRefreshOmniModels");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/omniroute/models", "POST", {
+          omnirouteUrl: $("astOmniUrl")?.value.trim() || "",
+          omnirouteApiKey: $("astOmniKey")?.value.trim() || ""
+        });
+        const dl = $("astOmniModelList");
+        const models = Array.isArray(res?.models) ? res.models : [];
+        if (dl) {
+          dl.innerHTML = "";
+          models.forEach((m) => {
+            const opt = document.createElement("option");
+            opt.value = m.id;
+            dl.appendChild(opt);
+          });
+        }
+        if (models.length && $("astOmniModel") && !$("astOmniModel").value.trim()) {
+          $("astOmniModel").value = models[0].id;
+        }
+        showToast(models.length ? `Загружено моделей: ${models.length}` : "Список моделей пуст", !models.length);
+      } catch (e) {
+        showToast("Ошибка загрузки моделей: " + (e?.message || e), true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
   init10BandEq();
   initAliceMemoryAndLocation();
@@ -2249,26 +2367,26 @@
     };
   }
 
-  async function runGeminiLiveTest(keyVal, modelVal, proxyVal, targetEl) {
+  async function runOmnirouteLiveTest(baseUrlVal, keyVal, targetEl) {
     if (targetEl) {
-      targetEl.textContent = "⏳ Проверка связи с Gemini Live...";
+      targetEl.textContent = "⏳ Проверка связи с OpenAI / Omniroute...";
       if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner warn";
     }
     try {
-      const r = await api("/api/assistant/test", "POST", {
-        geminiApiKey: keyVal || "",
-        geminiModel: modelVal || "gemini-3.8-live",
-        geminiProxyHost: proxyVal ?? "smart-auto"
+      const r = await api("/api/omniroute/models", "POST", {
+        baseUrl: baseUrlVal || "",
+        apiKey: keyVal || ""
       });
       if (r.ok) {
-        const msg = `✓ Связь работает (${r.latencyMs} мс)`;
+        const cnt = Array.isArray(r.models) ? r.models.length : 0;
+        const msg = `✓ Omniroute доступен (моделей: ${cnt})`;
         if (targetEl) {
           targetEl.textContent = msg;
           if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner ok";
         }
         showToast(msg);
       } else {
-        const err = `✗ Ошибка связи${r.code ? " (" + r.code + ")" : ""}: ${r.error || "нет ответа"}`;
+        const err = `✗ Ошибка Omniroute: ${r.error || "нет ответа"}`;
         if (targetEl) {
           targetEl.textContent = err;
           if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner err";
@@ -2706,14 +2824,8 @@
       $("wizFwBadge").textContent = `v${fw}`;
     }
     if ($("wizOtaBadge") && $("wizOtaBanner")) {
-      const postOta = !!d.postOtaWizardPending;
-      const postVer = d.postOtaWizardVersion || fw;
-      $("wizOtaBadge").style.display = postOta ? "inline-flex" : "none";
-      $("wizOtaBadge").textContent = `OTA v${postVer}`;
-      $("wizOtaBanner").style.display = postOta ? "block" : "none";
-      if (postOta) {
-        $("wizOtaBanner").textContent = `✨ Обновление до OpenStation Max v${postVer} успешно установлено! Просмотрите новые возможности: активный ADB Агент, обновлённая Алиса и 24-LED визуализация.`;
-      }
+      $("wizOtaBadge").style.display = "none";
+      $("wizOtaBanner").style.display = "none";
     }
     if ($("sysAutoInfo")) {
       $("sysAutoInfo").textContent = `Версия v${fw} · Все службы работают автономно внутри станции (${d.ip || "local"}).`;
@@ -2749,7 +2861,7 @@
       b.classList.toggle("active", (b.dataset.aname || "").toLowerCase() === cleanAstName.toLowerCase());
     });
 
-    const curPrompt = (cfg.assistant?.systemPrompt || "").trim();
+    const curPrompt = (cfg.assistant?.omniroutePrompt || cfg.assistant?.systemPrompt || "").trim();
     syncPromptPresetButtons(curPrompt);
 
     const agentOn = cfg.assistant ? (cfg.assistant.agentMode !== false) : true;
@@ -2788,31 +2900,9 @@
       $("wizNetBanner").textContent = `✓ Автономный режим · IP: ${d.ip || "local"} · ${dnsLabel}`;
     }
 
-    const ota = d.ota || {};
     if ($("wizOtaLiveText")) {
-      let otaMsg = `Текущая версия: v${fw} · Нажмите «Проверить обновления».`;
-      let otaCls = "status-banner";
-      if (ota.busy) {
-        otaMsg = `⏳ ${ota.progressText || "Загрузка обновления..."} (${ota.progressPct || 0}%)`;
-        otaCls = "status-banner warn";
-      } else if (ota.updateAvailable && ota.latestVersion) {
-        otaMsg = `⬇ Доступна новая версия v${ota.latestVersion}${ota.changelog ? ": " + ota.changelog : ""}`;
-        otaCls = "status-banner live";
-      } else if (ota.error) {
-        otaMsg = `⚠ ${ota.error}`;
-        otaCls = "status-banner warn";
-      } else if (ota.state === "up_to_date") {
-        otaMsg = `✓ Установлена актуальная версия OpenStation Max v${fw}`;
-        otaCls = "status-banner ok";
-      }
-      $("wizOtaLiveText").textContent = otaMsg;
-      $("wizOtaLiveText").className = otaCls;
-    }
-    if ($("btnWizOtaInstall")) {
-      $("btnWizOtaInstall").style.display = (ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
-    }
-    if ($("btnWizOtaCheck")) {
-      $("btnWizOtaCheck").disabled = !!ota.busy;
+      $("wizOtaLiveText").textContent = `✓ Установлена локальная прошивка OpenStation Max v${fw}`;
+      $("wizOtaLiveText").className = "status-banner ok";
     }
 
     if ($("wizMusicBanner")) {
@@ -2835,10 +2925,10 @@
     }
 
     if ($("wizChecklist")) {
-      const hasKey = !!(cfg.assistant?.geminiApiKeySet || cfg.assistant?.geminiApiKey);
+      const hasUrl = !!(cfg.assistant?.omnirouteBaseUrl);
       const checks = [
         { ok: true, txt: "Станция в сети и готова" },
-        { ok: hasKey, txt: hasKey ? `Ключ (${cleanAstName} / Gemini) задан` : `Ключ ассистента не задан (Шаг 2)` },
+        { ok: hasUrl, txt: hasUrl ? `Omniroute (${cleanAstName}) настроен` : `Адрес Omniroute не задан` },
         { ok: !!ww.ready, txt: ww.ready ? `Отклик на фразу «${cleanAstName}» активен` : "Отклик на фразу выключен" },
         { ok: agentOn, txt: agentOn ? "Агент ADB активен по стоку" : "Агент ADB выключен (опц.)" },
         { ok: !!m.hasAuth, txt: m.hasAuth ? `Яндекс Музыка: @${m.userLogin || "OK"}` : "Яндекс Музыка: без входа (опц.)" }
@@ -2855,16 +2945,15 @@
     if ((populateFields || !wizPopulatedOnce) && cfg.assistant) {
       wizPopulatedOnce = true;
       if ($("wizName") && document.activeElement !== $("wizName")) $("wizName").value = cfg.assistant.name || "Алиса";
+      if ($("wizOmnirouteUrl") && document.activeElement !== $("wizOmnirouteUrl")) {
+        $("wizOmnirouteUrl").value = cfg.assistant.omnirouteBaseUrl || "http://127.0.0.1:4040/v1";
+      }
       if ($("wizApiKey")) {
         $("wizApiKey").value = "";
-        $("wizApiKey").placeholder = cfg.assistant.geminiApiKeySet
+        $("wizApiKey").placeholder = cfg.assistant.omnirouteApiKeySet
           ? "Ключ уже сохранён; пустое поле оставляет его без изменений"
-          : "AIza... или AQ.Ab8...";
+          : "sk-... (API ключ Omniroute)";
       }
-      if ($("wizProxyHost") && document.activeElement !== $("wizProxyHost")) {
-      $("wizProxyHost").value = cfg.assistant.geminiProxyHost !== undefined ? cfg.assistant.geminiProxyHost : "smart-auto";
-      }
-      if ($("wizVoice") && document.activeElement !== $("wizVoice")) $("wizVoice").value = cfg.assistant.voiceName || "Aoede";
       if ($("wizWakeEn")) $("wizWakeEn").checked = cfg.assistant.wakeWordEnabled !== false;
       if ($("wizAudioRoute") && document.activeElement !== $("wizAudioRoute")) {
         $("wizAudioRoute").value = cfg.audio?.outputRoute || "auto";
@@ -2926,8 +3015,27 @@
   }
 
   if ($("btnTestAlice")) {
-    $("btnTestAlice").addEventListener("click", () => {
-      runGeminiLiveTest($("astApiKey")?.value.trim(), "gemini-3.8-live", $("astProxyHost")?.value.trim(), $("aliceTestResult"));
+    $("btnTestAlice").addEventListener("click", async () => {
+      const box = $("aliceTestResult");
+      if (box) { box.textContent = "Проверяю Omniroute..."; box.style.color = ""; }
+      try {
+        const res = await api("/api/omniroute/models", "POST", {
+          omnirouteUrl: $("astOmniUrl")?.value.trim() || "",
+          omnirouteApiKey: $("astOmniKey")?.value.trim() || ""
+        });
+        const models = Array.isArray(res?.models) ? res.models : [];
+        if (box) {
+          box.textContent = models.length
+            ? `✓ Omniroute доступен (моделей: ${models.length})`
+            : "Omniroute ответил, но список моделей пуст";
+          box.style.color = models.length ? "var(--ok)" : "var(--warn)";
+        }
+      } catch (e) {
+        if (box) {
+          box.textContent = `✗ Ошибка Omniroute: ${e?.message || e}`;
+          box.style.color = "var(--err)";
+        }
+      }
     });
   }
   if ($("btnOpenWizard")) $("btnOpenWizard").addEventListener("click", () => openWizard(1));
@@ -3004,15 +3112,16 @@
     const key = $("wizApiKey")?.value.trim() || "";
     const astPatch = {
       enabled: true,
-      mode: "gemini",
+      mode: state?.config?.assistant?.mode || "omniroute",
       name: ($("wizName")?.value.trim()) || "Алиса",
       wakePhrase: getWakePhrase(),
       geminiProxyHost: $("wizProxyHost")?.value.trim() ?? "smart-auto",
       voiceName: $("wizVoice")?.value || "Aoede",
+      omnirouteBaseUrl: ($("wizOmnirouteUrl")?.value.trim()) || "http://127.0.0.1:4040/v1",
       wakeWordEnabled: $("wizWakeEn") ? $("wizWakeEn").checked : true,
       agentMode: $("wizAgentStep2") ? $("wizAgentStep2").checked : ($("wizAgentStep1") ? $("wizAgentStep1").checked : true)
     };
-    if (key) astPatch.geminiApiKey = key;
+    if (key) astPatch.omnirouteApiKey = key;
     return astPatch;
   }
 
@@ -3022,7 +3131,7 @@
       if (!p) return;
       if ($("astPrompt")) $("astPrompt").value = p;
       syncPromptPresetButtons(p);
-      await pushPartialConfig({ assistant: { systemPrompt: p } }, `Характер «${b.textContent}» сохранён`);
+      await pushPartialConfig({ assistant: { omniroutePrompt: p } }, `Характер «${b.textContent}» сохранён`);
     });
   });
   if ($("astPrompt")) {
@@ -3033,12 +3142,12 @@
     $("btnWizTestGemini").addEventListener("click", async () => {
       const astPatch = buildWizAssistantPatch();
       await pushPartialConfig({ assistant: astPatch });
-      await runGeminiLiveTest(astPatch.geminiApiKey || "", "gemini-3.8-live", astPatch.geminiProxyHost, $("wizGeminiBanner"));
+      await runOmnirouteLiveTest(astPatch.omnirouteBaseUrl, astPatch.omnirouteApiKey || "", $("wizGeminiBanner"));
     });
   }
   if ($("btnWizTestSay")) $("btnWizTestSay").addEventListener("click", triggerAlice);
 
-  ["wizName", "wizVoice", "wizWakeEn"].forEach((id) => {
+  ["wizName", "wizOmnirouteUrl", "wizWakeEn"].forEach((id) => {
     if ($(id)) {
       $(id).addEventListener("change", () => pushPartialConfig({
         assistant: buildWizAssistantPatch()
@@ -3098,23 +3207,6 @@
         await api("/api/system/startup_show", "POST", {});
         showToast("Запущено стартовое свето-звуковое шоу!");
       } catch (e) { showToast("Ошибка запуска шоу: " + e.message, true); }
-    });
-  }
-  if ($("btnWizOtaCheck")) {
-    $("btnWizOtaCheck").addEventListener("click", async () => {
-      try {
-        await api("/api/ota/check", "POST", {});
-        showToast("Проверяем обновления на GitHub...");
-      } catch (e) { showToast("Ошибка проверки OTA: " + e.message, true); }
-    });
-  }
-  if ($("btnWizOtaInstall")) {
-    $("btnWizOtaInstall").addEventListener("click", async () => {
-      try {
-        otaPendingRestart = true;
-        await api("/api/ota/install", "POST", { force: false });
-        showToast("Запущена установка обновления OTA...");
-      } catch (e) { otaPendingRestart = false; showToast("Ошибка установки OTA: " + e.message, true); }
     });
   }
   if ($("btnWizRestartDaemon")) {
@@ -3227,46 +3319,6 @@
       } catch (e) { showToast("Ошибка: " + e.message, true); }
     });
   }
-  if ($("badgeOtaUpdate")) {
-    $("badgeOtaUpdate").addEventListener("click", () => {
-      switchTab("system");
-      $("otaCard")?.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
-  }
-  if ($("btnOtaCheck")) {
-    $("btnOtaCheck").addEventListener("click", async () => {
-      try {
-        const body = {
-          repo: ($("otaRepo")?.value.trim()) || "Olegu621/OPENSTATION",
-          branch: ($("otaBranch")?.value.trim()) || "main",
-          autoCheck: $("otaAutoCheck") ? $("otaAutoCheck").checked : true,
-          syncBootanimation: $("otaSyncBootanim") ? $("otaSyncBootanim").checked : true
-        };
-        const r = await api("/api/ota/check", "POST", body);
-        if (r.ota) applyOtaState(r.ota, state?.firmwareVersion);
-        showToast(r.started ? "Проверка обновлений..." : "Проверка уже выполняется");
-      } catch (e) { showToast("Ошибка проверки обновлений: " + e.message, true); }
-    });
-  }
-  async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "1.5.0";
-    const msg = force
-      ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
-      : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
-    if (!confirm(msg)) return;
-    otaPendingRestart = true;
-    try {
-      const r = await api("/api/ota/install", "POST", { force: !!force });
-      if (r.ok === false) otaPendingRestart = false;
-      if (r.ota) applyOtaState(r.ota, state?.firmwareVersion);
-      showToast(r.message || "Запуск обновления...", !r.ok);
-    } catch (e) {
-      otaPendingRestart = false;
-      showToast("Ошибка обновления: " + e.message, true);
-    }
-  }
-  if ($("btnOtaInstall")) $("btnOtaInstall").addEventListener("click", () => triggerOtaInstall(false));
-  if ($("btnOtaReinstall")) $("btnOtaReinstall").addEventListener("click", () => triggerOtaInstall(true));
   window.addEventListener("hashchange", () => {
     const hs = parseWizardHashStep();
     if (hs) openWizard(hs);
@@ -3312,24 +3364,15 @@
     if (/(джарвис|jarvis|макс|max|марк|алекс|олег|иван|арт[её]м|борис|денис|виктор|дмитрий|орион|orion|кеша|барс|робот|greg|alex|steve|tony|ultron|david|john|peter)/.test(l)) return "male";
     return "female";
   }
-  async function applyAssistantNameChoice(rawName, hintGender) {
+  async function applyAssistantNameChoice(rawName, _hintGender) {
     const clean = (rawName || "").trim() || "Алиса";
-    const wantGender = inferGender(clean, hintGender);
     if ($("astName")) $("astName").value = clean;
     if ($("wizName")) $("wizName").value = clean;
-
-    const voiceEl = $("astVoice") || $("wizVoice");
-    let voice = voiceEl ? voiceEl.value : "Aoede";
-    if (wantGender === "male" && !MALE_VOICES.has(voice)) voice = "Charon";
-    if (wantGender === "female" && !FEMALE_VOICES.has(voice)) voice = "Aoede";
-    if ($("astVoice")) $("astVoice").value = voice;
-    if ($("wizVoice")) $("wizVoice").value = voice;
 
     syncAssistantNameLabels(clean);
     await pushPartialConfig({
       assistant: {
-        name: clean,
-        voiceName: voice
+        name: clean
       }
     }, `Ассистент переименован: «${clean}»`);
   }
@@ -3808,17 +3851,74 @@
   let mediaReceiverRefreshing = false;
   let mediaReceiverAction = false;
 
+  async function toggleReceiver(key, action, label) {
+    if (mediaReceiverAction) return;
+    mediaReceiverAction = true;
+    for (const [, name] of mediaReceiverRows) {
+      if ($("media" + name + "Toggle")) $("media" + name + "Toggle").disabled = true;
+    }
+    if ($("btnQuickAirplay")) $("btnQuickAirplay").disabled = true;
+    if ($("btnRemoteAirplayToggle")) $("btnRemoteAirplayToggle").disabled = true;
+    try {
+      await api("/api/music/receivers", "POST", { receiver: key, action });
+      if (label) {
+        if (action === "start") showToast(`${label} включён`);
+        else if (action === "stop") showToast(`${label} выключен`);
+        else if (action === "install") showToast(`Установка ${label} запущена…`);
+      }
+    } catch (error) {
+      showToast(error.message || "Не удалось переключить приёмник", true);
+    } finally {
+      mediaReceiverAction = false;
+      refreshMediaReceivers();
+    }
+  }
+
+  function updateQuickAirplayButtons(airplayItem, installing) {
+    const current = airplayItem?.state;
+    const action = current === "running" ? "stop" : airplayItem?.installed ? "start" : "install";
+    const quickBtn = $("btnQuickAirplay");
+    if (quickBtn) {
+      quickBtn.hidden = current === "unsupported";
+      quickBtn.disabled = !!installing || !airplayItem;
+      if (current === "running") {
+        quickBtn.textContent = "📡 AirPlay: ВКЛ";
+        quickBtn.className = "btn btn-sm hide-mobile btn-accent active";
+      } else if (current === "installing") {
+        quickBtn.textContent = "📡 AirPlay: Установка…";
+        quickBtn.className = "btn btn-sm hide-mobile";
+      } else if (airplayItem?.installed) {
+        quickBtn.textContent = "📡 AirPlay: ВЫКЛ";
+        quickBtn.className = "btn btn-sm hide-mobile";
+      } else {
+        quickBtn.textContent = "📡 AirPlay: Установить";
+        quickBtn.className = "btn btn-sm hide-mobile";
+      }
+      quickBtn.onclick = () => toggleReceiver("airplay", action, "AirPlay 2");
+    }
+    const remoteBtn = $("btnRemoteAirplayToggle");
+    if (remoteBtn) {
+      remoteBtn.hidden = current === "unsupported";
+      remoteBtn.disabled = !!installing || !airplayItem;
+      remoteBtn.textContent = current === "running" ? "📡 AirPlay: ВКЛ" : "📡 AirPlay: ВЫКЛ";
+      remoteBtn.className = current === "running" ? "btn btn-sm btn-accent active" : "btn btn-sm";
+      remoteBtn.onclick = () => toggleReceiver("airplay", action, "AirPlay 2");
+    }
+  }
+
   async function refreshMediaReceivers() {
-    if (!$("mediaReceivers") || mediaReceiverRefreshing || mediaReceiverAction) return;
+    if ((!$("mediaReceivers") && !$("btnQuickAirplay")) || mediaReceiverRefreshing || mediaReceiverAction) return;
     clearTimeout(mediaReceiverTimer);
     mediaReceiverRefreshing = true;
     try {
       const data = await api("/api/music/receivers");
       const installing = mediaReceiverRows.some(([key]) => data[key]?.state === "installing");
+      updateQuickAirplayButtons(data.airplay, installing);
       for (const [key, suffix, instructions] of mediaReceiverRows) {
         const item = data[key];
         const status = $("media" + suffix + "Status");
         const button = $("media" + suffix + "Toggle");
+        if (!status || !button) continue;
         const current = item?.state;
         const text = {
           missing: "Требуется установка",
@@ -3832,25 +3932,13 @@
         button.disabled = installing;
         const action = current === "running" ? "stop" : item?.installed ? "start" : "install";
         button.textContent = { install: "Установить", start: "Включить", stop: "Выключить" }[action];
-        button.onclick = async () => {
-          if (mediaReceiverAction) return;
-          mediaReceiverAction = true;
-          for (const [, name] of mediaReceiverRows) $("media" + name + "Toggle").disabled = true;
-          try {
-            await api("/api/music/receivers", "POST", { receiver: key, action });
-          } catch (error) {
-            showToast(error.message || "Не удалось переключить приёмник", true);
-          } finally {
-            mediaReceiverAction = false;
-            refreshMediaReceivers();
-          }
-        };
+        button.onclick = () => toggleReceiver(key, action, key === "airplay" ? "AirPlay 2" : suffix);
       }
       if (installing) mediaReceiverTimer = setTimeout(refreshMediaReceivers, 1500);
     } catch (_) {
       for (const [, suffix] of mediaReceiverRows) {
-        $("media" + suffix + "Status").textContent = "Статус недоступен";
-        $("media" + suffix + "Toggle").hidden = true;
+        if ($("media" + suffix + "Status")) $("media" + suffix + "Status").textContent = "Статус недоступен";
+        if ($("media" + suffix + "Toggle")) $("media" + suffix + "Toggle").hidden = true;
       }
       mediaReceiverTimer = setTimeout(refreshMediaReceivers, 5000);
     } finally {

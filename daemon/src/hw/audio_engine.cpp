@@ -177,8 +177,8 @@ std::array<float, 24> compute_spectrum_16k(const int16_t* samples, size_t count)
         }
         float power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
         float mag = std::sqrt(std::max(0.0f, power)) / static_cast<float>(count);
-        // Log-compress for pleasing LED response
-        float scaled = std::clamp(std::log1p(mag * 45.0f) / 2.8f, 0.0f, 1.0f);
+        // Log-compress with high dynamic range for lively LED visualizer response
+        float scaled = std::clamp(std::log1p(mag * 450.0f) / 1.8f, 0.0f, 1.0f);
         bands[b] = scaled;
     }
     return bands;
@@ -521,7 +521,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const bool is_vqe = (tracked_ch <= 2);
             const float min_gain = 0.50f;
             const float max_gain = is_raw_multi ? (8.0f + sens_norm * 24.0f) :
-                                   is_vqe       ? vqe_max_speech_gain(sens_norm) :
+                                   is_vqe       ? (0.90f + sens_norm * 0.90f) :
                                                   (1.8f + sens_norm * 5.0f);
             const float target_rms = is_vqe ? (850.0f + sens_norm * 350.0f) :
                                               (1800.0f + sens_norm * 800.0f);
@@ -540,10 +540,9 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             float ready_gain = std::clamp(
                 idle_noise_cap / std::max(agc_noise_floor_, 18.0f),
                 is_raw_multi ? 2.5f : (is_vqe ? 0.85f : 1.2f),
-                is_vqe ? vqe_idle_gain_cap(sens_norm) : max_gain * 0.75f);
+                max_gain * 0.75f);
 
-            float speech_trig = is_vqe ? vqe_speech_trigger(agc_noise_floor_, sens_norm)
-                                       : agc_noise_floor_ * (1.18f - sens_norm * 0.12f) + 5.0f;
+            float speech_trig = agc_noise_floor_ * (is_vqe ? 1.35f : 1.18f - sens_norm * 0.12f) + 5.0f;
             bool speech_present = (raw_rms > speech_trig);
 
             float prev_gain = agc_gain_;
@@ -1163,8 +1162,9 @@ void AudioEngine::play_error_chime() {
     play_pcm(pcm.data(), static_cast<size_t>(total), sr, 2);
 }
 
-void AudioEngine::play_timer_alarm() {
+void AudioEngine::play_timer_alarm(float gain) {
     // Crisp, unmistakable 4-pulse crystal bell alarm triad (~1.55s @ 48 kHz)
+    const double g = static_cast<double>(std::clamp(gain, 0.1f, 1.0f));
     const int sr = 48000;
     const double freqs[4] = {659.25, 880.00, 1046.50, 1318.51};
     const int note_n = sr * 105 / 1000;
@@ -1185,7 +1185,7 @@ void AudioEngine::play_timer_alarm() {
                 double env = 1.0;
                 if (k < 260) env = k / 260.0;
                 else if (k > note_n - 520) env = std::max(0.0, (note_n - k) / 520.0);
-                double sig = (std::sin(phase) + 0.30 * std::sin(harm_phase)) * env * 13800.0;
+                double sig = (std::sin(phase) + 0.30 * std::sin(harm_phase)) * env * 13800.0 * g;
                 int16_t v = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(sig)), -30000, 30000));
                 int idx = (nbase + k) * 2;
                 pcm[idx] = v;

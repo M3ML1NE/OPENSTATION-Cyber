@@ -398,6 +398,37 @@ void FramebufferHw::set_music_playing(bool playing) {
     if (notify) cv_.notify_all();
 }
 
+void FramebufferHw::set_night_mode(bool active, bool disable_ring, int screen_brightness_pct) {
+    int sb = std::clamp(screen_brightness_pct, 1, 100);
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (night_mode_active_ != active || night_disable_ring_ != disable_ring || night_screen_bri_ != sb) {
+            night_mode_active_ = active;
+            night_disable_ring_ = disable_ring;
+            night_screen_bri_ = sb;
+            ++wake_seq_;
+            notify = true;
+        }
+    }
+    if (notify) cv_.notify_all();
+}
+
+void FramebufferHw::set_sunrise_progress(float progress) {
+    float p = (progress <= 0.0f) ? 0.0f : std::clamp(progress, 0.001f, 1.0f);
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool zero_flip = (sunrise_progress_ <= 0.0f) != (p <= 0.0f);
+        if (zero_flip || std::fabs(sunrise_progress_ - p) >= 0.004f) {
+            sunrise_progress_ = p;
+            ++wake_seq_;
+            notify = true;
+        }
+    }
+    if (notify) cv_.notify_all();
+}
+
 void FramebufferHw::set_music_track_title(const std::string& title) {
     bool notify = false;
     {
@@ -617,7 +648,7 @@ bool FramebufferHw::open_fb_by_name(const char* preferred_name, const char* fall
         return false;
     }
 
-    int fd = open(dev_path.c_str(), O_RDWR);
+    int fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
 
     struct fb_var_screeninfo vinfo {};
@@ -750,6 +781,9 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     double bt_elapsed = 0.0;
     bool startup_active = false;
     double startup_elapsed = 0.0;
+    bool night_active = false;
+    bool night_no_ring = true;
+    float sunrise_p = 0.0f;
     {
         std::lock_guard<std::mutex> lk(mu_);
         vstate = voice_state_;
@@ -770,9 +804,15 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
             startup_active = true;
             startup_elapsed = std::chrono::duration<double>(now - startup_start_).count();
         }
+        night_active = night_mode_active_;
+        night_no_ring = night_disable_ring_;
+        sunrise_p = sunrise_progress_;
     }
 
-    // Backlight calculation (lux-adaptive or manual)
+    const bool has_ring_override = startup_active || cal_active || osd_active || bt_active ||
+                                   flash_active || (vstate != VoiceVisualState::Idle);
+
+    // Backlight calculation (lux-adaptive or manual, overridden by sunrise or night mode)
     int bl = std::clamp(cfg.brightness, 0, 255);
     if (cfg.auto_brightness) {
         int min_bl = std::clamp(cfg.min_auto_brightness, 0, 255);
@@ -788,7 +828,12 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     for (float b : spec) peak_spec = std::max(peak_spec, std::clamp(b, 0.0f, 1.0f));
     const bool ring_override =
         startup_active || cal_active || osd_active || bt_active || flash_active || (vstate != VoiceVisualState::Idle);
-    const int hw_bl = effective_ring_backlight(cfg.mode, ring_override, muted, peak_spec, bl);
+    int hw_bl = effective_ring_backlight(cfg.mode, ring_override, muted, peak_spec, bl);
+    if (!ring_override && sunrise_p > 0.0f) {
+        hw_bl = std::clamp(static_cast<int>(8 + sunrise_p * 247.0f), 8, 255);
+    } else if (!ring_override && night_active && night_no_ring) {
+        hw_bl = 0;
+    }
     eff_brightness_.store(hw_bl);
     if (should_write_ring_backlight(last_fb4_bl_, hw_bl) && fb4_.fd >= 0) {
         write_backlight(fb4_.bl_path, hw_bl, fb4_max_bl_);
@@ -895,6 +940,16 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
                 logical[i] = scale_rgb(lerp_rgb(Rgb{0, 200, 160}, Rgb{160, 255, 240}, w), energy);
             }
         }
+    } else if (sunrise_p > 0.0f) {
+        Rgb warm_col = (sunrise_p < 0.45f)
+                           ? lerp_rgb(Rgb{180, 20, 0}, Rgb{255, 95, 8}, sunrise_p / 0.45f)
+                           : lerp_rgb(Rgb{255, 95, 8}, Rgb{255, 215, 130}, (sunrise_p - 0.45f) / 0.55f);
+        for (int i = 0; i < 24; ++i) {
+            float shimmer = 0.95f + 0.05f * std::sin(static_cast<float>(t_sec * 1.4 + i * 0.52));
+            logical[i] = scale_rgb(warm_col, shimmer);
+        }
+    } else if (night_active && night_no_ring) {
+        logical.fill(Rgb{0, 0, 0});
     } else if (muted && cfg.mode != "off") {
         // Dedicated muted ring indication matching physical Station Max cue
         float pulse = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.2)));
@@ -934,8 +989,15 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     // Apply brightness scale in pixel domain too so direct RGB ring shows exact intensity
     float br_k = static_cast<float>(hw_bl) / 255.0f;
-    // Note: backlight sysfs scales overall current, keep RGB vivid above low thresholds
-    float pixel_scale = (hw_bl == 0) ? 0.0f : (0.25f + 0.75f * br_k);
+    float pixel_scale = 0.0f;
+    if (!ring_override && sunrise_p > 0.0f) {
+        pixel_scale = 0.15f + 0.85f * sunrise_p;
+    } else if (!ring_override && night_active && night_no_ring) {
+        pixel_scale = 0.0f;
+    } else {
+        // Note: backlight sysfs scales overall current, keep RGB vivid above low thresholds
+        pixel_scale = (hw_bl == 0) ? 0.0f : (0.25f + 0.75f * br_k);
+    }
 
     if (fb4_.fd >= 0) {
         std::fill(fb4_.buf.begin(), fb4_.buf.end(), 0);
@@ -955,8 +1017,13 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
+    float ui_scale = (pixel_scale <= 0.0f)
+                         ? 0.0f
+                         : ((!has_ring_override && sunrise_p > 0.0f)
+                                ? std::max(0.20f, pixel_scale)
+                                : std::max(0.15f, br_k));
     for (int i = 0; i < 24; ++i) {
-        ring_pixels_[i] = scale_rgb(logical[i], hw_bl == 0 ? 0.0f : std::max(0.15f, br_k));
+        ring_pixels_[i] = scale_rgb(logical[i], ui_scale);
     }
 }
 
@@ -1057,9 +1124,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     int weather_temp = 0;
     std::string weather_cond = "clear";
     double weather_elapsed = 0.0;
+    bool night_active = false;
+    int night_scr_bri = 18;
     {
         std::lock_guard<std::mutex> lk(mu_);
         vstate = voice_state_;
+        night_active = night_mode_active_;
+        night_scr_bri = night_screen_bri_;
         if (voice_state_start_.time_since_epoch().count() > 0) {
             voice_elapsed = std::max(0.0, std::chrono::duration<double>(now - voice_state_start_).count());
         }
@@ -1114,9 +1185,14 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         double norm = std::clamp(std::log10(lux + 1.0) / 2.4, 0.05, 1.0);
         bl = std::clamp(static_cast<int>(norm * max_bl), 1, max_bl);
     }
-    if ((vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || music_vis_active || ota_active) &&
-        bl < std::max(1, max_bl / 3)) {
+    const bool has_scr_override = (vstate != VoiceVisualState::Idle || scr_override_active || osd_active ||
+                                   startup_active || bt_active || task_active || weather_active ||
+                                   music_vis_active || ota_active);
+    if (has_scr_override && bl < std::max(1, max_bl / 3)) {
         bl = std::max(1, max_bl / 3);
+    } else if (!has_scr_override && night_active) {
+        int cap_bl = std::clamp((night_scr_bri * max_bl) / 100, 1, max_bl);
+        if (bl > cap_bl) bl = cap_bl;
     }
     if (last_fb5_bl_ < 0 || std::abs(bl - last_fb5_bl_) >= 2) {
         write_backlight(fb5_.bl_path, bl, max_bl);
@@ -2613,7 +2689,8 @@ void FramebufferHw::worker_loop() {
                                     (now < osd_until_) || (now < flash_until_) ||
                                     (now < cal_until_) || (now < scr_text_until_) ||
                                     startup_active_lk || bt_active_lk || task_active_lk ||
-                                    trans_active || weather_active || music_active || ota_active_;
+                                    trans_active || weather_active || music_active || ota_active_ ||
+                                    (sunrise_progress_ > 0.0f);
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
             bool scr_has = fb5_present_.load();
             bool clock_smooth = (scfg.mode == "clock" &&
@@ -2644,6 +2721,8 @@ json::Value FramebufferHw::get_status_json() {
     Value leds = Value::make_arr();
     {
         std::lock_guard<std::mutex> lk(mu_);
+        obj["nightModeActive"] = Value::make_bool(night_mode_active_);
+        obj["sunriseProgress"] = Value::make_num(sunrise_progress_);
         obj["fb4Device"] = Value::make_str(fb4_.dev_path);
         obj["fb4Width"] = Value::make_int(fb4_.xres);
         obj["fb4Bpp"] = Value::make_int(fb4_.bpp);

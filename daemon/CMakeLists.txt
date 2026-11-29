@@ -43,6 +43,7 @@ add_executable(openstationd
     src/assistant/offline_asr.cpp
     src/assistant/timer_manager.cpp
     src/assistant/assistant_manager.cpp
+    src/assistant/omniroute_client.cpp
     src/wyoming/wyoming_server.cpp
     src/net/adb_manager.cpp
     src/net/mdns_responder.cpp
@@ -107,4 +108,8 @@ target_link_options(openstation_bootlogod PRIVATE
 
 target_link_libraries(openstation_bootlogod PRIVATE
     m
+)
+
+add_executable(zb_bridge
+    src/zb_bridge.c
 )

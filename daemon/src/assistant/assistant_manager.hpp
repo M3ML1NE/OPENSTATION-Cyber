@@ -36,6 +36,8 @@ struct AssistantCallbacks {
     std::function<void(const QuickAction&)> quick_command;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_playback_or_tail_active;
+    std::function<bool()> is_alarm_ringing;
+    std::function<bool()> stop_alarm_if_ringing;
     std::function<void()> play_wake_chime;
     std::function<void()> play_error_chime;
     std::function<void(VoiceVisualState)> set_visual_state;
@@ -103,6 +105,11 @@ private:
                         std::string initial_text,
                         AssistantConfig cfg_snap,
                         bool announcement);
+    void session_worker_omniroute(uint64_t sid,
+                                  TriggerSource src,
+                                  std::string initial_text,
+                                  AssistantConfig cfg_snap,
+                                  bool announcement);
     void abort_active_session_locked();
     void start_quick_command_worker();
 

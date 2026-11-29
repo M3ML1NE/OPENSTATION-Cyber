@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenStation Max — Панель управления</title>
+  <title>CyberStation Max — Панель управления</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -20,7 +20,7 @@
       <div class="brand">
         <div class="logo-dot"></div>
         <div class="brand-text">
-          <h1>OpenStation Max</h1>
+          <h1>CyberStation Max</h1>
           <div class="sub" id="sysSubtitle">Подключение...</div>
         </div>
       </div>
@@ -78,6 +78,7 @@
           <span class="badge" id="badgeVol">Громкость: --%</span>
           <button class="btn btn-sm btn-danger" id="btnQuickMute">Микрофон: ВКЛ</button>
           <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)">ᛒ Bluetooth: ВЫКЛ</button>
+          <button class="btn btn-sm" id="btnQuickAirplay" title="Приёмник AirPlay 2 (включить / выключить)">📡 AirPlay: …</button>
           <button class="btn btn-sm btn-accent" id="btnQuickAlice">Алиса: Спит</button>
           <button class="btn btn-sm" id="btnQuickMusic">🌊 Моя волна</button>
           <button class="btn btn-sm btn-ota" id="badgeOtaUpdate" style="display:none;">⬇ Обновление</button>
@@ -342,6 +343,7 @@
               <button class="btn btn-sm" id="btnForgetBleRemote" type="button">🧹 Сбросить память</button>
               <button class="btn btn-sm btn-accent" id="btnFindBleRemote" type="button">🔊 Найти пульт (Зуммер)</button>
               <button class="btn btn-sm" id="btnRemoteBtToggle" type="button">ᛒ BT-колонка</button>
+              <button class="btn btn-sm" id="btnRemoteAirplayToggle" type="button">📡 AirPlay 2</button>
             </div>
 
             <h3>Управление телевизором (HDMI)</h3>
@@ -425,41 +427,13 @@
           <div class="card">
             <h2 id="astSettingsTitle">Настройки Алисы</h2>
             <div class="form-row">
-              <label for="astName">Имя и слово активации</label>
-              <div class="input-send-row">
-                <input type="text" id="astName" maxlength="32" placeholder="Алиса" value="Алиса" />
-                <button class="btn btn-sm btn-accent" id="btnApplyAstName" type="button">Применить</button>
+              <input type="hidden" id="astName" value="Алиса" />
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+                <label style="margin:0;">Слово активации и обучение (WakeWord)</label>
+                <a class="btn btn-sm" id="btnOpenWakewordTab" href="#" target="_blank" rel="noopener">Открыть отдельно (:8780) ↗</a>
               </div>
-              <div class="seg-group" id="astNamePresets" style="margin-top:8px;">
-                <button class="seg active" type="button" data-aname="Алиса" data-gender="female">Алиса</button>
-                <button class="seg" type="button" data-aname="Джарвис" data-gender="male">Джарвис</button>
-                <button class="seg" type="button" data-aname="Пятница" data-gender="female">Пятница</button>
-                <button class="seg" type="button" data-aname="Макс" data-gender="male">Макс</button>
-              </div>
-              <div class="hint" id="astNameHint">Ассистент сразу переключает фразу активации, голос и подачу ответов.</div>
-            </div>
-
-            <div class="form-row" id="astWakePhraseRow">
-              <label>Слово активации (штатный споттер)</label>
-              <div class="seg-group" id="astWakePhrasePresets">
-                <button class="seg active" type="button" data-wphrase="alisa">Алиса</button>
-                <button class="seg" type="button" data-wphrase="yandex">Яндекс</button>
-              </div>
-              <div class="hint">Одновременно работает только выбранное слово. Доступно для имени «Алиса».</div>
-            </div>
-
-            <div class="form-row">
-              <label>Голос ответа</label>
-              <select id="astVoice">
-                <option value="Aoede">Aoede (женский, мягкий)</option>
-                <option value="Kore">Kore (женский, яркий)</option>
-                <option value="Leda">Leda (женский, живой)</option>
-                <option value="Zephyr">Zephyr (лёгкий)</option>
-                <option value="Puck">Puck (мужской, бодрый)</option>
-                <option value="Charon">Charon (мужской, глубокий)</option>
-                <option value="Fenrir">Fenrir (мужской, энергичный)</option>
-                <option value="Orus">Orus (мужской, ровный)</option>
-              </select>
+              <iframe id="wakewordFrame" title="WakeWord" style="width:100%; height:640px; border:1px solid rgba(255,255,255,0.14); border-radius:14px; background:#0f172a;"></iframe>
+              <div class="hint" style="margin-top:6px;">Запись, обучение, порог и история срабатываний (кнопки «Правильное» / «Ложное») работают прямо здесь.</div>
             </div>
 
             <div class="form-row">
@@ -505,7 +479,7 @@
             <div class="hint" id="aliceTestResult" style="margin-top:6px;"></div>
 
             <details class="adv-details">
-              <summary>Инженерные параметры Gemini Live</summary>
+              <summary>Инженерные параметры OpenAI / Omniroute</summary>
               <div class="adv-details-body">
                 <div class="form-row toggle-row">
                   <label>Включить Алису</label>
@@ -513,21 +487,13 @@
                 </div>
 
                 <div class="form-row">
-                  <label>Gemini API Key</label>
-                  <div class="input-send-row">
-                    <input type="password" id="astApiKey" placeholder="AIza... или AQ.Ab8..." autocomplete="off" />
-                    <button class="btn btn-sm" id="btnToggleKeyVis" type="button">Показать</button>
-                  </div>
-                </div>
-
-                <div class="form-row">
-                  <label>Характер и инструкции (системный промпт)</label>
+                  <label>Характер и инструкции (системный промпт Omniroute)</label>
                   <div class="seg-group" id="astPromptPresets" style="margin-bottom:8px;">
                     <button class="seg" type="button" data-preset="universal">Универсальная</button>
                     <button class="seg" type="button" data-preset="concise">Краткая и чёткая</button>
                     <button class="seg" type="button" data-preset="witty">Дружелюбная с юмором</button>
                   </div>
-                  <textarea id="astPrompt" rows="3"></textarea>
+                  <textarea id="astPrompt" rows="4"></textarea>
                 </div>
 
                 <div class="grid-2-tight">
@@ -561,22 +527,71 @@
                   <div class="form-row">
                     <label>Режим ассистента</label>
                     <select id="astMode">
-                      <option value="gemini">Алиса (Gemini Live)</option>
+                      <option value="gemini">Gemini Live (WebSocket + Wyoming TTS)</option>
+                      <option value="omniroute">Omniroute (OpenAI-compatible + Wyoming TTS)</option>
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
                   </div>
                   <div class="form-row">
-                    <label>Модель Gemini Live (фиксирована)</label>
-                    <input type="text" id="astModel" value="gemini-3.8-live" readonly disabled />
-                    <div class="hint">Зафиксирована для стабильной работы голосовой сессии.</div>
+                    <label>Голос синтеза речи (TTS)</label>
+                    <div class="status-banner ok" style="margin:0; padding:8px 10px;">alena_piper_ep119 (фиксирован)</div>
                   </div>
                 </div>
 
-                <div class="form-row">
-                  <label>Соединение с Gemini</label>
-                  <input type="text" id="astProxyHost" placeholder="smart-auto" value="smart-auto" />
-                  <div class="hint">smart-auto — автоматический выбор адреса через Smart DNS. Можно указать свой сервер; пустое поле отключает запасной маршрут.</div>
+                <div id="geminiSettings" hidden>
+                  <div class="form-row">
+                    <label>Gemini API Key</label>
+                    <div class="input-send-row">
+                      <input type="password" id="astGeminiKey" placeholder="AIza..." autocomplete="off" />
+                      <button class="btn btn-sm" id="btnToggleGeminiKeyVis" type="button">Показать</button>
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <label>Модель Gemini Live</label>
+                    <input type="text" id="astGeminiModel" placeholder="gemini-3.8-live" value="gemini-3.8-live" />
+                  </div>
+                </div>
+
+                <div id="omnirouteSettings">
+                  <div class="form-row">
+                    <label>Omniroute Base URL (/v1)</label>
+                    <input type="text" id="astOmniUrl" placeholder="http://192.168.1.10:4040/v1" />
+                  </div>
+                  <div class="form-row">
+                    <label>Omniroute API Key</label>
+                    <div class="input-send-row">
+                      <input type="password" id="astOmniKey" placeholder="Bearer API key (опционально для прокси)" autocomplete="off" />
+                      <button class="btn btn-sm" id="btnToggleOmniKeyVis" type="button">Показать</button>
+                    </div>
+                  </div>
+                  <div class="grid-2-tight">
+                    <div class="form-row">
+                      <label>Модель Omniroute</label>
+                      <div class="input-send-row">
+                        <input type="text" id="astOmniModel" list="astOmniModelList" placeholder="nvidia/nvidia/nemotron-3-ultra-550b-a55b" style="flex:1;" />
+                        <datalist id="astOmniModelList"></datalist>
+                        <button class="btn btn-sm" id="btnRefreshOmniModels" type="button">Список</button>
+                      </div>
+                    </div>
+                    <div class="form-row">
+                      <label>Макс. токенов ответа</label>
+                      <input type="number" id="astOmniMaxTokens" min="32" max="4096" value="320" />
+                    </div>
+                  </div>
+                </div>
+
+                <div id="ttsSharedSettings">
+                  <div class="grid-2-tight">
+                    <div class="form-row">
+                      <label>Wyoming TTS Host (mTLS)</label>
+                      <input type="text" id="astTtsHost" placeholder="192.168.1.10" />
+                    </div>
+                    <div class="form-row">
+                      <label>Wyoming TTS Port</label>
+                      <input type="number" id="astTtsPort" min="1" max="65535" value="10200" />
+                    </div>
+                  </div>
                 </div>
 
                 <div class="grid-2-tight">
@@ -746,6 +761,42 @@
                 <input type="checkbox" id="ringAutoBrightness" checked />
               </div>
 
+              <div class="form-row toggle-row">
+                <label>Ночной режим</label>
+                <input type="checkbox" id="nightModeEnabled" />
+              </div>
+
+              <div id="nightModeSettings" hidden style="padding-left:10px; border-left:2px solid rgba(255,255,255,.12); margin-bottom:10px;">
+                <div class="form-row toggle-row">
+                  <label>Гасить верхнее кольцо ночью</label>
+                  <input type="checkbox" id="nightDisableRing" checked />
+                </div>
+                <div class="form-row toggle-row">
+                  <label>Включать по датчику света (люкс)</label>
+                  <input type="checkbox" id="nightUseLux" checked />
+                </div>
+                <div class="grid-2-tight">
+                  <div class="form-row">
+                    <label>Начало ночи</label>
+                    <input type="time" id="nightStartTime" value="23:00" />
+                  </div>
+                  <div class="form-row">
+                    <label>Конец ночи</label>
+                    <input type="time" id="nightEndTime" value="07:00" />
+                  </div>
+                </div>
+                <div class="grid-2-tight">
+                  <div class="form-row">
+                    <label>Яркость экрана ночью (%)</label>
+                    <input type="number" id="nightScreenBri" min="1" max="100" value="18" />
+                  </div>
+                  <div class="form-row">
+                    <label>Макс. громкость ассистента (%)</label>
+                    <input type="number" id="nightMaxVol" min="10" max="100" value="28" />
+                  </div>
+                </div>
+              </div>
+
               <details class="adv-details">
                 <summary>Дополнительные параметры подсветки</summary>
                 <div class="adv-details-body">
@@ -900,60 +951,17 @@
           <div class="stack">
             <div class="card" id="otaCard">
               <div class="row-between">
-                <h2>Обновления прошивки</h2>
-                <span class="badge ok" id="otaVersionBadge">v1.6.3</span>
+                <h2>Заставка при включении (Bootanimation)</h2>
+                <span class="badge" id="bootanimModeBadge">--</span>
               </div>
-              <div class="status-banner" id="otaStatusBanner">Проверка версии прошивки...</div>
-              <div class="ota-progress-wrap" id="otaProgressWrap" style="display:none;">
-                <div class="ota-progress-bar">
-                  <div class="ota-progress-fill" id="otaProgressFill" style="width:0%"></div>
-                </div>
-                <div class="hint" id="otaProgressLabel" style="margin-top:4px;">0%</div>
-              </div>
-              <div class="hint" id="otaChangelogBox" style="display:none; margin-bottom:10px;"></div>
-              <div class="form-row toggle-row">
-                <label>Автоматически проверять обновления</label>
-                <input type="checkbox" id="otaAutoCheck" checked />
-              </div>
+              <div class="status-banner" id="bootanimStatusBanner">Проверка текущей заставки...</div>
+              <input type="file" id="bootanimFileInput" accept=".zip" style="display:none;" />
               <div class="btn-row">
-                <button class="btn btn-sm" id="btnOtaCheck" type="button">↻ Проверить обновления</button>
-                <button class="btn btn-sm btn-accent" id="btnOtaInstall" type="button" style="display:none;">⬇ Установить обновление</button>
-                <button class="btn btn-sm" id="btnOtaReinstall" type="button">Переустановить</button>
+                <button class="btn btn-sm btn-accent" id="btnBootanimOta" type="button">⬇ OpenStation</button>
+                <button class="btn btn-sm" id="btnBootanimUpload" type="button">📁 Загрузить (.zip)</button>
+                <button class="btn btn-sm" id="btnBootanimRestore" type="button">↩ Оригинал</button>
+                <button class="btn btn-sm" id="btnBootanimPreview" type="button">▶ Тест 5 сек</button>
               </div>
-
-              <details class="adv-details" id="bootanimCard">
-                <summary>Заставка при включении (Bootanimation) <span class="badge" id="bootanimModeBadge">--</span></summary>
-                <div class="adv-details-body">
-                  <div class="status-banner" id="bootanimStatusBanner">Проверка текущей заставки...</div>
-                  <input type="file" id="bootanimFileInput" accept=".zip" style="display:none;" />
-                  <div class="btn-row">
-                    <button class="btn btn-sm btn-accent" id="btnBootanimOta" type="button">⬇ OpenStation</button>
-                    <button class="btn btn-sm" id="btnBootanimUpload" type="button">📁 Загрузить (.zip)</button>
-                    <button class="btn btn-sm" id="btnBootanimRestore" type="button">↩ Оригинал</button>
-                    <button class="btn btn-sm" id="btnBootanimPreview" type="button">▶ Тест 5 сек</button>
-                  </div>
-                  <div class="form-row toggle-row" style="margin-top:10px;">
-                    <label>Синхронизировать заставку при OTA</label>
-                    <input type="checkbox" id="otaSyncBootanim" checked />
-                  </div>
-                </div>
-              </details>
-
-              <details class="adv-details">
-                <summary>Репозиторий OTA</summary>
-                <div class="adv-details-body">
-                  <div class="grid-2-tight">
-                    <div class="form-row">
-                      <label>GitHub репозиторий</label>
-                      <input type="text" id="otaRepo" value="Olegu621/OPENSTATION" />
-                    </div>
-                    <div class="form-row">
-                      <label>Ветка</label>
-                      <input type="text" id="otaBranch" value="main" />
-                    </div>
-                  </div>
-                </div>
-              </details>
             </div>
           </div>
 
@@ -1218,8 +1226,8 @@
             </div>
             <div>
               <div class="wiz-title-row">
-                <h2 id="wizTitle">Мастер настройки OpenStation Max</h2>
-                <span class="badge live" id="wizOtaBadge" style="display:none;">OTA</span>
+                <h2 id="wizTitle">Мастер настройки CyberStation Max</h2>
+                <span class="badge live" id="wizOtaBadge" style="display:none;">MAX</span>
               </div>
               <div class="sub" id="wizSubtitle">Автономная настройка и живая синхронизация с ТВ</div>
             </div>
@@ -1233,7 +1241,7 @@
         <div class="wizard-steps" id="wizStepsNav">
           <button class="wiz-step-pill active" data-step="1" type="button">1. Пульт</button>
           <button class="wiz-step-pill" data-step="2" type="button">2. Wi-Fi</button>
-          <button class="wiz-step-pill" data-step="3" type="button">3. OTA</button>
+          <button class="wiz-step-pill" data-step="3" type="button">3. Система</button>
           <button class="wiz-step-pill" data-step="4" type="button">4. <span class="js-ast-name">Алиса</span></button>
           <button class="wiz-step-pill" data-step="5" type="button">5. Музыка</button>
           <button class="wiz-step-pill" data-step="6" type="button">6. Свет 24</button>
@@ -1301,23 +1309,19 @@
             </div>
           </div>
 
-          <!-- STEP 3: OTA -->
+          <!-- STEP 3: SYSTEM -->
           <div class="wiz-pane" id="wizStep3">
             <div class="wiz-sprite-hero">
               <div class="wiz-sprite-stage gold">
-                <img src="/sprites/ota.png" alt="OTA" class="wiz-sprite-img wiz-anim-float" />
+                <img src="/sprites/ota.png" alt="Система" class="wiz-sprite-img wiz-anim-float" />
               </div>
               <div class="wiz-sprite-copy">
-                <div class="wiz-sprite-title">Обновление системы OpenStation Max</div>
-                <div class="wiz-sprite-sub">Проверка релизов GitHub и безопасное обновление демона и лаунчера.</div>
+                <div class="wiz-sprite-title">Система CyberStation Max</div>
+                <div class="wiz-sprite-sub">Локальная автономная работа демона openstationd и сервисов станции.</div>
               </div>
             </div>
-            <div class="status-banner" id="wizOtaLiveText">Текущая версия прошивки проверяется...</div>
-            <div class="btn-row" style="margin-top:14px;">
-              <button class="btn btn-accent" id="btnWizOtaCheck" type="button">🔄 Проверить обновления</button>
-              <button class="btn btn-ota" id="btnWizOtaInstall" type="button" style="display:none;">⬇ Установить обновление</button>
-            </div>
-            <p class="hint" style="margin-top:10px;">После будущих OTA-обновлений этот мастер автоматически откроется, чтобы показать новые функции.</p>
+            <div class="status-banner ok" id="wizOtaLiveText">Локальная прошивка CyberStation Max активна.</div>
+            <p class="hint" style="margin-top:10px;">Заставку при включении (Bootanimation) можно выбрать на вкладке «Система».</p>
           </div>
 
           <!-- STEP 4: ALICE -->
@@ -1328,10 +1332,10 @@
               </div>
               <div class="wiz-sprite-copy">
                 <div class="wiz-sprite-title">Голосовой ассистент «<span class="js-ast-name">Алиса</span>»</div>
-                <div class="wiz-sprite-sub">ИИ Gemini Live с быстрым пробуждением по голосу и доступом к командам ТВ.</div>
+                <div class="wiz-sprite-sub">OpenAI / Omniroute с быстрым пробуждением по голосу и Wyoming TTS (alena_piper_ep119).</div>
               </div>
             </div>
-            <div class="status-banner" id="wizGeminiBanner">Укажите API-ключ Google Gemini Live (бесплатно на aistudio.google.com/apikey).</div>
+            <div class="status-banner" id="wizGeminiBanner">Укажите адрес и ключ OpenAI / Omniroute для голосовых ответов.</div>
             <div class="form-row">
               <label for="wizName">Имя и слово активации</label>
               <input type="text" id="wizName" maxlength="32" placeholder="Алиса" value="Алиса" />
@@ -1351,30 +1355,14 @@
               <div class="hint">Только одно слово одновременно; доступно для имени «Алиса».</div>
             </div>
             <div class="form-row">
-              <label>Gemini API Key</label>
-              <div class="input-send-row">
-                <input type="password" id="wizApiKey" placeholder="AIza... или AQ.Ab8..." autocomplete="off" />
-                <button class="btn btn-sm" id="btnWizToggleKey" type="button">Показать</button>
-              </div>
+              <label for="wizOmnirouteUrl">Omniroute Base URL (/v1)</label>
+              <input type="text" id="wizOmnirouteUrl" placeholder="http://192.168.1.10:4040/v1" />
             </div>
-            <div class="grid-2-tight">
-              <div class="form-row">
-                <label>Соединение с Gemini</label>
-                <input type="text" id="wizProxyHost" placeholder="smart-auto" value="smart-auto" />
-                <div class="hint">smart-auto — автоматический выбор адреса.</div>
-              </div>
-              <div class="form-row">
-                <label id="wizVoiceLabel">Голос ассистента</label>
-                <select id="wizVoice">
-                  <option value="Aoede">Aoede (женский, мягкий)</option>
-                  <option value="Kore">Kore (женский, яркий)</option>
-                  <option value="Leda">Leda (женский, живой)</option>
-                  <option value="Zephyr">Zephyr (лёгкий)</option>
-                  <option value="Puck">Puck (мужской, бодрый)</option>
-                  <option value="Charon">Charon (мужской, глубокий)</option>
-                  <option value="Fenrir">Fenrir (мужской, энергичный)</option>
-                  <option value="Orus">Orus (мужской, ровный)</option>
-                </select>
+            <div class="form-row">
+              <label for="wizApiKey">Omniroute API Key</label>
+              <div class="input-send-row">
+                <input type="password" id="wizApiKey" placeholder="sk-... (оставьте пустым чтобы не менять)" autocomplete="off" />
+                <button class="btn btn-sm" id="btnWizToggleKey" type="button">Показать</button>
               </div>
             </div>
             <div class="form-row">
@@ -1403,7 +1391,7 @@
               <canvas id="wizMicWaveCanvas" height="36"></canvas>
             </div>
             <div class="btn-row">
-              <button class="btn btn-accent" id="btnWizTestGemini" type="button">⚡ Сохранить и проверить связь</button>
+              <button class="btn btn-accent" id="btnWizTestGemini" type="button">⚡ Сохранить и проверить Omniroute</button>
               <button class="btn" id="btnWizTestSay" type="button">🎤 Разбудить</button>
             </div>
           </div>
@@ -1522,7 +1510,7 @@
               <img src="/sprites/ota.png" alt="v1.6.3" class="wiz-sprite-img wiz-anim-float" />
             </div>
             <div class="status-banner ok" id="wizStep5Banner">✨ Станция настроена и готова к работе.</div>
-            <h3>Готовность OpenStation Max</h3>
+            <h3>Готовность CyberStation Max</h3>
             <div class="wiz-checklist" id="wizChecklist"></div>
             <div class="wiz-cheats-grid">
               <div class="wiz-cheat-card">

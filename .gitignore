@@ -37,6 +37,8 @@ base_rom/
 !service_flash/bootloader.img
 !service_flash/misc.img
 !service_flash/misc_00053.img
+!service_flash/hybridroot/misc/misc_update_unlocked.img
+!service_flash/hybridroot/misc/misc_fastboot.img
 
 # IDE & OS metadata
 .idea/

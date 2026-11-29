@@ -52,7 +52,7 @@ public:
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
     void play_wake_chime();
     void play_error_chime();
-    void play_timer_alarm();
+    void play_timer_alarm(float gain = 1.0f);
     void play_startup_chime();
     void warm_up_output(int silence_ms = 70);
     void play_bt_chime(const std::string& kind);

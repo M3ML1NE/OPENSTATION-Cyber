@@ -233,8 +233,11 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
-    if (!is_one_of(assistant.mode, {"gemini", "wyoming", "off"})) {
-        assistant.mode = "gemini";
+    if (!is_one_of(assistant.mode, {"gemini", "wyoming", "omniroute", "off"})) {
+        assistant.mode = !assistant.omniroute_api_key.empty() ? "omniroute" : "gemini";
+    }
+    if (assistant.mode == "gemini" && assistant.gemini_api_key.empty() && !assistant.omniroute_api_key.empty()) {
+        assistant.mode = "omniroute";
     }
     {
         auto& nm = assistant.name;
@@ -246,11 +249,23 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(assistant.wake_phrase, {"alisa", "yandex"})) {
         assistant.wake_phrase = "alisa";
     }
-    if (assistant.gemini_api_key.size() > 256) assistant.gemini_api_key.resize(256);
-    while (!assistant.gemini_api_key.empty() &&
-           (assistant.gemini_api_key.back() == '\n' || assistant.gemini_api_key.back() == '\r' || assistant.gemini_api_key.back() == ' ')) {
-        assistant.gemini_api_key.pop_back();
+    auto clean_api_key = [](std::string& key) {
+        if (key.size() > 256) key.resize(256);
+        while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) {
+            key.pop_back();
+        }
+    };
+    clean_api_key(assistant.gemini_api_key);
+    clean_api_key(assistant.omniroute_api_key);
+    while (!assistant.omniroute_url.empty() && assistant.omniroute_url.back() == '/') {
+        assistant.omniroute_url.pop_back();
     }
+    if (assistant.omniroute_url.empty()) assistant.omniroute_url = "http://127.0.0.1:4040/v1";
+    if (assistant.omniroute_model.empty()) assistant.omniroute_model = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+    assistant.omniroute_max_tokens = std::clamp(assistant.omniroute_max_tokens, 32, 4096);
+    if (assistant.tts_host.empty()) assistant.tts_host = "127.0.0.1";
+    assistant.tts_port = std::clamp(assistant.tts_port, 1, 65535);
+    if (assistant.tts_voice.empty()) assistant.tts_voice = "alena_piper_ep119";
     // gemini-3.8-live is the only supported Live model for station audio pipeline stability.
     assistant.gemini_model = "gemini-3.8-live";
     {
@@ -354,6 +369,26 @@ void DaemonConfig::sanitize_and_validate() {
         while (!home_assistant.url.empty() && home_assistant.url.back() == '/') home_assistant.url.pop_back();
         home_assistant.token = strip_ascii(home_assistant.token, 2048);
     }
+
+    {
+        auto norm_hhmm = [](const std::string& raw, const char* fallback) -> std::string {
+            int h = -1, m = -1;
+            if (::sscanf(raw.c_str(), "%d:%d", &h, &m) == 2 && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+                char buf[8];
+                ::snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
+                return buf;
+            }
+            return fallback;
+        };
+        night_mode.start_time = norm_hhmm(night_mode.start_time, "23:00");
+        night_mode.end_time = norm_hhmm(night_mode.end_time, "07:00");
+        if (!std::isfinite(night_mode.lux_threshold)) night_mode.lux_threshold = 2.0;
+        night_mode.lux_threshold = std::clamp(night_mode.lux_threshold, 0.0, 50.0);
+        night_mode.screen_brightness = std::clamp(night_mode.screen_brightness, 1, 100);
+        night_mode.max_assistant_volume = std::clamp(night_mode.max_assistant_volume, 10, 100);
+        night_mode.sunrise_minutes = std::clamp(night_mode.sunrise_minutes, 0, 15);
+        night_mode.alarm_ramp_sec = std::clamp(night_mode.alarm_ramp_sec, 0, 60);
+    }
 }
 
 json::Value DaemonConfig::to_json() const {
@@ -451,6 +486,14 @@ json::Value DaemonConfig::to_json() const {
     ast["wakePhrase"] = Value::make_str(assistant.wake_phrase);
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
+    ast["omnirouteUrl"] = Value::make_str(assistant.omniroute_url);
+    ast["omnirouteApiKey"] = Value::make_str(assistant.omniroute_api_key);
+    ast["omnirouteModel"] = Value::make_str(assistant.omniroute_model);
+    ast["omniroutePrompt"] = Value::make_str(assistant.omniroute_prompt);
+    ast["omnirouteMaxTokens"] = Value::make_int(assistant.omniroute_max_tokens);
+    ast["ttsHost"] = Value::make_str(assistant.tts_host);
+    ast["ttsPort"] = Value::make_int(assistant.tts_port);
+    ast["ttsVoice"] = Value::make_str(assistant.tts_voice);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
     ast["voiceName"] = Value::make_str(assistant.voice_name);
@@ -527,6 +570,19 @@ json::Value DaemonConfig::to_json() const {
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
     root["homeAssistant"] = std::move(ha);
+
+    Value nm = Value::make_obj();
+    nm["enabled"] = Value::make_bool(night_mode.enabled);
+    nm["startTime"] = Value::make_str(night_mode.start_time);
+    nm["endTime"] = Value::make_str(night_mode.end_time);
+    nm["useLux"] = Value::make_bool(night_mode.use_lux);
+    nm["luxThreshold"] = Value::make_num(night_mode.lux_threshold);
+    nm["disableRing"] = Value::make_bool(night_mode.disable_ring);
+    nm["screenBrightness"] = Value::make_int(night_mode.screen_brightness);
+    nm["maxAssistantVolume"] = Value::make_int(night_mode.max_assistant_volume);
+    nm["sunriseMinutes"] = Value::make_int(night_mode.sunrise_minutes);
+    nm["alarmRampSec"] = Value::make_int(night_mode.alarm_ramp_sec);
+    root["nightMode"] = std::move(nm);
 
     return root;
 }
@@ -647,7 +703,7 @@ void DaemonConfig::from_json(const json::Value& v) {
 
     if (auto* ast = v.get("assistant"); ast && ast->is_obj()) {
         if (auto* x = ast->get("enabled"); x && x->is_bool()) assistant.enabled = x->as_bool();
-        if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
+        if (auto* x = ast->get("mode"); x && x->is_str() && !x->as_str().empty()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
@@ -655,6 +711,32 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("geminiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_api_key = x->as_str();
         // Locked to gemini-3.8-live regardless of stale client configs.
         assistant.gemini_model = "gemini-3.8-live";
+        auto read_str_any = [&](std::initializer_list<const char*> keys, std::string& dst, bool non_empty_only = false) {
+            for (const char* k : keys) {
+                if (auto* x = ast->get(k); x && x->is_str()) {
+                    if (!non_empty_only || !x->as_str().empty()) dst = x->as_str();
+                    return;
+                }
+            }
+        };
+        read_str_any({"omnirouteUrl", "omniroute_url", "omni_base"}, assistant.omniroute_url);
+        read_str_any({"omnirouteApiKey", "omniroute_api_key", "omni_api_key"}, assistant.omniroute_api_key, true);
+        read_str_any({"omnirouteModel", "omniroute_model", "omni_model"}, assistant.omniroute_model);
+        read_str_any({"omniroutePrompt", "omniroute_prompt", "omni_prompt"}, assistant.omniroute_prompt);
+        read_str_any({"ttsHost", "tts_host"}, assistant.tts_host);
+        read_str_any({"ttsVoice", "tts_voice"}, assistant.tts_voice);
+        for (const char* k : {"omnirouteMaxTokens", "omniroute_max_tokens", "omni_max_tokens", "max_tokens"}) {
+            if (auto* x = ast->get(k); x && x->is_num()) {
+                assistant.omniroute_max_tokens = x->as_int();
+                break;
+            }
+        }
+        for (const char* k : {"ttsPort", "tts_port"}) {
+            if (auto* x = ast->get(k); x && x->is_num()) {
+                assistant.tts_port = x->as_int();
+                break;
+            }
+        }
         if (auto* x = ast->get("geminiProxyHost"); x && x->is_str()) assistant.gemini_proxy_host = x->as_str();
         if (auto* x = ast->get("voiceName"); x && x->is_str()) assistant.voice_name = x->as_str();
         if (auto* x = ast->get("systemPrompt"); x && x->is_str()) assistant.system_prompt = x->as_str();
@@ -741,6 +823,19 @@ void DaemonConfig::from_json(const json::Value& v) {
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {
             home_assistant.token = x->as_str();
         }
+    }
+
+    if (auto* nm = v.get("nightMode"); nm && nm->is_obj()) {
+        if (auto* x = nm->get("enabled"); x && x->is_bool()) night_mode.enabled = x->as_bool();
+        if (auto* x = nm->get("startTime"); x && x->is_str()) night_mode.start_time = x->as_str();
+        if (auto* x = nm->get("endTime"); x && x->is_str()) night_mode.end_time = x->as_str();
+        if (auto* x = nm->get("useLux"); x && x->is_bool()) night_mode.use_lux = x->as_bool();
+        if (auto* x = nm->get("luxThreshold"); x && x->is_num()) night_mode.lux_threshold = x->as_double();
+        if (auto* x = nm->get("disableRing"); x && x->is_bool()) night_mode.disable_ring = x->as_bool();
+        if (auto* x = nm->get("screenBrightness"); x && x->is_num()) night_mode.screen_brightness = x->as_int();
+        if (auto* x = nm->get("maxAssistantVolume"); x && x->is_num()) night_mode.max_assistant_volume = x->as_int();
+        if (auto* x = nm->get("sunriseMinutes"); x && x->is_num()) night_mode.sunrise_minutes = x->as_int();
+        if (auto* x = nm->get("alarmRampSec"); x && x->is_num()) night_mode.alarm_ramp_sec = x->as_int();
     }
 
     sanitize_and_validate();

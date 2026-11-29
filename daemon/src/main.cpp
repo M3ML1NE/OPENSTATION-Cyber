@@ -1,6 +1,7 @@
 #include "assistant/assistant_intents.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "assistant/focus_helper_dex.hpp"
+#include "assistant/omniroute_client.hpp"
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <malloc.h>
@@ -216,10 +218,36 @@ struct MusicPlaybackState {
 bool write_cec_hex(const std::string& bytes_hex) {
     FILE* f = fopen("/sys/class/cec/cmd", "w");
     if (!f) return false;
-    bool ok = (fprintf(f, "%s", bytes_hex.c_str()) >= 0);
+    bool ok = (fprintf(f, "%s\n", bytes_hex.c_str()) >= 0);
     if (fflush(f) != 0) ok = false;
     if (fclose(f) != 0) ok = false;
     return ok;
+}
+
+bool set_hdmi_video_mute(bool mute) {
+    bool ok = false;
+    if (FILE* f = fopen("/sys/class/amhdmitx/amhdmitx0/vid_mute", "w")) {
+        ok = (fprintf(f, "%d\n", mute ? 1 : 0) >= 0);
+        fflush(f);
+        fclose(f);
+    }
+    if (!mute) {
+        if (FILE* f = fopen("/sys/class/amhdmitx/amhdmitx0/avmute", "w")) {
+            fprintf(f, "0\n");
+            fflush(f);
+            fclose(f);
+        }
+    }
+    return ok;
+}
+
+int read_hdmi_video_mute() {
+    int v = 0;
+    if (FILE* f = fopen("/sys/class/amhdmitx/amhdmitx0/vid_mute", "r")) {
+        if (fscanf(f, "%d", &v) != 1) v = 0;
+        fclose(f);
+    }
+    return v;
 }
 
 bool is_valid_output_route(const std::string& r) {
@@ -288,6 +316,43 @@ bool spawn_detached(const std::vector<std::string>& args) {
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return true;
+}
+
+void ensure_zb_bridge_started() {
+    static constexpr const char* kZbBridgePath = "/data/local/openstation/zb_bridge";
+    if (::access(kZbBridgePath, X_OK) != 0) return;
+
+    bool killed_stale = false;
+    if (DIR* d = ::opendir("/proc")) {
+        struct dirent* ent = nullptr;
+        while ((ent = ::readdir(d)) != nullptr) {
+            if (!std::isdigit(static_cast<unsigned char>(ent->d_name[0]))) continue;
+            pid_t pid = static_cast<pid_t>(::atoi(ent->d_name));
+            if (pid <= 1 || pid == ::getpid()) continue;
+            char pbuf[64];
+            ::snprintf(pbuf, sizeof(pbuf), "/proc/%d/comm", pid);
+            FILE* f = ::fopen(pbuf, "r");
+            if (!f) continue;
+            char comm[64] = {0};
+            if (::fgets(comm, sizeof(comm), f)) {
+                size_t len = ::strlen(comm);
+                while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r')) comm[--len] = '\0';
+                if (::strcmp(comm, "zb_bridge") == 0) {
+                    ::kill(pid, SIGTERM);
+                    killed_stale = true;
+                }
+            }
+            ::fclose(f);
+        }
+        ::closedir(d);
+    }
+    if (killed_stale) ::usleep(250000);
+
+    if (spawn_detached({kZbBridgePath, "-p", "8888", "-d", "/dev/lp_uart", "-b", "115200"})) {
+        LOGI("Zigbee", "Spawned zb_bridge on TCP :8888 (/dev/lp_uart @ 115200)");
+    } else {
+        LOGW("Zigbee", "Failed to spawn %s", kZbBridgePath);
+    }
 }
 
 bool file_exists_plain(const char* path) {
@@ -573,16 +638,34 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
         fclose(f);
     }
     unsigned int p0 = 0x10, p1 = 0x00;
+    bool have_pa = false;
     if (FILE* f = fopen("/sys/class/cec/physical_addr", "r")) {
-        unsigned int pa = 0x1000;
-        if (fscanf(f, "%x", &pa) == 1) {
+        unsigned int pa = 0;
+        if (fscanf(f, "%x", &pa) == 1 && pa != 0) {
             p0 = (pa >> 8) & 0xFF;
             p1 = pa & 0xFF;
+            have_pa = true;
         }
         fclose(f);
     }
+    if (!have_pa) {
+        if (FILE* f = fopen("/sys/class/amhdmitx/amhdmitx0/edid", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                unsigned int a = 0, b = 0, c = 0, d = 0;
+                if (sscanf(line, "Source Physical Address[a.b.c.d]: %u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+                    (a || b || c || d)) {
+                    p0 = ((a & 0xF) << 4) | (b & 0xF);
+                    p1 = ((c & 0xF) << 4) | (d & 0xF);
+                    break;
+                }
+            }
+            fclose(f);
+        }
+    }
     char cmd[48];
     if (act == "wake") {
+        set_hdmi_video_mute(false);
         snprintf(cmd, sizeof(cmd), "%X0 04", la);
         write_cec_hex(cmd);
         usleep(80000);
@@ -591,6 +674,10 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
     } else if (act == "standby") {
         snprintf(cmd, sizeof(cmd), "%X0 36", la);
         write_cec_hex(cmd);
+        usleep(60000);
+        snprintf(cmd, sizeof(cmd), "%XF 36", la);
+        write_cec_hex(cmd);
+        set_hdmi_video_mute(true);
     } else if (act == "vol_up" || act == "vol_down" || act == "mute") {
         unsigned int key = (act == "vol_up") ? 0x41 : ((act == "vol_down") ? 0x42 : 0x43);
         snprintf(cmd, sizeof(cmd), "%X0 44 %02X", la, key);
@@ -813,6 +900,7 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
         dup2(pipefd[1], STDERR_FILENO);
         ::close(pipefd[0]);
         ::close(pipefd[1]);
+        for (int fd = 3; fd < 1024; ++fd) ::close(fd);
         std::vector<char*> c_args;
         c_args.reserve(args.size() + 1);
         for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
@@ -2004,13 +2092,16 @@ int main(int argc, char** argv) {
     };
 
     std::atomic<bool> ext_music_playing{false};
+    std::atomic<bool> ext_spec_playing{false};
+    std::atomic<bool> bt_stream_playing{false};
     auto update_led_music_playing = [&]() {
         bool ym_playing = false;
         {
             std::lock_guard<std::mutex> lk(music_mu);
             ym_playing = music_state.playing && !music_state.paused;
         }
-        leds.set_music_playing(ym_playing || ext_music_playing.load());
+        leds.set_music_playing(ym_playing || ext_music_playing.load() ||
+                               ext_spec_playing.load() || bt_stream_playing.load());
     };
 
     auto push_eq_to_launcher = [&](const DaemonConfig& c) {
@@ -2357,7 +2448,13 @@ int main(int argc, char** argv) {
             step_android_volume_pct(-6, true);
         }
     };
+    std::function<bool()> stop_ringing_hook;
     inputs.start([&](HwEventType ev) {
+        if (ev != HwEventType::RotaryUp && ev != HwEventType::RotaryDown &&
+            stop_ringing_hook && stop_ringing_hook()) {
+            leds.trigger_screen_text("СТОП", 255, 100, 100, 2000);
+            return;
+        }
         DaemonConfig c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -2432,9 +2529,33 @@ int main(int argc, char** argv) {
                 leds.trigger_flash(0, 212, 255, 220);
                 break;
             }
+            case HwEventType::RemotePowerPress: {
+                int hpd = -1;
+                if (FILE* f = fopen("/sys/class/amhdmitx/amhdmitx0/hpd_state", "r")) {
+                    if (fscanf(f, "%d", &hpd) != 1) hpd = -1;
+                    fclose(f);
+                }
+                int vmute = read_hdmi_video_mute();
+                bool want_on = (hpd == 0 || vmute != 0);
+                const std::string act = want_on ? "wake" : "standby";
+                LOGI("Input", "RemotePowerPress -> HDMI %s (hpd=%d, vid_mute=%d)", act.c_str(), hpd, vmute);
+                exec_hdmi_cec_action(act);
+                if (want_on) {
+                    uinput.send_key(143); // KEY_WAKEUP
+                } else {
+                    uinput.send_key(119); // KEY_PAUSE
+                }
+                json::Value payload = json::Value::make_obj();
+                payload["cmd"] = json::Value::make_str("cec");
+                payload["action"] = json::Value::make_str(act);
+                send_udp_json(8086, payload.dump(-1));
+                leds.trigger_task_icon("tv", want_on ? 110 : 255, want_on ? 220 : 120, want_on ? 255 : 80, 2500);
+                break;
+            }
             case HwEventType::RemoteAssistantDown: {
                 if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load()) {
-                    if (c.assistant.enabled && c.assistant.mode == "gemini" && remote_voice_available.load() &&
+                    if (c.assistant.enabled && (c.assistant.mode == "gemini" || c.assistant.mode == "omniroute") &&
+                        remote_voice_available.load() &&
                         ensure_launcher_service_udp(8086) && assistant.begin_remote_turn()) {
                         json::Value cmd = json::Value::make_obj();
                         cmd["cmd"] = json::Value::make_str("remote_voice_start");
@@ -2578,6 +2699,41 @@ int main(int argc, char** argv) {
         auto next_check = Clock::now();
         bool previously_auto = false;
         int retry_seconds = 30;
+        auto is_russian_tz = [](const std::string& z) {
+            return z == "Europe/Moscow" || z == "Europe/Kaliningrad" || z == "Europe/Samara" ||
+                   z == "Europe/Volgograd" || z == "Europe/Kirov" || z == "Europe/Astrakhan" ||
+                   z == "Europe/Saratov" || z == "Europe/Ulyanovsk" || z == "Asia/Yekaterinburg" ||
+                   z == "Asia/Omsk" || z == "Asia/Novosibirsk" || z == "Asia/Barnaul" ||
+                   z == "Asia/Tomsk" || z == "Asia/Novokuznetsk" || z == "Asia/Krasnoyarsk" ||
+                   z == "Asia/Irkutsk" || z == "Asia/Chita" || z == "Asia/Yakutsk" ||
+                   z == "Asia/Vladivostok" || z == "Asia/Magadan" || z == "Asia/Sakhalin" ||
+                   z == "Asia/Kamchatka" || z == "Asia/Anadyr";
+        };
+        {
+            char init_tz[PROP_VALUE_MAX]{};
+            __system_property_get("persist.sys.timezone", init_tz);
+            std::string cur_tz = init_tz;
+            bool in_russia = false;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                const std::string& country = cfg.location.resolved_country;
+                const std::string& city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
+                in_russia = (!cfg.location.auto_detect ||
+                             country.find("Росси") != std::string::npos ||
+                             country == "Russia" || country == "RU" ||
+                             city.find("Мытищ") != std::string::npos ||
+                             city.find("Москв") != std::string::npos);
+            }
+            if (in_russia && !is_russian_tz(cur_tz)) {
+                run_argv_with_timeout({"/system/bin/cmd", "alarm", "set-timezone", "Europe/Moscow"}, 5, 256);
+                cur_tz = "Europe/Moscow";
+                LOGI("Timezone", "Restored startup timezone to Europe/Moscow");
+            }
+            if (!cur_tz.empty()) {
+                setenv("TZ", cur_tz.c_str(), 1);
+                tzset();
+            }
+        }
         while (!g_stop.load()) {
             ShellResult setting = run_argv_with_timeout(
                 {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
@@ -2591,7 +2747,22 @@ int main(int argc, char** argv) {
                 // Retry later after network, provider or system-service errors.
                 next_check = Clock::now() + std::chrono::seconds(retry_seconds);
                 retry_seconds = std::min(retry_seconds * 2, 900);
-                const std::string zone = detect_timezone_by_ip(&g_stop);
+                std::string zone = detect_timezone_by_ip(&g_stop);
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    const std::string& country = cfg.location.resolved_country;
+                    const std::string& city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
+                    bool in_russia = (!cfg.location.auto_detect ||
+                                      country.find("Росси") != std::string::npos ||
+                                      country == "Russia" || country == "RU" ||
+                                      city.find("Мытищ") != std::string::npos ||
+                                      city.find("Москв") != std::string::npos);
+                    if (in_russia && !is_russian_tz(zone)) {
+                        LOGI("Timezone", "Overriding proxy/VPN timezone '%s' -> 'Europe/Moscow' (city=%s)",
+                             zone.c_str(), city.c_str());
+                        zone = "Europe/Moscow";
+                    }
+                }
                 if (!g_stop.load() && timezone_available(zone)) {
                     // Respect a manual change made while the network request was in flight.
                     setting = run_argv_with_timeout(
@@ -2600,6 +2771,8 @@ int main(int argc, char** argv) {
                         char current[PROP_VALUE_MAX]{};
                         __system_property_get("persist.sys.timezone", current);
                         if (zone == current) {
+                            setenv("TZ", zone.c_str(), 1);
+                            tzset();
                             retry_seconds = 30;
                             next_check = Clock::now() + std::chrono::hours(6);
                         } else {
@@ -2607,6 +2780,8 @@ int main(int argc, char** argv) {
                                 {"/system/bin/cmd", "alarm", "set-timezone", zone}, 5, 256);
                             __system_property_get("persist.sys.timezone", current);
                             if (applied.exit_code == 0 && zone == current) {
+                                setenv("TZ", zone.c_str(), 1);
+                                tzset();
                                 LOGI("Timezone", "Automatically selected %s", zone.c_str());
                                 retry_seconds = 30;
                                 next_check = Clock::now() + std::chrono::hours(6);
@@ -2638,6 +2813,12 @@ int main(int argc, char** argv) {
     RingingAlarm ringing_alarm;
     std::vector<SnoozedAlarm> snoozed_alarms; // in-memory only
     int64_t last_alarm_minute = -1;
+    std::atomic<bool> night_mode_active{false};
+    std::atomic<bool> night_lux_latched{false};
+    std::atomic<float> sunrise_progress_live{0.0f};
+    std::atomic<int> night_alarm_ramp_sec{cfg.night_mode.alarm_ramp_sec};
+    std::atomic<int> night_max_assistant_vol{cfg.night_mode.max_assistant_volume};
+    auto last_night_tick_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
     auto ringing_alarm_json = [&]() -> json::Value {
         std::lock_guard<std::mutex> lk(alarm_mu);
@@ -2681,10 +2862,12 @@ int main(int argc, char** argv) {
             alarm_ringing = true;
             ringing_alarm = RingingAlarm{a.id, a.label, a.time, a.sound, now, now + std::chrono::seconds(4), false};
         }
-        LOGI("Alarm", "Alarm %d (%s) fired: %s", a.id, a.time.c_str(), a.label.c_str());
+        LOGI("Alarm", "Alarm %d (%s) fired: %s (sound=%s)", a.id, a.time.c_str(), a.label.c_str(), a.sound.c_str());
         leds.trigger_flash(255, 140, 0, 2200);
+        leds.trigger_task_icon("alarm", 255, 140, 0, 2600);
         leds.trigger_screen_text("БУДИЛЬНИК " + a.time + (a.label.empty() ? "" : " " + a.label), 255, 165, 0, 8000);
-        audio.play_timer_alarm();
+        int ramp_s = night_alarm_ramp_sec.load();
+        audio.play_timer_alarm(ramp_s > 0 ? 0.18f : 1.0f);
         if (a.sound == "wave" || a.sound == "calm") {
             json::Value p = json::Value::make_obj();
             p["cmd"] = json::Value::make_str("play_my_wave");
@@ -2719,6 +2902,9 @@ int main(int argc, char** argv) {
             alarm_ringing = false;
             out = ringing_alarm;
         }
+        LOGI("Alarm", "Alarm %d (%s) stopped", out.id, out.time.c_str());
+        sunrise_progress_live.store(0.0f);
+        leds.set_sunrise_progress(0.0f);
         audio.clear_playback_queue();
         if (!out.is_timer && (out.sound == "wave" || out.sound == "calm")) {
             json::Value p = json::Value::make_obj();
@@ -2732,6 +2918,7 @@ int main(int argc, char** argv) {
         RingingAlarm stopped;
         return stop_ringing_alarm(stopped);
     };
+    stop_ringing_hook = try_stop_ringing_alert_cb;
 
     auto alarm_tick = [&]() {
         auto steady_now = std::chrono::steady_clock::now();
@@ -2743,6 +2930,8 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(alarm_mu);
             if (alarm_ringing) {
                 if (steady_now - ringing_alarm.started >= std::chrono::minutes(10)) {
+                    LOGI("Alarm", "Alarm %d (%s) auto-stopped after 10 min timeout",
+                         ringing_alarm.id, ringing_alarm.time.c_str());
                     alarm_ringing = false;
                 } else if ((ringing_alarm.is_timer || ringing_alarm.sound == "chime") &&
                            steady_now >= ringing_alarm.next_beep) {
@@ -2753,11 +2942,21 @@ int main(int argc, char** argv) {
                     timer_lbl = ringing_alarm.label;
                 }
                 if (beep_now) {
-                    audio.play_timer_alarm();
+                    float elapsed_s = std::chrono::duration<float>(steady_now - ringing_alarm.started).count();
+                    int ramp_s = night_alarm_ramp_sec.load();
+                    float gain = (!is_timer_now && ramp_s > 0)
+                                     ? std::clamp(0.18f + 0.82f * (elapsed_s / static_cast<float>(ramp_s)), 0.18f, 1.0f)
+                                     : 1.0f;
+                    if (!assistant.is_active()) {
+                        audio.play_timer_alarm(gain);
+                    }
                     if (is_timer_now) {
                         leds.trigger_flash(255, 140, 0, 1600);
                         leds.trigger_screen_text("ТАЙМЕР: " + (timer_lbl.empty() ? std::string("ВРЕМЯ!") : timer_lbl),
                                                  255, 165, 0, 2600);
+                    } else {
+                        leds.trigger_flash(255, 140, 0, 1800);
+                        leds.trigger_task_icon("alarm", 255, 140, 0, 2600);
                     }
                 }
                 return;
@@ -2814,6 +3013,99 @@ int main(int argc, char** argv) {
         if (!has_due) return;
         if (disabled_one_shot) save_cfg(c);
         fire_alarm(due);
+    };
+
+    auto night_and_sunrise_tick = [&](bool force_now = false) {
+        auto st_now = std::chrono::steady_clock::now();
+        if (!force_now && (st_now - last_night_tick_tp) < std::chrono::seconds(1)) return;
+        last_night_tick_tp = st_now;
+
+        NightModeConfig nm;
+        std::vector<AlarmEntry> alarms_snap;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            nm = cfg.night_mode;
+            alarms_snap = cfg.alarms;
+        }
+        night_alarm_ramp_sec.store(nm.alarm_ramp_sec);
+        night_max_assistant_vol.store(nm.max_assistant_volume);
+
+        time_t now = std::time(nullptr);
+        struct tm lt {};
+        localtime_r(&now, &lt);
+        int now_min = lt.tm_hour * 60 + lt.tm_min;
+        int now_sec = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec;
+        int today_dow = (lt.tm_wday + 6) % 7;
+
+        auto parse_min = [](const std::string& hhmm, int fb) -> int {
+            int h = -1, m = -1;
+            if (::sscanf(hhmm.c_str(), "%d:%d", &h, &m) == 2 && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+                return h * 60 + m;
+            }
+            return fb;
+        };
+        int start_min = parse_min(nm.start_time, 23 * 60);
+        int end_min = parse_min(nm.end_time, 7 * 60);
+        bool in_schedule = false;
+        if (start_min < end_min) {
+            in_schedule = (now_min >= start_min && now_min < end_min);
+        } else if (start_min > end_min) {
+            in_schedule = (now_min >= start_min || now_min < end_min);
+        }
+
+        double lux = leds.current_lux();
+        bool lux_latched = night_lux_latched.load();
+        if (!lux_latched && lux >= 0.0 && lux < nm.lux_threshold) {
+            lux_latched = true;
+            night_lux_latched.store(true);
+        } else if (lux_latched && lux > nm.lux_threshold + 2.5) {
+            lux_latched = false;
+            night_lux_latched.store(false);
+        }
+
+        bool night_on = nm.enabled && (in_schedule || (nm.use_lux && lux_latched));
+        night_mode_active.store(night_on);
+        leds.set_night_mode(night_on, nm.disable_ring, nm.screen_brightness);
+
+        float sunrise = 0.0f;
+        bool is_ringing_now = false;
+        std::vector<time_t> snoozed_epochs;
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            is_ringing_now = alarm_ringing;
+            for (const auto& s : snoozed_alarms) snoozed_epochs.push_back(s.fire_epoch);
+        }
+        if (is_ringing_now) {
+            sunrise = 1.0f;
+        } else if (nm.sunrise_minutes > 0) {
+            int64_t min_until = INT64_MAX;
+            for (time_t fe : snoozed_epochs) {
+                int64_t diff = static_cast<int64_t>(fe - now);
+                if (diff > 0 && diff < min_until) min_until = diff;
+            }
+            for (const auto& a : alarms_snap) {
+                if (!a.enabled) continue;
+                int ah = -1, am = -1;
+                if (::sscanf(a.time.c_str(), "%d:%d", &ah, &am) != 2 || ah < 0 || ah > 23 || am < 0 || am > 59) continue;
+                int a_sec = ah * 3600 + am * 60;
+                bool one_shot = std::none_of(a.days.begin(), a.days.end(), [](bool b) { return b; });
+                for (int day_off = 0; day_off <= 1; ++day_off) {
+                    int tdow = (today_dow + day_off) % 7;
+                    if (!one_shot && !a.days[tdow]) continue;
+                    int64_t diff = static_cast<int64_t>(day_off) * 86400 + (a_sec - now_sec);
+                    if (diff > 0 && diff < min_until) {
+                        min_until = diff;
+                        break;
+                    }
+                }
+            }
+            int64_t window_sec = static_cast<int64_t>(nm.sunrise_minutes) * 60;
+            if (min_until > 0 && min_until <= window_sec) {
+                sunrise = std::clamp(1.0f - static_cast<float>(min_until) / static_cast<float>(window_sec), 0.01f, 1.0f);
+            }
+        }
+        sunrise_progress_live.store(sunrise);
+        leds.set_sunrise_progress(sunrise);
     };
 
     auto list_apps_json_arr = [&]() -> json::Value {
@@ -2997,6 +3289,14 @@ int main(int argc, char** argv) {
             step_android_volume_pct(command == QuickCommand::Louder ? 10 : -10, true);
             return;
         }
+        if (command == QuickCommand::Stop || command == QuickCommand::Pause || command == QuickCommand::VideoStop) {
+            RingingAlarm stopped;
+            if (stop_ringing_alarm(stopped)) {
+                leds.trigger_task_icon("check", 72, 238, 145, 3200);
+                leds.trigger_flash(72, 238, 145, 700);
+                return;
+            }
+        }
         const char* player_action = nullptr;
         const char* media_key = nullptr;
         switch (command) {
@@ -3040,13 +3340,41 @@ int main(int argc, char** argv) {
         send_udp_json(8086, cmd.dump(-1));
     };
     acb.play_pcm = [&](const int16_t* samples, size_t frames, int rate, int ch) {
+        if (samples && frames > 0 && ch > 0 && night_mode_active.load()) {
+            int cap_vol = std::clamp(night_max_assistant_vol.load(), 10, 100);
+            int cur_vol = std::max(1, volume_osd_pct.load());
+            if (cur_vol > cap_vol) {
+                float gain = std::clamp(static_cast<float>(cap_vol) / static_cast<float>(cur_vol), 0.15f, 1.0f);
+                size_t total = frames * static_cast<size_t>(ch);
+                std::vector<int16_t> scaled(total);
+                for (size_t i = 0; i < total; ++i) {
+                    scaled[i] = static_cast<int16_t>(std::lround(static_cast<float>(samples[i]) * gain));
+                }
+                audio.play_pcm(scaled.data(), frames, rate, ch);
+                return;
+            }
+        }
         audio.play_pcm(samples, frames, rate, ch);
     };
     acb.clear_playback = [&]() {
+        RingingAlarm stopped;
+        stop_ringing_alarm(stopped);
         audio.clear_playback_queue();
     };
     acb.is_playback_or_tail_active = [&]() -> bool {
         return audio.is_playback_or_tail_active();
+    };
+    acb.is_alarm_ringing = [&]() -> bool {
+        std::lock_guard<std::mutex> lk(alarm_mu);
+        return alarm_ringing;
+    };
+    acb.stop_alarm_if_ringing = [&]() -> bool {
+        RingingAlarm stopped;
+        if (!stop_ringing_alarm(stopped)) return false;
+        leds.trigger_task_icon("check", 72, 238, 145, 3200);
+        leds.trigger_flash(72, 238, 145, 700);
+        leds.trigger_screen_text("БУДИЛЬНИК ВЫКЛ", 72, 238, 145, 3200);
+        return true;
     };
     acb.play_wake_chime = [&]() {
         audio.play_wake_chime();
@@ -3098,6 +3426,14 @@ int main(int argc, char** argv) {
         std::string eff_city = !c.location.city.empty() ? c.location.city : c.location.resolved_city;
         if (eff_city.empty()) eff_city = "автоопределение";
         std::string ctx = "Текущее состояние колонки:\n";
+        {
+            std::time_t now_t = std::time(nullptr);
+            struct tm tm_now {};
+            localtime_r(&now_t, &tm_now);
+            char tbuf[64] = {};
+            std::strftime(tbuf, sizeof(tbuf), "%H:%M:%S, дата: %d.%m.%Y", &tm_now);
+            ctx += "- ТЕКУЩЕЕ ТОЧНОЕ ВРЕМЯ: " + std::string(tbuf) + " (Europe/Moscow)\n";
+        }
         ctx += "- Местоположение: " + eff_city +
                (c.location.city.empty() ? " (авто по IP)" : " (указано вручную)") + "\n";
         ctx += "- Голос: " + c.assistant.voice_name +
@@ -4062,6 +4398,138 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        if (name == "manage_alarm") {
+            std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
+            auto parse_hhmm = [](const std::string& raw, std::string& out_hhmm) -> bool {
+                int h = -1, m = -1;
+                if (::sscanf(raw.c_str(), "%d:%d", &h, &m) < 2 &&
+                    ::sscanf(raw.c_str(), "%d.%d", &h, &m) < 2) {
+                    return false;
+                }
+                if (h < 0 || h > 23 || m < 0 || m > 59) return false;
+                char buf[8];
+                ::snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
+                out_hhmm = buf;
+                return true;
+            };
+            if (act == "set" || act == "add") {
+                std::string t_raw = args.get("time") ? args.get("time")->as_str("") : "";
+                std::string days_str = args.get("days") ? args.get("days")->as_str("") : "";
+                std::string label = args.get("label") ? args.get("label")->as_str("Будильник") : "Будильник";
+                std::string hhmm;
+                if (!parse_hhmm(t_raw, hhmm)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Не удалось распознать время будильника (нужен формат ЧЧ:ММ)");
+                    return res;
+                }
+                AlarmEntry entry;
+                entry.time = hhmm;
+                entry.label = label;
+                entry.enabled = true;
+                entry.sound = "chime";
+                if (days_str.find("будн") != std::string::npos || days_str.find("Будн") != std::string::npos ||
+                    days_str.find("weekday") != std::string::npos || days_str.find("Weekday") != std::string::npos) {
+                    for (int d = 0; d < 5; ++d) entry.days[d] = true;
+                } else if (days_str.find("выход") != std::string::npos || days_str.find("Выход") != std::string::npos ||
+                           days_str.find("weekend") != std::string::npos || days_str.find("Weekend") != std::string::npos) {
+                    entry.days[5] = entry.days[6] = true;
+                } else if (days_str.find("кажд") != std::string::npos || days_str.find("Кажд") != std::string::npos ||
+                           days_str.find("ежедн") != std::string::npos || days_str.find("Ежедн") != std::string::npos ||
+                           days_str.find("daily") != std::string::npos || days_str.find("every") != std::string::npos) {
+                    entry.days.fill(true);
+                }
+                DaemonConfig c;
+                int assigned_id = 0;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    cfg.alarms.push_back(entry);
+                    cfg.sanitize_and_validate();
+                    if (!cfg.alarms.empty()) assigned_id = cfg.alarms.back().id;
+                    c = cfg;
+                }
+                save_cfg(c);
+                leds.trigger_flash(255, 60, 60, 600);
+                leds.trigger_task_icon("alarm", 255, 60, 60, 5200);
+                res["ok"] = Value::make_bool(true);
+                res["id"] = Value::make_int(assigned_id);
+                res["time"] = Value::make_str(hhmm);
+                res["message"] = Value::make_str("Будильник установлен на " + hhmm);
+                res["alarms"] = c.to_json()["alarms"];
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+            if (act == "cancel" || act == "delete" || act == "remove") {
+                std::string t_raw = args.get("time") ? args.get("time")->as_str("") : "";
+                std::string hhmm;
+                bool has_time = !t_raw.empty() && parse_hhmm(t_raw, hhmm);
+                int id = args.get("id") ? args.get("id")->as_int(0) : 0;
+                DaemonConfig c;
+                size_t removed = 0;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    size_t before = cfg.alarms.size();
+                    if (has_time) {
+                        cfg.alarms.erase(
+                            std::remove_if(cfg.alarms.begin(), cfg.alarms.end(),
+                                           [&](const AlarmEntry& a) { return a.time == hhmm; }),
+                            cfg.alarms.end());
+                    } else if (id > 0) {
+                        cfg.alarms.erase(
+                            std::remove_if(cfg.alarms.begin(), cfg.alarms.end(),
+                                           [&](const AlarmEntry& a) { return a.id == id; }),
+                            cfg.alarms.end());
+                    } else {
+                        cfg.alarms.clear();
+                    }
+                    removed = before - cfg.alarms.size();
+                    c = cfg;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(alarm_mu);
+                    snoozed_alarms.clear();
+                }
+                save_cfg(c);
+                if (removed > 0) leds.trigger_task_icon("check", 72, 238, 145, 3600);
+                res["ok"] = Value::make_bool(has_time || id > 0 ? removed > 0 : true);
+                res["removed"] = Value::make_int(static_cast<int64_t>(removed));
+                res["alarms"] = c.to_json()["alarms"];
+                res["message"] = Value::make_str(has_time ? ("Будильник на " + hhmm + " отменён") : "Будильники отменены");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+            if (act == "stop" || act == "off") {
+                RingingAlarm stopped;
+                bool was_ringing = stop_ringing_alarm(stopped);
+                if (!was_ringing) {
+                    DaemonConfig c;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        cfg.alarms.clear();
+                        c = cfg;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(alarm_mu);
+                        snoozed_alarms.clear();
+                    }
+                    save_cfg(c);
+                    res["message"] = Value::make_str("Будильники отменены");
+                } else {
+                    res["message"] = Value::make_str("Будильник выключен");
+                }
+                res["ok"] = Value::make_bool(true);
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+            DaemonConfig c;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                c = cfg;
+            }
+            res["ok"] = Value::make_bool(true);
+            res["alarms"] = c.to_json()["alarms"];
+            return res;
+        }
+
         // --- TV, HDMI-CEC, Remote, Typing, Yandex Music & Apps ---
         if (name == "tv_hdmi_cec") {
             std::string act = args.get("action") ? normalize_cec_action(args.get("action")->as_str()) : "";
@@ -4163,8 +4631,22 @@ int main(int argc, char** argv) {
         if (name == "music_control") {
             std::string act = args.get("action") ? args.get("action")->as_str() : "";
             std::string query = args.get("query") ? args.get("query")->as_str() : "";
+            if (query.empty() && args.get("song") && args.get("song")->is_str()) {
+                query = args.get("song")->as_str();
+            }
             std::string mood = args.get("mood") ? args.get("mood")->as_str("any") : "any";
             bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
+
+            {
+                std::string low_q = query;
+                for (char& ch : low_q) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (low_q.find("будильник") != std::string::npos || low_q.find("таймер") != std::string::npos ||
+                    low_q == "alarm" || low_q == "timer") {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("ignored alarm keyword in music_control");
+                    return res;
+                }
+            }
 
             if (act == "like") {
                 leds.trigger_task_icon("heart", 255, 72, 110, 4800);
@@ -4556,7 +5038,205 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        if (name == "ha_list_entities" || name == "ha_call_service") {
+            static const char* kHaToolDomains[] = {
+                "light", "switch", "fan", "cover", "climate", "vacuum",
+                "media_player", "scene", "script", "sensor", "binary_sensor"
+            };
+            auto ha_domain_ok = [](const std::string& d) {
+                for (const char* x : kHaToolDomains) if (d == x) return true;
+                return false;
+            };
+            HomeAssistantConfig ha;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+            }
+            if (ha.url.empty() || ha.token.empty()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Home Assistant не настроен (укажите URL и Long-Lived Token в настройках веб-пульта)");
+                return res;
+            }
+            if (ha.url.rfind("http://", 0) != 0 && ha.url.rfind("https://", 0) != 0) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Некорректный URL Home Assistant");
+                return res;
+            }
+            std::string base_url = ha.url;
+            while (!base_url.empty() && base_url.back() == '/') base_url.pop_back();
+
+            HttpClientRequest hreq;
+            hreq.timeout_ms = 5000;
+            hreq.max_redirects = 0;
+            hreq.max_body_bytes = 4 * 1024 * 1024;
+            hreq.headers["Authorization"] = "Bearer " + ha.token;
+            hreq.headers["Accept"] = "application/json";
+
+            if (name == "ha_call_service") {
+                std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
+                std::string service = args.get("service") ? args.get("service")->as_str() : "";
+                std::string entity_id = args.get("entity_id") ? args.get("entity_id")->as_str() : "";
+                if (entity_id.find('.') != std::string::npos && domain != "homeassistant") {
+                    domain = entity_id.substr(0, entity_id.find('.'));
+                }
+                if (!(ha_domain_ok(domain) || domain == "homeassistant") || service.empty() || entity_id.empty()) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Нужны корректные domain, service и entity_id");
+                    return res;
+                }
+                Value body = Value::make_obj();
+                if (const auto* d = args.get("data")) {
+                    if (d->is_obj()) {
+                        body = *d;
+                    } else if (d->is_str() && !d->as_str().empty()) {
+                        Value parsed;
+                        if (json::Parser::parse(d->as_str(), parsed) && parsed.is_obj()) {
+                            body = std::move(parsed);
+                        }
+                    }
+                }
+                body["entity_id"] = Value::make_str(entity_id);
+                hreq.method = "POST";
+                hreq.url = base_url + "/api/services/" + domain + "/" + service;
+                hreq.headers["Content-Type"] = "application/json";
+                hreq.body = body.dump(-1);
+                HttpClientResponse hres = http_perform(hreq);
+                if (!hres.ok || hres.status_code < 200 || hres.status_code >= 300) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str(hres.error.empty()
+                        ? ("HA HTTP " + std::to_string(hres.status_code))
+                        : hres.error);
+                    return res;
+                }
+                leds.trigger_task_icon("check", 72, 238, 145, 3600);
+                res["ok"] = Value::make_bool(true);
+                res["domain"] = Value::make_str(domain);
+                res["service"] = Value::make_str(service);
+                res["entity_id"] = Value::make_str(entity_id);
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+
+            // ha_list_entities
+            hreq.method = "GET";
+            hreq.url = base_url + "/api/states";
+            HttpClientResponse hres = http_perform(hreq);
+            if (!hres.ok || hres.status_code < 200 || hres.status_code >= 300) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(hres.error.empty()
+                    ? ("HA HTTP " + std::to_string(hres.status_code))
+                    : hres.error);
+                return res;
+            }
+            Value states;
+            if (!json::Parser::parse(hres.body, states) || !states.is_arr()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Некорректный ответ Home Assistant /api/states");
+                return res;
+            }
+            std::string filter_domain = args.get("domain") ? args.get("domain")->as_str() : "";
+            std::string filter_search = args.get("search") ? args.get("search")->as_str() : "";
+            Value ents = Value::make_arr();
+            Value all_ctrl = Value::make_arr();
+            int total_matched = 0;
+            for (const auto& st : states.arr_val) {
+                const auto* eid = st.get("entity_id");
+                if (!eid || !eid->is_str()) continue;
+                std::string id = eid->as_str();
+                size_t dot = id.find('.');
+                if (dot == std::string::npos) continue;
+                std::string dom = id.substr(0, dot);
+                if (!ha_domain_ok(dom)) continue;
+                const Value* attrs = st.get("attributes");
+                std::string fname = (attrs && attrs->is_obj() && attrs->get("friendly_name"))
+                    ? attrs->get("friendly_name")->as_str() : id;
+                auto make_ent = [&]() {
+                    Value e = Value::make_obj();
+                    e["entity_id"] = Value::make_str(id);
+                    e["domain"] = Value::make_str(dom);
+                    e["name"] = Value::make_str(fname);
+                    e["state"] = Value::make_str(st.get("state") ? st.get("state")->as_str() : "");
+                    if (attrs && attrs->is_obj()) {
+                        if (const auto* u = attrs->get("unit_of_measurement"); u && u->is_str()) {
+                            e["unit"] = Value::make_str(u->as_str());
+                        }
+                        if (const auto* b = attrs->get("brightness"); dom == "light" && b && b->is_num()) {
+                            e["brightness_pct"] = Value::make_int(std::lround(b->as_double(0.0) / 255.0 * 100.0));
+                        }
+                    }
+                    return e;
+                };
+                if (dom != "sensor" && dom != "binary_sensor" && all_ctrl.arr_val.size() < 50) {
+                    all_ctrl.push(make_ent());
+                }
+                bool dom_ok = filter_domain.empty() || dom == filter_domain ||
+                              (filter_domain == "light" && dom == "switch");
+                if (!dom_ok) continue;
+                if (!filter_search.empty() &&
+                    !contains_case_insensitive(id, filter_search) &&
+                    !contains_case_insensitive(fname, filter_search)) {
+                    continue;
+                }
+                ++total_matched;
+                if (ents.arr_val.size() >= 40) continue;
+                ents.push(make_ent());
+            }
+            if (ents.arr_val.empty() && !all_ctrl.arr_val.empty()) {
+                total_matched = static_cast<int>(all_ctrl.arr_val.size());
+                ents = std::move(all_ctrl);
+            }
+            res["ok"] = Value::make_bool(true);
+            res["totalMatched"] = Value::make_int(total_matched);
+            res["entities"] = std::move(ents);
+            return res;
+        }
+
+        if (name == "radio_ambient_control") {
+            std::string act = args.get("action") ? args.get("action")->as_str("play_ambient") : "play_ambient";
+            std::string preset = args.get("preset") ? args.get("preset")->as_str("") : "";
+            std::string url = args.get("url") ? args.get("url")->as_str("") : "";
+            int sleep_min = args.get("sleep_minutes") ? std::clamp(args.get("sleep_minutes")->as_int(0), 0, 480) : 0;
+            if (!ensure_launcher_service_udp(8086)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("StationAudioService (UDP 8086) did not respond");
+                return res;
+            }
+            Value payload = Value::make_obj();
+            if (act == "stop" || act == "off") {
+                payload["cmd"] = Value::make_str("radio_stop");
+                bool sent = send_udp_json(8086, payload.dump(-1));
+                if (sent) leds.trigger_task_icon("check", 72, 238, 145, 3000);
+                res["ok"] = Value::make_bool(sent);
+                res["action"] = Value::make_str("stop");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+            std::string mode = (act == "play_radio" || !url.empty() ||
+                                preset == "record" || preset == "europa_plus" || preset == "relax_fm" ||
+                                preset == "monte_carlo" || preset == "jazz" || preset == "lofi")
+                                   ? "radio"
+                                   : "ambient";
+            if (preset.empty() && url.empty()) {
+                preset = (mode == "radio") ? "relax_fm" : "rain";
+            }
+            payload["cmd"] = Value::make_str("radio_play");
+            payload["mode"] = Value::make_str(mode);
+            payload["preset"] = Value::make_str(preset);
+            if (!url.empty()) payload["url"] = Value::make_str(url);
+            if (sleep_min > 0) payload["sleepMinutes"] = Value::make_int(sleep_min);
+            bool sent = send_udp_json(8086, payload.dump(-1));
+            if (sent) leds.trigger_task_icon("music", 0, 212, 255, 4500);
+            res["ok"] = Value::make_bool(sent);
+            res["mode"] = Value::make_str(mode);
+            res["preset"] = Value::make_str(preset);
+            if (sleep_min > 0) res["sleepMinutes"] = Value::make_int(sleep_min);
+            res["stopSession"] = Value::make_bool(true);
+            return res;
+        }
+
         if (name == "stop_assistant") {
+            RingingAlarm stopped;
+            stop_ringing_alarm(stopped);
             res["ok"] = Value::make_bool(true);
             res["stopSession"] = Value::make_bool(true);
             return res;
@@ -4627,6 +5307,67 @@ int main(int argc, char** argv) {
         return leds.needs_spectrum();
     });
 
+    struct PcmTapServer {
+        int listen_fd = -1;
+        std::vector<int> clients;
+        void start(uint16_t port) {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (listen_fd < 0) return;
+            int one = 1;
+            ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            int fl = ::fcntl(listen_fd, F_GETFL, 0);
+            if (fl >= 0) ::fcntl(listen_fd, F_SETFL, fl | O_NONBLOCK);
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = htons(port);
+            if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0 || ::listen(listen_fd, 4) < 0) {
+                ::close(listen_fd);
+                listen_fd = -1;
+                return;
+            }
+            LOGI("Main", "PCM tap TCP server listening on 127.0.0.1:%u (16kHz mono S16_LE)", port);
+        }
+        void push(const int16_t* pcm, size_t count) {
+            if (listen_fd < 0 || !pcm || count == 0) return;
+            for (;;) {
+                int cfd = ::accept(listen_fd, nullptr, nullptr);
+                if (cfd < 0) break;
+                int fl = ::fcntl(cfd, F_GETFL, 0);
+                if (fl >= 0) ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                if (clients.size() >= 4) {
+                    ::close(clients.front());
+                    clients.erase(clients.begin());
+                }
+                clients.push_back(cfd);
+            }
+            if (clients.empty()) return;
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(pcm);
+            const size_t nbytes = count * sizeof(int16_t);
+            for (auto it = clients.begin(); it != clients.end();) {
+                ssize_t w = ::send(*it, bytes, nbytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    ::close(*it);
+                    it = clients.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        ~PcmTapServer() {
+            for (int fd : clients) ::close(fd);
+            if (listen_fd >= 0) ::close(listen_fd);
+        }
+    } pcm_tap;
+    pcm_tap.start(9851);
+
+    if (::access("/data/local/openstation/wakeword/wakeword", X_OK) == 0) {
+        std::system("pgrep -x wakeword >/dev/null 2>&1 || setsid /data/local/openstation/wakeword/wakeword run "
+                    "-data /data/local/openstation/wakeword/data "
+                    "-negatives /data/local/openstation/wakeword/negatives.bin "
+                    "-listen :8780 >> /data/local/openstation/wakeword/wakeword.log 2>&1 </dev/null &");
+    }
+
     audio.set_playback_reference_sink([&](const int16_t* pcm, size_t count) {
         assistant.feed_playback_16k(pcm, count);
     });
@@ -4672,12 +5413,14 @@ fi
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input) {
+            pcm_tap.push(pcm, count);
             DaemonConfig c_snap;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 c_snap = cfg;
             }
-            if (c_snap.assistant.enabled && c_snap.assistant.mode == "gemini") {
+            if (c_snap.assistant.enabled &&
+                (c_snap.assistant.mode == "gemini" || c_snap.assistant.mode == "omniroute")) {
                 assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input);
             }
             if (c_snap.wyoming.enabled && (c_snap.assistant.mode == "wyoming" || !c_snap.assistant.enabled)) {
@@ -4702,6 +5445,11 @@ fi
     });
 
     mqtt.start(start_cfg.mqtt, [&](const std::string& topic_suffix, const std::string& payload) {
+        if (topic_suffix == "volume/set") {
+            int vol_pct = std::clamp(atoi(payload.c_str()), 0, 100);
+            set_android_volume_pct(vol_pct, true);
+            return;
+        }
         DaemonConfig next_c;
         bool dirty = false;
         {
@@ -4749,6 +5497,22 @@ fi
                     cfg.audio.output_route = payload;
                     dirty = true;
                 }
+            } else if (topic_suffix == "screen_mode/set") {
+                std::string m = (payload == "visualizer") ? "spectrum" : payload;
+                if (is_valid_screen_mode(m)) {
+                    cfg.led_screen.mode = m;
+                    dirty = true;
+                }
+            } else if (topic_suffix == "screen_text/set") {
+                cfg.led_screen.text = payload.substr(0, 120);
+                if (!cfg.led_screen.text.empty()) {
+                    cfg.led_screen.mode = "text";
+                }
+                dirty = true;
+            } else if (topic_suffix == "screen_brightness/set") {
+                cfg.led_screen.brightness = std::clamp(atoi(payload.c_str()), 0, 100);
+                cfg.led_screen.auto_brightness = false;
+                dirty = true;
             }
             if (dirty) {
                 cfg.sanitize_and_validate();
@@ -4854,6 +5618,8 @@ fi
         Value public_config = c.to_json();
         public_config["assistant"]["geminiApiKey"] = Value::make_str("");
         public_config["assistant"]["geminiApiKeySet"] = Value::make_bool(!c.assistant.gemini_api_key.empty());
+        public_config["assistant"]["omnirouteApiKey"] = Value::make_str("");
+        public_config["assistant"]["omnirouteApiKeySet"] = Value::make_bool(!c.assistant.omniroute_api_key.empty());
         public_config["mqtt"]["password"] = Value::make_str("");
         public_config["mqtt"]["passwordConfigured"] = Value::make_bool(!c.mqtt.password.empty());
         public_config["mqtt"]["passwordSet"] = Value::make_bool(!c.mqtt.password.empty());
@@ -4863,6 +5629,12 @@ fi
         }
         root["alarms"] = public_config["alarms"];
         root["ringingAlarm"] = ringing_alarm_json();
+        {
+            Value nm = Value::make_obj();
+            nm["active"] = Value::make_bool(night_mode_active.load());
+            nm["sunriseProgress"] = Value::make_num(sunrise_progress_live.load());
+            root["nightMode"] = std::move(nm);
+        }
         root["config"] = std::move(public_config);
         return root;
     };
@@ -5710,6 +6482,30 @@ fi
                 }
                 json::Value pr = probe_gemini_live_json(key, model, proxy);
                 return HttpResponse::json(pr.dump(-1), 200);
+            }
+            if ((req.method == "GET" || req.method == "POST") && req.path == "/api/omniroute/models") {
+                DaemonConfig c;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    c = cfg;
+                }
+                std::string url = c.assistant.omniroute_url;
+                std::string key = c.assistant.omniroute_api_key;
+                if (req.method == "POST" && !req.body.empty()) {
+                    json::Value v;
+                    if (json::Parser::parse(req.body, v) && v.is_obj()) {
+                        if (auto* u = v.get("omnirouteUrl"); u && u->is_str() && !trim_ws_copy(u->as_str()).empty()) {
+                            url = trim_ws_copy(u->as_str());
+                        }
+                        if (auto* k = v.get("omnirouteApiKey"); k && k->is_str() && !trim_ws_copy(k->as_str()).empty()) {
+                            key = trim_ws_copy(k->as_str());
+                        }
+                    }
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["models"] = omniroute_list_models(url, key);
+                return HttpResponse::json(out.dump(-1), 200);
             }
             if (req.method == "POST" && req.path == "/api/assistant/agent_mode") {
                 json::Value v;
@@ -6819,6 +7615,8 @@ fi
         }
     });
 
+    ensure_zb_bridge_started();
+
     // Non-blocking loopback UDP 8087 receiver for low-overhead visualizer spectrum updates (96-byte float[24] or JSON)
     int spec_udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (spec_udp_fd >= 0) {
@@ -6844,6 +7642,8 @@ fi
     auto last_voice_udp_tp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     auto last_ws_tp = std::chrono::steady_clock::now();
     auto last_mqtt_tp = std::chrono::steady_clock::now();
+    auto last_ext_spec_tp = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto last_stream_probe_tp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
     while (!g_stop.load()) {
         if (!initial_udp_synced && is_udp_port_bound(8086)) {
@@ -6892,6 +7692,44 @@ fi
                             bool pl = v.get("playing") ? v.get("playing")->as_bool(false) : false;
                             ext_music_playing.store(pl);
                             update_led_music_playing();
+                        } else if (cmd_v && cmd_v->is_str() && cmd_v->as_str() == "volume_state") {
+                            if (const auto* m = v.get("max"); m && m->is_num()) {
+                                android_vol_max.store(std::clamp(m->as_int(15), 1, 200));
+                            }
+                            int applied_pct = 0;
+                            bool suppressed = false;
+                            {
+                                std::lock_guard<std::mutex> lk(vol_apply_mu);
+                                int64_t age_ms = steady_ms_now() - last_daemon_vol_cmd_ms.load();
+                                bool force = v.get("force") ? v.get("force")->as_bool(false) : false;
+                                if (!force && age_ms >= 0 && age_ms < 900) {
+                                    suppressed = true;
+                                } else {
+                                    int pct = volume_osd_pct.load();
+                                    if (const auto* p = v.get("percent"); p && p->is_num()) {
+                                        pct = std::clamp(p->as_int(pct), 0, 100);
+                                        volume_osd_pct.store(pct);
+                                    }
+                                    bool first_sync = !first_vol_state_seen.exchange(true);
+                                    apply_curve_unlocked(pct, first_sync, true, false);
+                                    reconcile_unlocked();
+                                    applied_pct = pct;
+                                }
+                            }
+                            if (!suppressed) {
+                                bool show_osd = v.get("showOsd") ? v.get("showOsd")->as_bool(true) : true;
+                                if (show_osd) {
+                                    leds.trigger_volume_osd(applied_pct);
+                                } else {
+                                    leds.update_volume_osd_if_active(applied_pct);
+                                }
+                            }
+                        } else if (cmd_v && cmd_v->is_str() && cmd_v->as_str() == "bt_adapter_state") {
+                            bool en = v.get("enabled") ? v.get("enabled")->as_bool(false) : false;
+                            bool disc = en && (v.get("discoverable") ? v.get("discoverable")->as_bool(false) : false);
+                            bluetooth_enabled.store(en);
+                            bluetooth_discoverable.store(disc);
+                            if (!disc) bt_discoverable_until_ms.store(0);
                         }
                         const json::Value* arr = v.get("bands");
                         if (arr && arr->is_arr()) {
@@ -6906,6 +7744,14 @@ fi
                 }
             }
             if (has_latest) {
+                float max_band = 0.0f;
+                for (float b : latest_bands) max_band = std::max(max_band, b);
+                if (max_band > 0.02f && !assistant.is_active() && !audio.is_playback_or_tail_active(250)) {
+                    last_ext_spec_tp = std::chrono::steady_clock::now();
+                    if (!ext_spec_playing.exchange(true)) {
+                        update_led_music_playing();
+                    }
+                }
                 audio.push_external_spectrum(latest_bands);
             }
         }
@@ -6918,6 +7764,32 @@ fi
             (now - last_fast_reconcile_tp) >= std::chrono::milliseconds(150)) {
             last_fast_reconcile_tp = now;
             reconcile_volume_if_drifted();
+        }
+        if (ext_spec_playing.load() &&
+            (assistant.is_active() || audio.is_playback_or_tail_active(250) ||
+             (now - last_ext_spec_tp) > std::chrono::milliseconds(1100))) {
+            ext_spec_playing.store(false);
+            update_led_music_playing();
+        }
+        if ((now - last_stream_probe_tp) >= std::chrono::milliseconds(250)) {
+            last_stream_probe_tp = now;
+            using IsStreamActiveFn = int (*)(int, bool*, uint32_t);
+            static IsStreamActiveFn is_stream_active_fn = nullptr;
+            static bool fn_probed = false;
+            if (!fn_probed) {
+                fn_probed = true;
+                if (void* lib = dlopen("/system/lib64/libaudioclient.so", RTLD_NOW)) {
+                    is_stream_active_fn = reinterpret_cast<IsStreamActiveFn>(
+                        dlsym(lib, "_ZN7android11AudioSystem14isStreamActiveE19audio_stream_type_tPbj"));
+                }
+            }
+            if (is_stream_active_fn) {
+                bool act1 = false; // 1 = AUDIO_STREAM_SYSTEM (Bluetooth A2DP Sink)
+                is_stream_active_fn(1, &act1, 0);
+                if (bt_stream_playing.exchange(act1) != act1) {
+                    update_led_music_playing();
+                }
+            }
         }
         bool v_act = assistant.is_active() || audio.is_playback_or_tail_active(250);
         if ((v_act && (now - last_voice_udp_tp) >= std::chrono::milliseconds(45)) ||
@@ -6977,7 +7849,11 @@ fi
                     c.audio.output_route,
                     leds.current_lux(),
                     mc_temp,
-                    inputs.headphone_plugged());
+                    inputs.headphone_plugged(),
+                    volume_osd_pct.load(),
+                    c.led_screen.mode,
+                    c.led_screen.text,
+                    c.led_screen.brightness);
             }
         }
 
@@ -6989,6 +7865,7 @@ fi
                 plugin_sched_busy.store(false);
             }).detach();
         }
+        night_and_sunrise_tick(false);
 
         int sleep_ms = v_act ? 50 : (ws_cnt > 0 ? 100 : 250);
         if (spec_udp_fd >= 0) {

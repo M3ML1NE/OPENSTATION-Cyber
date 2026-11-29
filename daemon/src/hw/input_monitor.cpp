@@ -48,7 +48,7 @@ void InputMonitor::scan_devices() {
         }
         if (already_open) continue;
 
-        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
 
         char name[128] = {0};
@@ -138,6 +138,7 @@ void InputMonitor::poll_loop() {
 
     MuteButtonTracker mute_tracker;
     clock::time_point last_home_press_tp{};
+    clock::time_point last_power_press_tp{};
     clock::time_point last_rescan_tp = clock::now();
 
     while (running_.load()) {
@@ -278,6 +279,13 @@ void InputMonitor::poll_loop() {
                     } else if (ev.code == KEY_PLAYPAUSE || ev.code == KEY_PLAYCD) {
                         if (fds_[i].play_gesture.event(ev.value, ev_now, true, 650, 360) == RemoteGesture::Double && cb_) {
                             cb_(HwEventType::RemotePlayDouble);
+                        }
+                    } else if (ev.value == 1 && (ev.code == KEY_POWER || ev.code == KEY_SLEEP || ev.code == KEY_WAKEUP)) {
+                        auto pnow = clock::now();
+                        if (pnow - last_power_press_tp >= std::chrono::milliseconds(600)) {
+                            last_power_press_tp = pnow;
+                            LOGI("InputMonitor", "Remote Power key detected (%d on %s) -> RemotePowerPress", ev.code, fds_[i].name.c_str());
+                            if (cb_) cb_(HwEventType::RemotePowerPress);
                         }
                     } else if (ev.value == 1 && (ev.code == 172 || ev.code == 102 || ev.code == 174 || ev.code == 171 || ev.code == 377)) {
                         auto hnow = clock::now();

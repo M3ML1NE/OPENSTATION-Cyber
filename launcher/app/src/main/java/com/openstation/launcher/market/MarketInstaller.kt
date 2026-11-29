@@ -24,6 +24,48 @@ object MarketInstaller {
     private const val DAEMON_BASE = "http://127.0.0.1:8080"
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    fun ensureDefaultSslContext() {
+        try {
+            javax.net.ssl.SSLContext.getDefault()
+            return
+        } catch (_: Throwable) {
+        }
+        try {
+            val ks = try {
+                java.security.KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+            } catch (_: Throwable) {
+                val cf = java.security.cert.CertificateFactory.getInstance("X.509")
+                java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType()).apply {
+                    load(null, null)
+                    val dir = File("/system/etc/security/cacerts")
+                    dir.listFiles()?.forEach { f ->
+                        if (f.isFile) {
+                            try {
+                                FileInputStream(f).use { fis ->
+                                    setCertificateEntry(f.name, cf.generateCertificate(fis))
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+            }
+            val tmf = try {
+                javax.net.ssl.TrustManagerFactory.getInstance("PKIX", "AndroidOpenSSL")
+            } catch (_: Throwable) {
+                javax.net.ssl.TrustManagerFactory.getInstance(
+                    javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()
+                )
+            }
+            tmf.init(ks)
+            val sc = javax.net.ssl.SSLContext.getInstance("TLS")
+            sc.init(null, tmf.trustManagers, null)
+            javax.net.ssl.SSLContext.setDefault(sc)
+            javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(sc.socketFactory)
+        } catch (_: Throwable) {
+        }
+    }
+
     interface TaskListener {
         fun onStage(event: InstallStageEvent)
         fun onSuccess(message: String)
@@ -31,6 +73,7 @@ object MarketInstaller {
     }
 
     fun checkDaemonOnline(): Boolean {
+        ensureDefaultSslContext()
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("$DAEMON_BASE/api/status").openConnection() as HttpURLConnection).apply {

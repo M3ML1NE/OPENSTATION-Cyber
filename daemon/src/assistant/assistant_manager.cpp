@@ -1,6 +1,7 @@
 #include "assistant/listening_deadline.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "assistant/live_turn_policy.hpp"
+#include "assistant/omniroute_client.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "assistant/assistant_personalization.hpp"
 #include "assistant/assistant_intents.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -266,7 +268,7 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
                                                   int mic_sensitivity,
                                                   bool stock_active) {
     WakeWordSettings ww;
-    const bool voice_enabled = c.enabled && c.mode == "gemini";
+    const bool voice_enabled = c.enabled && (c.mode == "gemini" || c.mode == "omniroute");
     ww.kws_enabled = voice_enabled && c.wake_word_enabled && !stock_active;
     ww.quick_commands = voice_enabled && c.quick_commands;
     ww.enabled = ww.kws_enabled || ww.quick_commands;
@@ -310,7 +312,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
             std::lock_guard<std::mutex> lk(cfg_mu_);
             c = cfg_;
         }
-        if (!c.enabled || c.mode != "gemini" || !c.wake_word_enabled) return;
+        if (!c.enabled || (c.mode != "gemini" && c.mode != "omniroute") || !c.wake_word_enabled) return;
 
         const auto st = state_.load();
         if (st == AssistantState::Speaking) {
@@ -331,12 +333,12 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         quick_pcm_cv_.notify_one();
     });
 
-    if (cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands) start_quick_command_worker();
+    if (cfg.enabled && (cfg.mode == "gemini" || cfg.mode == "omniroute") && cfg.quick_commands) start_quick_command_worker();
     LOGI("Assistant", "Manager started (mode=%s, model=%s, wake=%s, hasKey=%s)",
          cfg.mode.c_str(),
-         cfg.gemini_model.c_str(),
+         cfg.mode == "omniroute" ? cfg.omniroute_model.c_str() : cfg.gemini_model.c_str(),
          cfg.wake_word_enabled ? "on" : "off",
-         cfg.gemini_api_key.empty() ? "no" : "yes");
+         (cfg.mode == "omniroute" ? !cfg.omniroute_api_key.empty() : !cfg.gemini_api_key.empty()) ? "yes" : "no");
     return true;
 }
 
@@ -399,7 +401,7 @@ void AssistantManager::start_quick_command_worker() {
             if (command.command == QuickCommand::None) continue;
             {
                 std::lock_guard<std::mutex> lock(cfg_mu_);
-                if (!cfg_.enabled || !cfg_.quick_commands || cfg_.mode != "gemini") continue;
+                if (!cfg_.enabled || !cfg_.quick_commands || (cfg_.mode != "gemini" && cfg_.mode != "omniroute")) continue;
             }
             if (!running_ || mic_muted_ || is_active()) continue;
             cb_.quick_command(command);
@@ -419,7 +421,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         if (cfg.google_search != cfg_.google_search || cfg.gemini_api_key != cfg_.gemini_api_key || !cfg.google_search) {
             search_quota_unsupported_.store(false);
         }
-        if (!cfg.enabled || cfg.mode != "gemini") {
+        if (!cfg.enabled || (cfg.mode != "gemini" && cfg.mode != "omniroute")) {
             stop_cur = true;
         }
         const bool prev_stock = use_stock_wake_config(cfg_);
@@ -441,7 +443,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
     } else {
         wake_word_.update_settings(ww);
     }
-    if (cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands) start_quick_command_worker();
+    if (cfg.enabled && (cfg.mode == "gemini" || cfg.mode == "omniroute") && cfg.quick_commands) start_quick_command_worker();
     if (stop_cur) {
         stop_session("mode_changed");
     }
@@ -492,7 +494,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         c = cfg_;
         sens = mic_sensitivity_;
     }
-    if (!c.enabled || c.mode != "gemini") {
+    if (!c.enabled || (c.mode != "gemini" && c.mode != "omniroute")) {
         return;
     }
 
@@ -520,10 +522,11 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
 
     const AssistantState st = state_.load();
     const bool idle = st == AssistantState::Idle || st == AssistantState::Error;
+    const bool alarm_active = cb_.is_alarm_ringing && cb_.is_alarm_ringing();
     const bool vqe_reply = (st == AssistantState::Speaking && vqe_input);
     const bool wake_during_reply = vqe_reply && c.wake_word_enabled;
     if (idle || vqe_reply) {
-        if (idle && (now_ms < wake_suppress_until_ms_.load() || playback_active)) return;
+        if (idle && (now_ms < wake_suppress_until_ms_.load() || (!alarm_active && playback_active))) return;
 
         // Keep the words that immediately follow the wake phrase or voice barge-in.
         size_t max_pre = static_cast<size_t>(std::max(0, c.pre_roll_ms)) * 16U;
@@ -592,7 +595,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         if ((idle || wake_during_reply) &&
             (!stock_active ? (c.wake_word_enabled || (idle && c.quick_commands)) : (idle && c.quick_commands))) {
             wake_word_.set_paused(false);
-            wake_word_.feed_audio_16k(samples, count, noise_rms, wake_during_reply);
+            wake_word_.feed_audio_16k(samples, count, noise_rms, wake_during_reply || alarm_active);
         } else if (!idle && !wake_during_reply) {
             wake_word_.set_paused(true);
         }
@@ -750,16 +753,20 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         c = cfg_;
     }
-    if (!c.enabled || c.mode != "gemini") {
+    if (!c.enabled || (c.mode != "gemini" && c.mode != "omniroute")) {
         set_error("Ассистент отключён в настройках", false);
         return false;
     }
-    if (c.gemini_api_key.empty()) {
+    if (c.mode == "gemini" && c.gemini_api_key.empty()) {
         set_error("Gemini API ключ не задан", true);
         return false;
     }
+    if (c.mode == "omniroute" && c.omniroute_url.empty()) {
+        set_error("Omniroute URL не задан", true);
+        return false;
+    }
 
-    if (is_active()) {
+    if (c.mode != "omniroute" && is_active()) {
         if (cb_.clear_playback) cb_.clear_playback();
         {
             std::lock_guard<std::mutex> lk(tx_mu_);
@@ -804,7 +811,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         std::lock_guard<std::mutex> lk(cfg_mu_);
         c = cfg_;
     }
-    if (!c.enabled || c.mode != "gemini") {
+    if (!c.enabled || (c.mode != "gemini" && c.mode != "omniroute")) {
         set_error("Ассистент отключён или выбран режим Wyoming", false);
         return false;
     }
@@ -812,9 +819,14 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         set_error("Микрофон выключен (MUTE)", true);
         return false;
     }
-    if (c.gemini_api_key.empty()) {
+    if (c.mode == "gemini" && c.gemini_api_key.empty()) {
         set_error("Не задан Gemini API ключ (настройте в Web UI -> Алиса)", !announcement);
         if (!announcement && cb_.show_screen_text) cb_.show_screen_text("НЕТ КЛЮЧА", 255, 80, 80, 2800);
+        return false;
+    }
+    if (c.mode == "omniroute" && c.omniroute_url.empty()) {
+        set_error("Не задан Omniroute URL (настройте в Web UI -> Ассистент)", !announcement);
+        if (!announcement && cb_.show_screen_text) cb_.show_screen_text("НЕТ URL", 255, 80, 80, 2800);
         return false;
     }
 
@@ -822,6 +834,12 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     // stop() may have joined the session thread while we waited for the lock; don't spawn an unjoined one.
     if (!running_.load()) return false;
     if (announcement && is_active()) return false;
+    if (src == TriggerSource::WakeWord && interrupted_session == 0 &&
+        cb_.stop_alarm_if_ringing && cb_.stop_alarm_if_ringing()) {
+        LOGI("Assistant", "Wake word '%s' dismissed ringing alarm", wake_kw.c_str());
+        wake_suppress_until_ms_.store(steady_now_ms() + 1800);
+        return true;
+    }
     if (interrupted_session != 0) {
         if (session_seq_.load() != interrupted_session || !is_active() ||
             mic_muted_.load() || remote_turn_.load()) return false;
@@ -1071,6 +1089,10 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "- Блютуз (bluetooth_control): на команды «включи блютуз», «включить блютуз», «подключи телефон по блютуз», «режим блютуз», «вруби блютуз» "
               "ВСЕГДА сразу вызывай bluetooth_control(action=\"discoverable\"). Колонка станет видимой на телефоне как OpenStation Max, и пользователь сможет "
               "транслировать музыку с телефона на Станцию (A2DP Sink). На «выключи блютуз», «отключи блютуз» вызывай bluetooth_control(action=\"disable\").\n"
+              "- Умный дом Home Assistant (ha_list_entities, ha_call_service): на команды управления домом («включи свет», «выключи розетку», «какая температура дома») "
+              "сначала вызови ha_list_entities чтобы найти точный entity_id, затем ha_call_service с нужным service (turn_on/turn_off/toggle и т.д.).\n"
+              "- Радио и фоновые звуки сна (radio_ambient_control): на «включи дождь на 30 минут», «включи белый/розовый/коричневый шум», «океан» -> action=\"play_ambient\"; "
+              "на «включи радио Рекорд / Европа Плюс / Релакс ФМ / Монте-Карло / Джаз / Лоу-фай» -> action=\"play_radio\"; на «выключи радио/шум» -> action=\"stop\".\n"
               "- Поиск пульта (find_remote): если пользователь просит найти пульт («где пульт», «найди пульт», «попищи пультом»), сразу вызывай find_remote().\n"
               "- Настройка пульта (setup_remote): при просьбе «настрой пульт», «подключи пульт» или «сопряги пульт» сразу вызывай setup_remote(), это открывает интерактивную пошаговую инструкцию и поиск BLE-пульта на телевизоре.\n"
               "- Перезагрузка демона и службы (device_power): если пользователь просит перезагрузить или перезапустить демон, ассистента, службу или оболочку OpenStation («перезагрузи демон», «перезапусти демон», «рестарт демона/сервиса»), ВСЕГДА вызывай device_power(action=\"restart_daemon\") и кратко подтверди 1 фразой («Перезагружаю демон, вернусь через пару секунд»). НИКОГДА не перезапускай openstationd через shell_exec или adb_exec (убийство процесса через дочерний shell прервёт перезапуск).\n"
@@ -1519,6 +1541,48 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
 
     {
         Value p = Value::make_obj();
+        p["domain"] = make_prop("STRING", "Optional domain: light, switch, fan, cover, climate, vacuum, media_player, scene, script, sensor, binary_sensor");
+        p["search"] = make_prop("STRING", "Optional Russian or English substring to match entity_id or friendly_name");
+        decls.push(make_func_decl(
+            "ha_list_entities",
+            "List Home Assistant smart-home entities and their current states.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["domain"] = make_prop("STRING", "Entity domain e.g. light, switch, climate, cover, script, scene");
+        p["service"] = make_prop("STRING", "Service name e.g. turn_on, turn_off, toggle, set_temperature");
+        p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id");
+        p["data"] = make_prop("STRING", "Optional JSON object string of extra parameters");
+        decls.push(make_func_decl(
+            "ha_call_service",
+            "Call a Home Assistant service to control a smart-home device or scene.",
+            std::move(p),
+            {"domain", "service", "entity_id"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["action"] = make_enum_prop("Playback action", {"play_ambient", "play_radio", "stop"});
+        p["preset"] = make_enum_prop("Sound or radio preset",
+                                     {"rain", "white_noise", "pink_noise", "brown_noise", "ocean",
+                                      "record", "europa_plus", "relax_fm", "monte_carlo", "jazz", "lofi"});
+        p["url"] = make_prop("STRING", "Optional custom HTTP/HTTPS radio stream URL");
+        p["sleep_minutes"] = make_prop("INTEGER", "Optional sleep timer in minutes (1..480)");
+        decls.push(make_func_decl(
+            "radio_ambient_control",
+            "Play offline sleep/ambient sounds (rain, white/pink/brown noise, ocean) or internet radio streams with optional sleep timer, or stop them.",
+            std::move(p),
+            {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
         p["icon"] = make_enum_prop(
             "Task icon to display smoothly on the 25x16 front LED matrix",
             {"youtube", "music", "telegram", "browser", "search", "tv", "eq", "timer",
@@ -1635,11 +1699,260 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     return msg;
 }
 
+void AssistantManager::session_worker_omniroute(uint64_t sid,
+                                                TriggerSource src,
+                                                std::string initial_text,
+                                                AssistantConfig cfg_snap,
+                                                bool announcement) {
+    LOGI("Assistant", "Omni session #%llu started (src=%s, model=%s, tts=%s:%d)",
+         static_cast<unsigned long long>(sid),
+         src == TriggerSource::WakeWord ? "wake" : (src == TriggerSource::Text ? "text" : "manual"),
+         cfg_snap.omniroute_model.c_str(),
+         cfg_snap.tts_host.c_str(),
+         cfg_snap.tts_port);
+
+    struct SessionCleanupGuard {
+        AssistantManager& self;
+        uint64_t sid_val;
+        ~SessionCleanupGuard() {
+            self.remote_recording_.store(false);
+            self.remote_end_pending_.store(false);
+            self.remote_turn_.store(false);
+            self.quiet_reply_active_.store(false);
+            if (self.state_.load() != AssistantState::Error) {
+                self.set_state(AssistantState::Idle);
+            }
+            self.wake_suppress_until_ms_.store(steady_now_ms() + 800);
+            self.wake_word_.set_paused(self.mic_muted_.load());
+            LOGI("Assistant", "Omni session #%llu ended, wake unpaused (paused=%d)",
+                 static_cast<unsigned long long>(sid_val), self.mic_muted_.load() ? 1 : 0);
+        }
+    } cleanup{*this, sid};
+
+    auto session_start = std::chrono::steady_clock::now();
+    const auto max_listen = std::chrono::milliseconds(8000);
+    const auto silence_after = std::chrono::milliseconds(1200);
+    const auto min_speech_listen = std::chrono::milliseconds(2200);
+    std::vector<int16_t> question;
+    bool had_speech = !initial_text.empty();
+    std::string user_text = initial_text;
+
+    if (user_text.empty()) {
+        set_state(AssistantState::Listening);
+        {
+            std::lock_guard<std::mutex> lk(pre_mu_);
+            pre_count_ = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            tx_pcm_.clear();
+        }
+        float base_noise = last_mic_rms_.load();
+        float speech_thresh = std::max(350.0f, base_noise * 1.15f);
+        auto last_speech = std::chrono::steady_clock::now();
+        while (running_.load() && !session_abort_.load()) {
+            std::vector<int16_t> chunk;
+            {
+                std::unique_lock<std::mutex> lk(tx_mu_);
+                tx_cv_.wait_for(lk, std::chrono::milliseconds(100));
+                chunk.swap(tx_pcm_);
+            }
+            if (!chunk.empty()) {
+                question.insert(question.end(), chunk.begin(), chunk.end());
+                float cur_rms = last_mic_rms_.load();
+                if (src != TriggerSource::Remote && cur_rms >= speech_thresh) {
+                    last_speech = std::chrono::steady_clock::now();
+                    had_speech = true;
+                }
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (src == TriggerSource::Remote) {
+                if (!remote_recording_.load() && !question.empty()) break;
+            } else if (had_speech && (now - last_speech) >= silence_after &&
+                       (now - session_start) >= min_speech_listen) {
+                break;
+            }
+            if ((now - session_start) >= max_listen) break;
+        }
+        if (src == TriggerSource::Remote && cb_.stop_remote_capture) {
+            cb_.stop_remote_capture();
+        }
+    }
+
+    if (session_abort_.load() || !running_.load()) return;
+    if (user_text.empty() && question.empty()) return;
+
+    LOGI("Assistant", "Omni captured %zu frames (%.1f s)", question.size(),
+         static_cast<double>(question.size()) / 16000.0);
+
+    std::string answer;
+    if (announcement && !user_text.empty()) {
+        answer = user_text;
+    } else {
+        set_state(AssistantState::Thinking);
+
+        std::string sys_prompt = !cfg_snap.omniroute_prompt.empty()
+                                     ? cfg_snap.omniroute_prompt
+                                     : personalize_system_prompt(cfg_snap.system_prompt, cfg_snap.name,
+                                                                 is_male_voice_name(cfg_snap.tts_voice));
+        sys_prompt += "\n\nДополнительные инструменты колонки:\n"
+                      "- Умный дом Home Assistant: ha_list_entities (поиск устройств/сенсоров и их состояний) и ha_call_service (управление светом, розетками, климатом, сценариями).\n"
+                      "- Радио и фоновые звуки для сна: radio_ambient_control (offline шумы: rain, white_noise, pink_noise, brown_noise, ocean; "
+                      "радио: record, europa_plus, relax_fm, monte_carlo, jazz, lofi; опционально sleep_minutes; остановка action='stop').";
+        if (cb_.get_runtime_context) {
+            std::string ctx = trim_str(cb_.get_runtime_context());
+            if (!ctx.empty()) {
+                sys_prompt += "\n\n" + ctx;
+            }
+        }
+
+        OmniReply reply = omniroute_chat(cfg_snap.omniroute_url, cfg_snap.omniroute_model,
+                                         sys_prompt, question, user_text,
+                                         json::Value::make_arr(), cfg_snap.omniroute_max_tokens,
+                                         120000, cfg_snap.omniroute_api_key);
+        if (reply.ok && reply.text.empty() && reply.tool_calls.empty()) {
+            LOGW("Assistant", "Empty Omniroute response, retrying with max_tokens=500");
+            reply = omniroute_chat(cfg_snap.omniroute_url, cfg_snap.omniroute_model,
+                                   sys_prompt, question, user_text,
+                                   json::Value::make_arr(), std::max(500, cfg_snap.omniroute_max_tokens),
+                                   120000, cfg_snap.omniroute_api_key);
+        }
+        question.clear();
+        question.shrink_to_fit();
+
+        json::Value prior = json::Value::make_arr();
+        for (int round = 0; round < 3 && reply.ok && !reply.tool_calls.empty(); ++round) {
+            if (session_abort_.load() || !running_.load()) return;
+            {
+                json::Value m = json::Value::make_obj();
+                m["role"] = json::Value::make_str("assistant");
+                m["content"] = json::Value::make_str("");
+                json::Value tcs = json::Value::make_arr();
+                for (auto& t : reply.tool_calls) {
+                    json::Value tc = json::Value::make_obj();
+                    tc["id"] = json::Value::make_str("call_" + std::to_string(round) + "_" +
+                                                     std::to_string(tcs.arr_val.size()));
+                    tc["type"] = json::Value::make_str("function");
+                    json::Value f = json::Value::make_obj();
+                    f["name"] = json::Value::make_str(t.name);
+                    f["arguments"] = json::Value::make_str(t.args_json);
+                    tc["function"] = std::move(f);
+                    tcs.push(std::move(tc));
+                }
+                m["tool_calls"] = std::move(tcs);
+                prior.push(std::move(m));
+            }
+            for (size_t ti = 0; ti < reply.tool_calls.size(); ++ti) {
+                auto& t = reply.tool_calls[ti];
+                json::Value args = json::Value::make_obj();
+                json::Parser::parse(t.args_json, args);
+                std::string call_id = "call_" + std::to_string(round) + "_" + std::to_string(ti);
+                json::Value res;
+                LOGI("Assistant", "Omni Tool Call: %s(%s)", t.name.c_str(), t.args_json.c_str());
+                if (t.name == "stop") return;
+                if (cb_.execute_tool) res = cb_.execute_tool(t.name, args);
+                else res = json::Value::make_str("tool unavailable");
+                LOGI("Assistant", "Omni Tool Result: %s", res.dump(-1).c_str());
+                if (t.name == "stop_assistant") return;
+                json::Value tr = json::Value::make_obj();
+                tr["role"] = json::Value::make_str("tool");
+                tr["tool_call_id"] = json::Value::make_str(call_id);
+                tr["content"] = json::Value::make_str(res.dump(-1));
+                prior.push(std::move(tr));
+            }
+            reply = omniroute_chat(cfg_snap.omniroute_url, cfg_snap.omniroute_model,
+                                   sys_prompt, {}, "", prior, cfg_snap.omniroute_max_tokens,
+                                   120000, cfg_snap.omniroute_api_key);
+        }
+        if (reply.ok && trim_str(reply.text).empty()) {
+            json::Value synth = json::Value::make_obj();
+            synth["role"] = json::Value::make_str("user");
+            synth["content"] = json::Value::make_str("Сформулируй краткий итоговый ответ для озвучки голосом без вызова инструментов.");
+            prior.push(std::move(synth));
+            reply = omniroute_chat(cfg_snap.omniroute_url, cfg_snap.omniroute_model,
+                                   sys_prompt, {}, "", prior, std::max(400, cfg_snap.omniroute_max_tokens),
+                                   120000, cfg_snap.omniroute_api_key);
+        }
+
+        if (!reply.ok) {
+            set_error("Omniroute: " + reply.error, src != TriggerSource::Text);
+            return;
+        }
+        answer = trim_str(reply.text);
+    }
+
+    const std::string recorded_user = user_text.empty() ? "(голос)" : user_text;
+    {
+        std::lock_guard<std::mutex> lk(hist_mu_);
+        last_user_text_ = recorded_user;
+        last_model_text_ = answer;
+        live_user_text_.clear();
+        live_model_text_.clear();
+    }
+    if (src != TriggerSource::Text || announcement) {
+        append_history("user", recorded_user);
+        emit_event("message", "user", recorded_user);
+    }
+    append_history("model", answer);
+    emit_event("message", "model", answer);
+
+    if (answer.empty() || session_abort_.load() || !running_.load()) return;
+
+    set_state(AssistantState::Speaking);
+    int rate = 22050;
+    std::vector<int16_t> tts = wyoming_tts_synthesize(cfg_snap.tts_host, cfg_snap.tts_port,
+                                                      cfg_snap.tts_voice, answer, &rate);
+    if (session_abort_.load() || !running_.load()) return;
+    if (tts.empty()) {
+        set_error("TTS пустой (wyoming недоступен?)", false);
+        return;
+    }
+
+    {
+        std::vector<int16_t> out48;
+        if (rate == 48000) {
+            out48.reserve(tts.size() * 2);
+            for (int16_t v : tts) {
+                out48.push_back(v);
+                out48.push_back(v);
+            }
+        } else {
+            double ratio = double(rate) / 48000.0;
+            size_t out_frames = static_cast<size_t>(std::ceil(tts.size() / ratio));
+            out48.resize(out_frames * 2);
+            for (size_t i = 0; i < out_frames; ++i) {
+                double p = i * ratio;
+                size_t i0 = std::min(tts.size() - 1, static_cast<size_t>(p));
+                size_t i1 = std::min(tts.size() - 1, i0 + 1);
+                double fr = p - static_cast<double>(i0);
+                int16_t v = static_cast<int16_t>(std::max(-32768.0, std::min(32767.0,
+                    tts[i0] * (1.0 - fr) + tts[i1] * fr)));
+                out48[i * 2] = v;
+                out48[i * 2 + 1] = v;
+            }
+        }
+        if (cb_.play_pcm) cb_.play_pcm(out48.data(), out48.size() / 2, 48000, 2);
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    auto speak_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (running_.load() && !session_abort_.load() &&
+           std::chrono::steady_clock::now() < speak_deadline) {
+        bool busy = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
+        if (!busy) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
 void AssistantManager::session_worker(uint64_t sid,
                                       TriggerSource src,
                                       std::string initial_text,
                                       AssistantConfig cfg_snap,
                                       bool announcement) {
+    if (cfg_snap.mode == "omniroute") {
+        session_worker_omniroute(sid, src, std::move(initial_text), std::move(cfg_snap), announcement);
+        return;
+    }
     LOGI("Assistant", "Session #%llu started (src=%s, model=%s, voice=%s)",
          static_cast<unsigned long long>(sid),
          src == TriggerSource::WakeWord ? "wake" : (src == TriggerSource::Text ? "text" : "manual"),
@@ -2073,10 +2386,11 @@ void AssistantManager::session_worker(uint64_t sid,
                     if (const auto* parts = mt->get("parts"); parts && parts->is_arr()) {
                         for (const auto& pt : parts->arr_val) {
                             if (const auto* idata = pt.get("inlineData"); idata && idata->is_obj()) {
+                                const bool use_wyoming_tts = !cfg_snap.tts_host.empty();
                                 std::string mime = idata->get("mimeType") ? idata->get("mimeType")->as_str() : "audio/pcm";
                                 std::string b64d = idata->get("data") ? idata->get("data")->as_str() : "";
                                 int rate = parse_pcm_sample_rate(mime);
-                                if (!silent_turn && rate > 0 && !b64d.empty() && cb_.play_pcm) {
+                                if (!silent_turn && !use_wyoming_tts && rate > 0 && !b64d.empty() && cb_.play_pcm) {
                                     std::vector<uint8_t> pcm_bytes = b64::decode(b64d);
                                     size_t frames = pcm_bytes.size() / 2;
                                     if (frames > 0 && !session_abort_.load()) {
@@ -2142,8 +2456,44 @@ void AssistantManager::session_worker(uint64_t sid,
                 }
 
                 if (turn_done_now) {
+                    std::string spoken_text;
+                    {
+                        std::lock_guard<std::mutex> lk(hist_mu_);
+                        spoken_text = trim_str(live_model_text_);
+                    }
                     flush_live_user();
                     flush_live_model();
+                    if (!cfg_snap.tts_host.empty() && !silent_turn && !spoken_text.empty() && !session_abort_.load()) {
+                        set_state(AssistantState::Speaking);
+                        int tts_rate = 22050;
+                        std::vector<int16_t> tts = wyoming_tts_synthesize(
+                            cfg_snap.tts_host, cfg_snap.tts_port, cfg_snap.tts_voice, spoken_text, &tts_rate);
+                        if (!tts.empty() && !session_abort_.load() && cb_.play_pcm) {
+                            std::vector<int16_t> out48;
+                            if (tts_rate == 48000) {
+                                out48.reserve(tts.size() * 2);
+                                for (int16_t v : tts) {
+                                    out48.push_back(v);
+                                    out48.push_back(v);
+                                }
+                            } else {
+                                double ratio = double(tts_rate) / 48000.0;
+                                size_t out_frames = static_cast<size_t>(std::ceil(tts.size() / ratio));
+                                out48.resize(out_frames * 2);
+                                for (size_t i = 0; i < out_frames; ++i) {
+                                    double p = i * ratio;
+                                    size_t i0 = std::min(tts.size() - 1, static_cast<size_t>(p));
+                                    size_t i1 = std::min(tts.size() - 1, i0 + 1);
+                                    double fr = p - static_cast<double>(i0);
+                                    int16_t v = static_cast<int16_t>(std::max(-32768.0, std::min(32767.0,
+                                        tts[i0] * (1.0 - fr) + tts[i1] * fr)));
+                                    out48[i * 2] = v;
+                                    out48[i * 2 + 1] = v;
+                                }
+                            }
+                            cb_.play_pcm(out48.data(), out48.size() / 2, 48000, 2);
+                        }
+                    }
                     model_turn_done = true;
                     awaiting_playback_drain = !silent_turn;
                     silent_turn = false;
@@ -2504,13 +2854,13 @@ json::Value AssistantManager::get_status_json() {
 
     obj["enabled"] = Value::make_bool(c.enabled);
     obj["mode"] = Value::make_str(c.mode);
-    obj["quickCommandsReady"] = Value::make_bool(c.enabled && c.quick_commands && c.mode == "gemini" &&
-        wake_word_.is_ready() && local_asr_ready_);
-    obj["model"] = Value::make_str("gemini-3.8-live");
-    obj["voiceName"] = Value::make_str(c.voice_name);
+    obj["quickCommandsReady"] = Value::make_bool(c.enabled && c.quick_commands &&
+        (c.mode == "gemini" || c.mode == "omniroute") && wake_word_.is_ready() && local_asr_ready_);
+    obj["model"] = Value::make_str(c.mode == "omniroute" ? c.omniroute_model : "gemini-3.8-live");
+    obj["voiceName"] = Value::make_str(c.mode == "omniroute" ? c.tts_voice : c.voice_name);
     obj["proxyHost"] = Value::make_str(c.gemini_proxy_host);
     obj["proxyActive"] = Value::make_bool(use_proxy_host_.load() && !c.gemini_proxy_host.empty());
-    obj["hasApiKey"] = Value::make_bool(!c.gemini_api_key.empty());
+    obj["hasApiKey"] = Value::make_bool(c.mode == "omniroute" ? !c.omniroute_url.empty() : !c.gemini_api_key.empty());
     obj["agentMode"] = Value::make_bool(c.agent_mode);
 
     Value hist = Value::make_arr();

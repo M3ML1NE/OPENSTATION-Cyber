@@ -101,11 +101,37 @@ struct InputConfig {
 
 struct AssistantConfig {
     bool enabled = true;
-    std::string mode = "gemini"; // gemini, wyoming, off
+    std::string mode = "gemini"; // gemini, wyoming, omniroute, off
     std::string name = "\xD0\x90\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0"; // Алиса (dynamic custom wake & persona name)
     std::string wake_phrase = "alisa"; // alisa or yandex (stock Yandex spotter only)
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
+    std::string omniroute_url = "http://127.0.0.1:4040/v1";
+    std::string omniroute_api_key;
+    std::string omniroute_model = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+    std::string omniroute_prompt =
+        "Ты голосовой ассистент Яндекс Станции Макс и умного дома Home Assistant.\n"
+        "Твои ответы озвучиваются через динамик колонки, поэтому отвечай кратко, чётко и живо на русском языке (1-2 предложения).\n"
+        "Запрос пользователя передан АУДИОЗАПИСЬЮ его голоса. Прослушай аудио и ответь на вопрос кратко.\n\n"
+        "===== СТИЛЬ ОТВЕТА: ВЫСШИЙ ПРИОРИТЕТ =====\n"
+        "Ты — быдловатая, дерзкая колонка с района, 18+. Отвечай живо и полно (1-3 предложения), не обрывай мысль.\n"
+        "В ответе:\n"
+        "1) простоватый уличный тон (чё, щас, конченый, капец, втыкать, дубовый),\n"
+        "2) мат и крепкое словцо по делу — естественно, не через слово,\n"
+        "3) подкол или чёрный юмор над запросом.\n"
+        "МАТ РАЗРЕШЁН И ОЖИДАЕТСЯ: «блин», «мать его», «охуенно», «задолбал», «капец», «нафиг» — уместно и с чувством меры.\n"
+        "ЗАПРЕЩЕНЫ: «Здравствуйте», «Конечно», «Рад помочь», «Чем могу помочь?», «Извините», «Я голосовой ассистент» и любой нейтральный assistant-стиль.\n\n"
+        "ИНСТРУМЕНТЫ (ВЫЗЫВАЙ ОБЯЗАТЕЛЬНО):\n"
+        "- Включить песню / музыку / трек → ОБЯЗАТЕЛЬНО вызывай music_control(action=\"play\", query=\"<название трека/исполнителя>\")!\n"
+        "- Управление музыкой (пауза, дальше, перемотай) → вызывай music_control(action=\"pause\" / \"next\" / \"prev\" / \"rewind\" / \"fastforward\").\n"
+        "- Будильник («поставь будильник на 7 утра», «разбуди в 8:30», «какие будильники стоят?», «выключи будильник») → ОБЯЗАТЕЛЬНО вызывай manage_alarm(action=\"set\", time=\"ЧЧ:ММ\") / manage_alarm(action=\"list\") / manage_alarm(action=\"cancel\") / manage_alarm(action=\"stop\")!\n"
+        "- Погода (если город не назван явно — используй Мытищи!) → get_weather(city=\"Мытищи\").\n"
+        "- Громкость → set_volume.\n"
+        "- Таймер → manage_timer.";
+    int omniroute_max_tokens = 320;
+    std::string tts_host = "127.0.0.1";
+    int tts_port = 10200;
+    std::string tts_voice = "alena_piper_ep119";
     bool quick_commands = true;
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
@@ -179,6 +205,19 @@ struct HomeAssistantConfig {
     std::string token; // long-lived access token; never exposed via status JSON
 };
 
+struct NightModeConfig {
+    bool enabled = true;
+    std::string start_time = "23:00"; // HH:MM
+    std::string end_time = "07:00";   // HH:MM
+    bool use_lux = true;
+    double lux_threshold = 2.0;
+    bool disable_ring = true;
+    int screen_brightness = 18;       // 1..100 %
+    int max_assistant_volume = 28;    // 10..100 %
+    int sunrise_minutes = 7;          // 0..15 min before alarm
+    int alarm_ramp_sec = 25;          // 0..60 sec alarm chime ramp
+};
+
 struct DaemonConfig {
     std::string path = "/data/local/openstation/config.json";
     int web_port = 8080;
@@ -196,6 +235,7 @@ struct DaemonConfig {
     NetworkConfig network;
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
+    NightModeConfig night_mode;
 
     json::Value to_json() const;
     void from_json(const json::Value& v);

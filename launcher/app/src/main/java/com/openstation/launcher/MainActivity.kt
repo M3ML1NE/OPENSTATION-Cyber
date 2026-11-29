@@ -411,6 +411,7 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        com.openstation.launcher.market.MarketInstaller.ensureDefaultSslContext()
         super.onCreate(savedInstanceState)
         activeInstance = this
         window.setBackgroundDrawable(null)

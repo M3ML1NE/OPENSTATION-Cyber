@@ -13,7 +13,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -35,11 +39,15 @@ import java.net.InetSocketAddress
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Random
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+import kotlin.math.PI
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class StationAudioService : Service() {
@@ -51,6 +59,8 @@ class StationAudioService : Service() {
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val ACTION_AVRCP_VOLUME_EVENT = "android.bluetooth.avrcp-controller.profile.action.VOLUME_EVENT"
+        private const val EXTRA_AVRCP_VOLUME = "android.bluetooth.avrcp-controller.profile.extra.VOLUME"
         const val ACTION_SET_EQ = "com.openstation.launcher.SET_EQ"
         const val EXTRA_PRESET = "preset"
         const val ACTION_MUSIC_CMD = "com.openstation.launcher.SERVICE_MUSIC_CMD"
@@ -126,8 +136,28 @@ class StationAudioService : Service() {
     private var volPushThread: HandlerThread? = null
     private var volPushHandler: Handler? = null
     private val pendingVolPush = Runnable {
-        if (running) pushVolumeStateToDaemon(showOsd = true)
+        if (running) pushVolumeStateToDaemon(showOsd = true, force = false)
     }
+    private val pendingAvrcpVolPush = Runnable {
+        if (running) pushVolumeStateToDaemon(showOsd = true, force = true)
+    }
+    private val radioLock = Any()
+    private val radioGen = AtomicInteger(0)
+    @Volatile
+    private var ambientThread: Thread? = null
+    @Volatile
+    private var radioPlayer: MediaPlayer? = null
+    private val sleepStopRunnable = Runnable {
+        stopAmbientRadio(showToast = true, toastText = "Таймер сна завершён")
+    }
+    private val radioStations = mapOf(
+        "record" to ("Radio Record" to "https://radiorecord.hostingradio.ru/rr_main96.aacp"),
+        "europa_plus" to ("Европа Плюс" to "https://ep256.hostingradio.ru:8052/europaplus256.mp3"),
+        "relax_fm" to ("Relax FM" to "https://pub0101.101.ru:8000/stream/air/aac/64/200"),
+        "monte_carlo" to ("Monte Carlo" to "https://montecarlo.hostingradio.ru/montecarlo96.aacp"),
+        "jazz" to ("Radio Jazz" to "https://nashe1.hostingradio.ru/jazz-128.mp3"),
+        "lofi" to ("Record Lo-Fi" to "https://radiorecord.hostingradio.ru/lofi96.aacp")
+    )
 
     private val bandFreqs = floatArrayOf(31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
 
@@ -185,12 +215,51 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun syncSystemVolumeForAvrcp() {
+        try {
+            val curM = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxM = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            val maxS = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+            val idxS = ((curM.toDouble() / maxM) * maxS).roundToInt().coerceIn(0, maxS)
+            if (audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != idxS) {
+                audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, idxS, 0)
+            }
+        } catch (_: Throwable) {}
+    }
+
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: ""
+            if (action == ACTION_AVRCP_VOLUME_EVENT) {
+                val avrcpVol = intent?.getIntExtra(EXTRA_AVRCP_VOLUME, -1) ?: -1
+                if (avrcpVol in 0..127) {
+                    val pct = ((avrcpVol * 100.0) / 127.0).roundToInt().coerceIn(0, 100)
+                    val maxM = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                    val idxM = ((pct / 100.0) * maxM).roundToInt().coerceIn(0, maxM)
+                    lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
+                    if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != idxM) {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idxM, 0)
+                    }
+                    lastRemoteVolCmdMs = 0L
+                    showCurrentVolumeOverlay()
+                    val h = volPushHandler
+                    if (h != null) {
+                        h.removeCallbacks(pendingVolPush)
+                        h.removeCallbacks(pendingAvrcpVolPush)
+                        h.post(pendingAvrcpVolPush)
+                    } else {
+                        thread(isDaemon = true) {
+                            pushVolumeStateToDaemon(showOsd = true, force = true)
+                        }
+                    }
+                }
+                return
+            }
             val stream = intent?.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) ?: -1
             if (stream == AudioManager.STREAM_MUSIC || stream == -1) {
                 val fromDaemon = (SystemClock.elapsedRealtime() - lastRemoteVolCmdMs) < 900L
                 if (fromDaemon) return
+                syncSystemVolumeForAvrcp()
                 showCurrentVolumeOverlay()
                 val h = volPushHandler
                 if (h != null) {
@@ -198,7 +267,7 @@ class StationAudioService : Service() {
                     h.postDelayed(pendingVolPush, 25L)
                 } else {
                     thread(isDaemon = true) {
-                        pushVolumeStateToDaemon(showOsd = true)
+                        pushVolumeStateToDaemon(showOsd = true, force = false)
                     }
                 }
             }
@@ -230,6 +299,7 @@ class StationAudioService : Service() {
             val vf = IntentFilter().apply {
                 addAction(ACTION_VOLUME_CHANGED)
                 addAction(ACTION_STREAM_MUTE_CHANGED)
+                addAction(ACTION_AVRCP_VOLUME_EVENT)
             }
             registerReceiver(volumeReceiver, vf)
         } catch (t: Throwable) {
@@ -252,6 +322,7 @@ class StationAudioService : Service() {
         startUdpCommandLoop()
         startVisualizerLoop()
         startVolumeSyncLoop()
+        thread(isDaemon = true) { syncBluetoothAdapterState() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -305,6 +376,7 @@ class StationAudioService : Service() {
         releaseEffects()
         try { visualizer?.release() } catch (_: Throwable) {}
         visualizerActive = false
+        stopAmbientRadio()
         super.onDestroy()
     }
 
@@ -510,7 +582,17 @@ class StationAudioService : Service() {
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
                     val direction = if (dir >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
                     for (i in 0 until steps) {
-                        audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, flags)
+                        // Adjust STREAM_SYSTEM so AvrcpControllerStateMachine receives
+                        // VOLUME_CHANGED_ACTION (stream=1) and syncs volume to BT PC/phone;
+                        // on Yandex Station Max STREAM_SYSTEM is aliased to STREAM_MUSIC.
+                        audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, direction, flags)
+                    }
+                    val curS = audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM)
+                    val maxS = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+                    val maxM = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                    val targetM = ((curS.toDouble() / maxS) * maxM).roundToInt().coerceIn(0, maxM)
+                    if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != targetM) {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetM, flags)
                     }
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) showCurrentVolumeOverlay()
@@ -534,10 +616,17 @@ class StationAudioService : Service() {
                     val showUi = obj.optBoolean("showUi", false)
                     val showOsd = obj.optBoolean("showOsd", true)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
+                    val maxS = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+                    val idxS = ((pct / 100.0) * maxS).roundToInt().coerceIn(0, maxS)
                     val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                     val idx = ((pct / 100.0) * maxV).roundToInt().coerceIn(0, maxV)
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, flags)
+                    // Set STREAM_SYSTEM first so AudioService emits VOLUME_CHANGED_ACTION
+                    // for stream=1, which triggers AVRCP Absolute Volume update to BT PC/phone.
+                    audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, idxS, flags)
+                    if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != idx) {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, flags)
+                    }
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) {
                         val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
@@ -611,6 +700,7 @@ class StationAudioService : Service() {
                     openYandexMusicActivity(obj.optString("tab", ""), obj.optBoolean("openLogin", false))
                 }
                 "play_my_wave" -> {
+                    stopAmbientRadio()
                     val mood = obj.optString("mood", "any")
                     val seed = obj.optString("seed", "")
                     val openUi = obj.optBoolean("openUi", false)
@@ -618,10 +708,21 @@ class StationAudioService : Service() {
                     if (openUi) openYandexMusicActivity("wave")
                 }
                 "play_query" -> {
+                    stopAmbientRadio()
                     val q = obj.optString("query", "")
                     val openUi = obj.optBoolean("openUi", false)
                     musicPlayer.playQuery(q, openUiOnAuthNeeded = true)
                     if (openUi) openYandexMusicActivity("search")
+                }
+                "radio_play" -> {
+                    val mode = obj.optString("mode", "ambient")
+                    val preset = obj.optString("preset", "rain")
+                    val customUrl = obj.optString("url", "")
+                    val sleepMin = obj.optInt("sleepMinutes", 0).coerceIn(0, 480)
+                    startAmbientRadio(mode, preset, customUrl, sleepMin)
+                }
+                "radio_stop" -> {
+                    stopAmbientRadio(showToast = true, toastText = "Воспроизведение остановлено")
                 }
                 "music_oauth" -> {
                     val tok = obj.optString("token", "").trim()
@@ -781,18 +882,220 @@ class StationAudioService : Service() {
 
     private fun handleMusicAction(rawAction: String) {
         when (rawAction.trim().uppercase()) {
-            "PLAY", "PLAY_PAUSE", "TOGGLE" -> musicPlayer.togglePlayPause()
-            "RESUME", "PLAY_ONLY" -> musicPlayer.play()
+            "PLAY", "PLAY_PAUSE", "TOGGLE" -> {
+                stopAmbientRadio()
+                musicPlayer.togglePlayPause()
+            }
+            "RESUME", "PLAY_ONLY" -> {
+                stopAmbientRadio()
+                musicPlayer.play()
+            }
             "PAUSE" -> musicPlayer.pause()
-            "STOP" -> musicPlayer.stop()
+            "STOP" -> {
+                stopAmbientRadio()
+                musicPlayer.stop()
+            }
             "MOVE_FORWARD", "NEXT" -> musicPlayer.next()
             "MOVE_BACKWARD", "PREV", "PREVIOUS" -> musicPlayer.prev()
             "LIKE" -> musicPlayer.toggleLikeCurrent()
             "DISLIKE" -> musicPlayer.dislikeCurrent()
-            "PLAY_LIKED", "LIKED" -> musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
-            "PLAY_CHART", "CHART" -> musicPlayer.playChartTracks()
-            "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)
+            "PLAY_LIKED", "LIKED" -> {
+                stopAmbientRadio()
+                musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
+            }
+            "PLAY_CHART", "CHART" -> {
+                stopAmbientRadio()
+                musicPlayer.playChartTracks()
+            }
+            "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> {
+                stopAmbientRadio()
+                musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)
+            }
             else -> Log.w(TAG, "Unknown music_action: $rawAction")
+        }
+    }
+
+    private fun stopAmbientRadio(showToast: Boolean = false, toastText: String = "") {
+        radioGen.incrementAndGet()
+        handler.removeCallbacks(sleepStopRunnable)
+        synchronized(radioLock) {
+            ambientThread?.interrupt()
+            ambientThread = null
+            try { radioPlayer?.stop() } catch (_: Throwable) {}
+            try { radioPlayer?.release() } catch (_: Throwable) {}
+            radioPlayer = null
+        }
+        if (showToast && toastText.isNotEmpty()) {
+            volumeOverlayManager?.showToastPill("РАДИО / СОН", toastText, "#00D4FF", 2600L)
+        }
+    }
+
+    private fun startAmbientRadio(mode: String, rawPreset: String, customUrl: String, sleepMinutes: Int) {
+        val preset = rawPreset.trim().lowercase().ifEmpty { if (mode == "radio") "relax_fm" else "rain" }
+        stopAmbientRadio()
+        try {
+            if (musicPlayer.getSnapshot().playing) musicPlayer.pause()
+        } catch (_: Throwable) {}
+        val gen = radioGen.incrementAndGet()
+
+        val stationInfo = radioStations[preset]
+        val isRadio = (mode == "radio") || customUrl.isNotBlank() || stationInfo != null
+        val timerSuffix = if (sleepMinutes > 0) " · таймер $sleepMinutes мин" else ""
+
+        if (isRadio) {
+            val streamUrl = customUrl.trim().ifEmpty { stationInfo?.second ?: radioStations["relax_fm"]!!.second }
+            val stationTitle = if (customUrl.isNotBlank()) "Радио" else (stationInfo?.first ?: "Радио")
+            volumeOverlayManager?.showToastPill("ИНТЕРНЕТ-РАДИО", "$stationTitle$timerSuffix", "#00D4FF", 3200L)
+            synchronized(radioLock) {
+                if (radioGen.get() != gen) return
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    setOnPreparedListener { readyMp ->
+                        if (radioGen.get() == gen) {
+                            try { readyMp.start() } catch (t: Throwable) {
+                                Log.w(TAG, "MediaPlayer start failed: ${t.message}")
+                            }
+                        } else {
+                            try { readyMp.release() } catch (_: Throwable) {}
+                        }
+                    }
+                    setOnErrorListener { errMp, what, extra ->
+                        Log.w(TAG, "Radio stream error (preset=$preset what=$what extra=$extra)")
+                        if (radioGen.get() == gen) {
+                            volumeOverlayManager?.showToastPill("РАДИО", "Ошибка потока $stationTitle", "#F87171", 2800L)
+                        }
+                        try { errMp.release() } catch (_: Throwable) {}
+                        synchronized(radioLock) { if (radioPlayer === errMp) radioPlayer = null }
+                        true
+                    }
+                }
+                radioPlayer = mp
+                try {
+                    mp.setDataSource(streamUrl)
+                    mp.prepareAsync()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Radio setDataSource failed: ${t.message}")
+                    try { mp.release() } catch (_: Throwable) {}
+                    if (radioPlayer === mp) radioPlayer = null
+                }
+            }
+        } else {
+            val label = when (preset) {
+                "white_noise" -> "Белый шум"
+                "pink_noise" -> "Розовый шум"
+                "brown_noise" -> "Коричневый шум"
+                "ocean" -> "Шум океана"
+                else -> "Шум дождя"
+            }
+            volumeOverlayManager?.showToastPill("ЗВУКИ ДЛЯ СНА", "$label$timerSuffix", "#7C3AED", 3200L)
+            val t = thread(name = "AmbientSynth-$gen", isDaemon = true) {
+                val sampleRate = 22050
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
+                )
+                val bufSamples = max(2048, minBuf / 2)
+                val pcm = ShortArray(bufSamples)
+                var track: AudioTrack? = null
+                try {
+                    track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setSampleRate(sampleRate)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(bufSamples * 2)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                    if (radioGen.get() != gen) return@thread
+                    track.play()
+
+                    val rng = Random()
+                    var b0 = 0.0; var b1 = 0.0; var b2 = 0.0; var b3 = 0.0; var b4 = 0.0; var b5 = 0.0; var b6 = 0.0
+                    var brown = 0.0
+                    var dropEnv = 0.0
+                    var lfoPhase = 0.0
+                    val lfoInc = 2.0 * PI * 0.11 / sampleRate
+                    var fadeSamples = 0L
+                    val fadeTotal = sampleRate * 2L
+
+                    while (running && radioGen.get() == gen && !Thread.currentThread().isInterrupted) {
+                        for (i in 0 until bufSamples) {
+                            val w = rng.nextGaussian().coerceIn(-3.5, 3.5) * 0.35
+                            val raw = when (preset) {
+                                "white_noise" -> {
+                                    brown = 0.65 * brown + 0.35 * w
+                                    brown * 0.55
+                                }
+                                "brown_noise" -> {
+                                    brown = (brown + w * 0.06) * 0.992
+                                    brown * 1.4
+                                }
+                                "pink_noise", "rain", "ocean" -> {
+                                    b0 = 0.99886 * b0 + w * 0.0555179
+                                    b1 = 0.99332 * b1 + w * 0.0750759
+                                    b2 = 0.96900 * b2 + w * 0.1538520
+                                    b3 = 0.86650 * b3 + w * 0.3104856
+                                    b4 = 0.55000 * b4 + w * 0.5329522
+                                    b5 = -0.7616 * b5 - w * 0.0168980
+                                    val pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.14
+                                    b6 = w * 0.115926
+                                    when (preset) {
+                                        "rain" -> {
+                                            if (rng.nextInt(900) == 0) dropEnv = 0.35 + rng.nextDouble() * 0.35
+                                            val drop = dropEnv * w
+                                            dropEnv *= 0.992
+                                            pink * 0.72 + drop * 0.55
+                                        }
+                                        "ocean" -> {
+                                            lfoPhase += lfoInc
+                                            if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
+                                            val swell = 0.42 + 0.58 * (0.5 + 0.5 * sin(lfoPhase))
+                                            pink * swell
+                                        }
+                                        else -> pink
+                                    }
+                                }
+                                else -> w * 0.4
+                            }
+                            val fade = if (fadeSamples < fadeTotal) {
+                                fadeSamples++
+                                fadeSamples.toDouble() / fadeTotal
+                            } else 1.0
+                            val sample = (raw * fade * 11500.0).coerceIn(-32767.0, 32767.0).toInt()
+                            pcm[i] = sample.toShort()
+                        }
+                        if (radioGen.get() != gen) break
+                        track.write(pcm, 0, bufSamples)
+                    }
+                } catch (_: InterruptedException) {
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Ambient audio error: ${t.message}")
+                } finally {
+                    try { track?.stop() } catch (_: Throwable) {}
+                    try { track?.release() } catch (_: Throwable) {}
+                }
+            }
+            synchronized(radioLock) {
+                if (radioGen.get() == gen) ambientThread = t
+                else t.interrupt()
+            }
+        }
+
+        if (sleepMinutes > 0) {
+            handler.postDelayed(sleepStopRunnable, sleepMinutes * 60_000L)
         }
     }
 
@@ -868,6 +1171,16 @@ class StationAudioService : Service() {
             if (state != BluetoothAdapter.STATE_ON && state != BluetoothAdapter.STATE_OFF) return
             val enabled = state == BluetoothAdapter.STATE_ON
             val discoverable = enabled && adapter.scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+            try {
+                val udpPayload = JSONObject()
+                    .put("cmd", "bt_adapter_state")
+                    .put("enabled", enabled)
+                    .put("discoverable", discoverable)
+                    .toString()
+                    .toByteArray(Charsets.UTF_8)
+                val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
+                sock.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName("127.0.0.1"), 8087))
+            } catch (_: Throwable) {}
             postJsonToDaemon("/api/bluetooth/adapter_state", JSONObject()
                 .put("enabled", enabled).put("discoverable", discoverable))
         } catch (t: Throwable) {
@@ -898,39 +1211,67 @@ class StationAudioService : Service() {
         } catch (_: Throwable) {}
     }
 
-    private fun pushVolumeStateToDaemon(showOsd: Boolean): Boolean {
+    private fun pushVolumeStateToDaemon(showOsd: Boolean, force: Boolean = false): Boolean {
         synchronized(volPushLock) {
             return try {
                 val t0 = lastRemoteVolCmdMs
-                if ((SystemClock.elapsedRealtime() - t0) < 900L) return true
+                if (!force && (SystemClock.elapsedRealtime() - t0) < 900L) return true
                 val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-                if (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L) return true
+                if (!force && (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L)) return true
                 val pct = if (muted || cur <= 0) 0 else ((cur * 100.0) / maxV).roundToInt().coerceIn(1, 100)
-                val payload = JSONObject()
-                    .put("percent", pct)
-                    .put("max", maxV)
-                    .put("showOsd", showOsd)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                val url = URL("http://127.0.0.1:8080/api/audio/volume_state")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    doOutput = true
-                    connectTimeout = 500
-                    readTimeout = 500
-                    setRequestProperty("Content-Type", "application/json")
+
+                // Fast path: loopback UDP 8087 (same channel as spectrum & music_active)
+                var udpOk = false
+                try {
+                    val udpPayload = JSONObject()
+                        .put("cmd", "volume_state")
+                        .put("percent", pct)
+                        .put("max", maxV)
+                        .put("showOsd", showOsd)
+                        .put("force", force)
+                        .toString()
+                        .toByteArray(Charsets.UTF_8)
+                    val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
+                    val pkt = DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName("127.0.0.1"), 8087)
+                    sock.send(pkt)
+                    udpOk = true
+                } catch (t: Throwable) {
+                    Log.w(TAG, "UDP volume_state push failed: ${t.message}")
                 }
-                if (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L) {
+
+                // HTTP path (also confirms daemon HTTP server readiness)
+                var httpOk = false
+                try {
+                    val payload = JSONObject()
+                        .put("percent", pct)
+                        .put("max", maxV)
+                        .put("showOsd", showOsd)
+                        .toString()
+                        .toByteArray(Charsets.UTF_8)
+                    val url = URL("http://127.0.0.1:8080/api/audio/volume_state")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 500
+                        readTimeout = 500
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    if (!force && (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L)) {
+                        conn.disconnect()
+                        return true
+                    }
+                    conn.outputStream.use { it.write(payload) }
+                    val code = conn.responseCode
                     conn.disconnect()
-                    return true
+                    httpOk = (code == 200)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "HTTP volume_state push failed: ${t.message}")
                 }
-                conn.outputStream.use { it.write(payload) }
-                val code = conn.responseCode
-                conn.disconnect()
-                code == 200
-            } catch (_: Throwable) {
+                udpOk || httpOk
+            } catch (t: Throwable) {
+                Log.w(TAG, "pushVolumeStateToDaemon failed: ${t.message}")
                 false
             }
         }

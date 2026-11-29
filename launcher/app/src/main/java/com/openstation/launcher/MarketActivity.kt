@@ -91,6 +91,7 @@ class MarketActivity : Activity() {
     private var currentBrowseDir: File = resolveDefaultApkDir()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        MarketInstaller.ensureDefaultSslContext()
         super.onCreate(savedInstanceState)
         window.setBackgroundDrawable(null)
         LiquidGlassKit.ensureInitialized(this)

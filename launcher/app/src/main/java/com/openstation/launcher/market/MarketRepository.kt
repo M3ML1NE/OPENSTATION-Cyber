@@ -367,7 +367,8 @@ object MarketRepository {
     }
 
     private fun friendlyErr(e: Throwable): String {
-        val m = e.message?.trim().orEmpty()
-        return m.ifEmpty { e.javaClass.simpleName }
+        val m = e.message?.trim().orEmpty().ifEmpty { e.javaClass.simpleName }
+        val c = e.cause?.let { " | cause: $it" } ?: ""
+        return m + c
     }
 }

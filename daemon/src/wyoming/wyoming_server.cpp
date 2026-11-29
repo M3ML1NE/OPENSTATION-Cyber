@@ -142,10 +142,6 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
             if (rms >= static_cast<float>(c.vad_threshold)) {
                 last_voice_tp_ = now;
             }
-        } else if (c.vad_threshold > 0 && rms >= static_cast<float>(c.vad_threshold)) {
-            want_stream = true;
-            last_voice_tp_ = now;
-            stream_until_ = now + std::chrono::milliseconds(2200);
         }
 
         if (want_stream) {
@@ -341,10 +337,12 @@ void WyomingServer::handle_client(int cfd) {
         } else if (type == "run-satellite") {
             LOGI("Wyoming", "HA requested run-satellite");
             remote_run_pipeline_.store(true);
+            if (state_cb_) state_cb_("idle");
         } else if (type == "pause-satellite") {
             LOGI("Wyoming", "HA requested pause-satellite");
             remote_run_pipeline_.store(false);
             stop_session();
+            if (state_cb_) state_cb_("idle");
         } else if (type == "detection") {
             LOGI("Wyoming", "Wake word detected by Home Assistant!");
             {

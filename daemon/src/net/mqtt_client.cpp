@@ -328,12 +328,90 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
         tp["unit_of_measurement"] = Value::make_str("°C");
         pub_cfg("sensor", "temp", std::move(tp));
     }
+
+    // 6. Zigbee Coordinator Bridge (Home Assistant Discovery)
+    {
+        Value zb = Value::make_obj();
+        zb["name"] = Value::make_str("Zigbee Coordinator");
+        zb["unique_id"] = Value::make_str("openstation_max_zigbee");
+        zb["state_topic"] = Value::make_str(c.base_topic + "/zigbee/state");
+        zb["json_attributes_topic"] = Value::make_str(c.base_topic + "/zigbee/attributes");
+        zb["icon"] = Value::make_str("mdi:zigbee");
+        pub_cfg("sensor", "zigbee", std::move(zb));
+
+        publish_raw(c.base_topic + "/zigbee/state", "online", true);
+        Value attr = Value::make_obj();
+        attr["hardware"] = Value::make_str("Telink B91 (TLSR9518)");
+        attr["firmware"] = Value::make_str("ZBOSS Zigbee 3.0 NCP/RCP");
+        attr["tcp_bridge"] = Value::make_str("tcp://127.0.0.1:8888");
+        attr["baudrate"] = Value::make_int(115200);
+        attr["device"] = Value::make_str("/dev/lp_uart");
+        publish_raw(c.base_topic + "/zigbee/attributes", attr.dump(-1), true);
+    }
+
+    // 7. Master Volume Number (0..100%)
+    {
+        Value mv = Value::make_obj();
+        mv["name"] = Value::make_str("Volume");
+        mv["unique_id"] = Value::make_str("openstation_max_volume");
+        mv["state_topic"] = Value::make_str(c.base_topic + "/volume/state");
+        mv["command_topic"] = Value::make_str(c.base_topic + "/volume/set");
+        mv["min"] = Value::make_int(0);
+        mv["max"] = Value::make_int(100);
+        mv["unit_of_measurement"] = Value::make_str("%");
+        mv["icon"] = Value::make_str("mdi:volume-high");
+        pub_cfg("number", "volume", std::move(mv));
+    }
+
+    // 8. LED Screen Mode Select
+    {
+        Value sm = Value::make_obj();
+        sm["name"] = Value::make_str("LED Screen Mode");
+        sm["unique_id"] = Value::make_str("openstation_max_screen_mode");
+        sm["state_topic"] = Value::make_str(c.base_topic + "/screen_mode/state");
+        sm["command_topic"] = Value::make_str(c.base_topic + "/screen_mode/set");
+        Value opts = Value::make_arr();
+        for (const char* o : {"clock", "text", "spectrum", "snake", "off"}) {
+            opts.push(Value::make_str(o));
+        }
+        sm["options"] = std::move(opts);
+        sm["icon"] = Value::make_str("mdi:led-strip-variant");
+        pub_cfg("select", "screen_mode", std::move(sm));
+    }
+
+    // 9. LED Screen Text Input
+    {
+        Value st = Value::make_obj();
+        st["name"] = Value::make_str("LED Screen Text");
+        st["unique_id"] = Value::make_str("openstation_max_screen_text");
+        st["state_topic"] = Value::make_str(c.base_topic + "/screen_text/state");
+        st["command_topic"] = Value::make_str(c.base_topic + "/screen_text/set");
+        st["max"] = Value::make_int(120);
+        st["icon"] = Value::make_str("mdi:message-text-outline");
+        pub_cfg("text", "screen_text", std::move(st));
+    }
+
+    // 10. LED Screen Brightness Number (0..100%)
+    {
+        Value sb = Value::make_obj();
+        sb["name"] = Value::make_str("LED Screen Brightness");
+        sb["unique_id"] = Value::make_str("openstation_max_screen_brightness");
+        sb["state_topic"] = Value::make_str(c.base_topic + "/screen_brightness/state");
+        sb["command_topic"] = Value::make_str(c.base_topic + "/screen_brightness/set");
+        sb["min"] = Value::make_int(0);
+        sb["max"] = Value::make_int(100);
+        sb["unit_of_measurement"] = Value::make_str("%");
+        sb["icon"] = Value::make_str("mdi:brightness-6");
+        pub_cfg("number", "screen_brightness", std::move(sb));
+    }
 }
 
 void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                                const std::string& hex_color, bool mic_muted,
                                int woofer_vol, const std::string& route,
-                               double lux, double temp_c, bool jack_plugged) {
+                               double lux, double temp_c, bool jack_plugged,
+                               int master_vol_pct, const std::string& screen_mode,
+                               const std::string& screen_text, int screen_brightness) {
     if (!connected_.load()) return;
     MqttConfig c;
     {
@@ -357,6 +435,10 @@ void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int b
     publish_raw(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
     publish_raw(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
     publish_raw(c.base_topic + "/route/state", route, true);
+    publish_raw(c.base_topic + "/volume/state", std::to_string(std::clamp(master_vol_pct, 0, 100)), true);
+    publish_raw(c.base_topic + "/screen_mode/state", screen_mode, true);
+    publish_raw(c.base_topic + "/screen_text/state", screen_text.substr(0, 120), true);
+    publish_raw(c.base_topic + "/screen_brightness/state", std::to_string(std::clamp(screen_brightness, 0, 100)), true);
 
     char lbuf[32], tbuf[32];
     snprintf(lbuf, sizeof(lbuf), "%.1f", lux);

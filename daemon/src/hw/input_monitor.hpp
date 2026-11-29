@@ -19,6 +19,7 @@ enum class HwEventType {
     JackUnplugged,
     BluetoothToggle,
     HomePress,
+    RemotePowerPress,
     RemoteAssistantDown,
     RemoteAssistant,
     RemoteAssistantDouble,

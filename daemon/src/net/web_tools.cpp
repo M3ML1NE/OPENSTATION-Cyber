@@ -345,6 +345,22 @@ std::string classify_weather_condition(const std::string& sym_or_code, const std
 } // namespace
 
 std::string detect_timezone_by_ip(const std::atomic<bool>* abort_req) {
+    {
+        HttpClientRequest req;
+        req.url = "http://ip-api.com/json/?fields=status,timezone";
+        req.timeout_ms = 4500;
+        req.abort_req = abort_req;
+        HttpClientResponse r = http_perform(req);
+        json::Value doc;
+        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc)) {
+            if (doc.get("status") && doc.get("status")->as_str() == "success") {
+                if (const auto* tz = doc.get("timezone"); tz && tz->is_str()) {
+                    std::string z = trim_ws(tz->as_str());
+                    if (!z.empty()) return z;
+                }
+            }
+        }
+    }
     HttpClientRequest req;
     req.url = "https://ipwho.is/?lang=ru";
     req.timeout_ms = 5500;
