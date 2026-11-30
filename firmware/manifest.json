@@ -3,13 +3,13 @@
     "device":  "yandexstation_2",
     "version":  "1.6.45-cyber.2",
     "autonomous":  true,
-    "changelog":  "OpenStation Cyber v1.6.45-cyber.2: 3-головый min-ансамбль WakeWord + AdamW/Dropout/Focal Loss + VAD/SNR фильтр от щелчков и усиленный гейт Consecutive=3, аппаратный переключатель Mute SW_MUTE_DEVICE (YNDX-0008/00052) с полной блокировкой :9851 и триггеров при Mute.",
+    "changelog":  "OpenStation Cyber v1.6.45-cyber.2: 3-РіРѕР»РѕРІС‹Р№ min-Р°РЅСЃР°РјР±Р»СЊ WakeWord + AdamW/Dropout/Focal Loss + VAD/SNR С„РёР»СЊС‚СЂ РѕС‚ С‰РµР»С‡РєРѕРІ Рё СѓСЃРёР»РµРЅРЅС‹Р№ РіРµР№С‚ Consecutive=3, Р°РїРїР°СЂР°С‚РЅС‹Р№ РїРµСЂРµРєР»СЋС‡Р°С‚РµР»СЊ Mute SW_MUTE_DEVICE (YNDX-0008/00052) СЃ РїРѕР»РЅРѕР№ Р±Р»РѕРєРёСЂРѕРІРєРѕР№ :9851 Рё С‚СЂРёРіРіРµСЂРѕРІ РїСЂРё Mute.",
     "buildTimeUtc":  "2026-11-30T22:15:57Z",
     "files":  {
                   "daemon":  {
                                  "fileName":  "openstationd",
-                                 "size":  3945464,
-                                 "sha256":  "1f063cf7d2b760d4d0f6cba142cea3d52a9689c8a56782f94bca611689eee319",
+                                 "size":  3946080,
+                                 "sha256":  "0270bbc85adcc57786d3dd28b502ec8e94b2858ae36ace272d6a976731d1f98f",
                                  "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/openstationd"
                              },
                   "bootlogod":  {

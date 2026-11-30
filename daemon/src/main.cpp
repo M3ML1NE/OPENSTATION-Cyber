@@ -5328,12 +5328,10 @@ int main(int argc, char** argv) {
         int listen_fd = -1;
         std::vector<int> clients;
         void start(uint16_t port) {
-            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             if (listen_fd < 0) return;
             int one = 1;
             ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            int fl = ::fcntl(listen_fd, F_GETFL, 0);
-            if (fl >= 0) ::fcntl(listen_fd, F_SETFL, fl | O_NONBLOCK);
             sockaddr_in sa{};
             sa.sin_family = AF_INET;
             sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -5348,10 +5346,8 @@ int main(int argc, char** argv) {
         void push(const int16_t* pcm, size_t count) {
             if (listen_fd < 0 || !pcm || count == 0) return;
             for (;;) {
-                int cfd = ::accept(listen_fd, nullptr, nullptr);
+                int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if (cfd < 0) break;
-                int fl = ::fcntl(cfd, F_GETFL, 0);
-                if (fl >= 0) ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
                 if (clients.size() >= 4) {
                     ::close(clients.front());
                     clients.erase(clients.begin());
@@ -5379,10 +5375,11 @@ int main(int argc, char** argv) {
     pcm_tap.start(9851);
 
     if (::access("/data/local/openstation/wakeword/wakeword", X_OK) == 0) {
-        std::system("pgrep -x wakeword >/dev/null 2>&1 || setsid /data/local/openstation/wakeword/wakeword run "
-                    "-data /data/local/openstation/wakeword/data "
-                    "-negatives /data/local/openstation/wakeword/negatives.bin "
-                    "-listen :8780 >> /data/local/openstation/wakeword/wakeword.log 2>&1 </dev/null &");
+        spawn_detached({"/system/bin/sh", "-c",
+                        "pgrep -x wakeword >/dev/null 2>&1 || exec /data/local/openstation/wakeword/wakeword run "
+                        "-data /data/local/openstation/wakeword/data "
+                        "-negatives /data/local/openstation/wakeword/negatives.bin "
+                        "-listen :8780 >> /data/local/openstation/wakeword/wakeword.log 2>&1"});
     }
 
     audio.set_playback_reference_sink([&](const int16_t* pcm, size_t count) {
