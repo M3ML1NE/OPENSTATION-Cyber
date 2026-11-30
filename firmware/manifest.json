@@ -1,58 +1,58 @@
 {
     "name":  "OpenStation Max Cyber",
     "device":  "yandexstation_2",
-    "version":  "1.6.45-cyber.1",
+    "version":  "1.6.45-cyber.2",
     "autonomous":  true,
-    "changelog":  "OpenStation Cyber v1.6.45-cyber.1: Omniroute + Gemini Live + Wyoming TTS (mTLS), Station WakeWord (Android 9 PCM tap :9851 + встроенный UI обучения), Ночной режим, фикс SSL OPENSTATION APPS, кнопка Power на BLE-пульте (CEC + vid_mute), Zigbee bridge и набор прошивки YNDX-0008 HybridRoot/AMLogic.",
-    "buildTimeUtc":  "2026-11-29T17:48:08Z",
+    "changelog":  "OpenStation Cyber v1.6.45-cyber.2: 3-головый min-ансамбль WakeWord + AdamW/Dropout/Focal Loss + VAD/SNR фильтр от щелчков и усиленный гейт Consecutive=3, аппаратный переключатель Mute SW_MUTE_DEVICE (YNDX-0008/00052) с полной блокировкой :9851 и триггеров при Mute.",
+    "buildTimeUtc":  "2026-11-30T22:15:57Z",
     "files":  {
                   "daemon":  {
                                  "fileName":  "openstationd",
-                                 "size":  3942504,
-                                 "sha256":  "5d4e1ac518d61f85cfecc414dd19f803d65012678aa780c31987c065ab4e803b",
-                                 "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/openstationd"
+                                 "size":  3945464,
+                                 "sha256":  "1f063cf7d2b760d4d0f6cba142cea3d52a9689c8a56782f94bca611689eee319",
+                                 "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/openstationd"
                              },
                   "bootlogod":  {
                                     "fileName":  "bootlogod",
                                     "size":  657728,
                                     "sha256":  "a79b0aa3be9d9c902d05b9fa71a2931678f7f97a34e8eb9fd94431f2f4fd4e14",
-                                    "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/bootlogod"
+                                    "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/bootlogod"
                                 },
                   "launcher":  {
                                    "fileName":  "OpenStationLauncher.apk",
                                    "size":  29418465,
                                    "sha256":  "7a72e060fa4ab0d791646c0da0f84653e57e3e8a625b6ff776b203961e7fabca",
-                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/OpenStationLauncher.apk"
+                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/OpenStationLauncher.apk"
                                },
                   "ime":  {
                               "fileName":  "OpenStationIME.apk",
                               "size":  808866,
                               "sha256":  "9034ebf1d0a22dbc86c76f151d607fb66c644b8e45c58461122e009c48e82f03",
-                              "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/OpenStationIME.apk"
+                              "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/OpenStationIME.apk"
                           },
                   "bootanimation":  {
                                         "fileName":  "bootanimation.zip",
                                         "size":  6708019,
                                         "sha256":  "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-                                        "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/bootanimation.zip"
+                                        "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/bootanimation.zip"
                                     },
                   "bootlogo":  {
                                    "fileName":  "logo.img",
                                    "size":  2252608,
                                    "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/logo.img"
+                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/logo.img"
                                },
                   "wakeword":  {
                                    "fileName":  "wakeword-arm64",
                                    "size":  8126626,
-                                   "sha256":  "84cacfe412c8bb3489870d2b451cd10d36e86603c26f2e40feedd276329795e3",
-                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/wakeword-arm64"
+                                   "sha256":  "7190a92e54433516b39d7068b4d1c70740eddc710bbdbd83bae05bc6dfc0baf6",
+                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/wakeword-arm64"
                                },
                   "zb_bridge":  {
                                     "fileName":  "zb_bridge-arm64",
                                     "size":  9288,
                                     "sha256":  "00b06a6c019dc553a14e6c941360014f2909a042ef4ffa66e97c535febe0dc07",
-                                    "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.1/zb_bridge-arm64"
+                                    "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/zb_bridge-arm64"
                                 }
               }
 }

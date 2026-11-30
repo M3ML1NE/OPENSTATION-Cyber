@@ -13,6 +13,8 @@ enum class HwEventType {
     RotaryUp,
     RotaryDown,
     MuteToggle,
+    HwMuteOn,
+    HwMuteOff,
     ActionShort,
     ActionLong,
     JackPlugged,
@@ -43,6 +45,7 @@ public:
 
     void set_remote_assistant_double_enabled(bool en) { remote_assistant_double_.store(en); }
     bool headphone_plugged() const { return hp_plugged_.load(); }
+    int hw_mute_switch() const { return hw_mute_sw_.load(); }
 
 private:
     enum class DevRole { Keypad, Rotary, HeadphoneJack, RemoteControl };
@@ -66,6 +69,7 @@ private:
     std::vector<WatchedFd> fds_;
     std::atomic<bool> running_{false};
     std::atomic<bool> hp_plugged_{false};
+    std::atomic<int> hw_mute_sw_{-1};
     std::atomic<bool> remote_assistant_double_{true};
     std::thread worker_;
 };

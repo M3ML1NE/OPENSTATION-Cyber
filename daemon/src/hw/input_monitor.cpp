@@ -16,11 +16,12 @@
 namespace openstation {
 
 namespace {
-constexpr int kKeyMute = 248;       // KEY_MICMUTE on gpio_keypad
-constexpr int kKeyAction = 582;     // Custom Yandex Action button
+constexpr int kKeyMute = 248;       // KEY_MICMUTE on gpio_keypad (YNDX-00053)
+constexpr int kKeyAction = 582;     // Custom Yandex Action button (KEY_VOICECOMMAND)
 constexpr int kRotaryUp = 104;      // KEY_PAGEUP on rotary-volume
 constexpr int kRotaryDown = 109;    // KEY_PAGEDOWN on rotary-volume
 constexpr int kSwHeadphone = 2;     // SW_HEADPHONE_INSERT
+constexpr int kSwMuteDevice = 14;   // SW_MUTE_DEVICE on gpio_keypad (YNDX-0008 / YNDX-00052)
 } // namespace
 
 InputMonitor::~InputMonitor() {
@@ -67,6 +68,16 @@ void InputMonitor::scan_devices() {
         if (sname.find("gpio_keypad") != std::string::npos) {
             role = DevRole::Keypad;
             match = true;
+            uint8_t sw_cap[16] = {0};
+            if (ioctl(fd, EVIOCGBIT(EV_SW, sizeof(sw_cap)), sw_cap) >= 0 &&
+                (sw_cap[kSwMuteDevice / 8] & (1 << (kSwMuteDevice % 8))) != 0) {
+                uint8_t sw_bits[16] = {0};
+                if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
+                    bool muted = (sw_bits[kSwMuteDevice / 8] & (1 << (kSwMuteDevice % 8))) != 0;
+                    hw_mute_sw_.store(muted ? 1 : 0);
+                    LOGI("InputMonitor", "Initial SW_MUTE_DEVICE state: %s", muted ? "MUTED" : "LIVE");
+                }
+            }
         } else if (sname.find("rotary-volume") != std::string::npos) {
             role = DevRole::Rotary;
             match = true;
@@ -98,7 +109,7 @@ void InputMonitor::scan_devices() {
 
         if (match) {
             LOGI("InputMonitor", "Watching %s (%s, role=%d)", path.c_str(), sname.c_str(), static_cast<int>(role));
-            fds_.push_back(WatchedFd{fd, role, sname, path, {}});
+            fds_.push_back(WatchedFd{fd, role, sname, path, {}, {}, {}, {}, {}, {}});
         } else {
             ::close(fd);
         }
@@ -217,6 +228,12 @@ void InputMonitor::poll_loop() {
                     } else if (ev.code == kRotaryDown) {
                         if (cb_) cb_(HwEventType::RotaryDown);
                     }
+                } else if (fds_[i].role == DevRole::Keypad && ev.type == EV_SW &&
+                           ev.code == kSwMuteDevice) {
+                    bool muted = (ev.value != 0);
+                    hw_mute_sw_.store(muted ? 1 : 0);
+                    LOGI("InputMonitor", "Hardware SW_MUTE_DEVICE -> %s", muted ? "MUTED" : "LIVE");
+                    if (cb_) cb_(muted ? HwEventType::HwMuteOn : HwEventType::HwMuteOff);
                 } else if (fds_[i].role == DevRole::Keypad && ev.type == EV_KEY) {
                     if (ev.code == kKeyMute && ev.value == 1) {
                         if (mute_tracker.on_press(now) == MuteButtonTracker::Action::BluetoothToggle) {

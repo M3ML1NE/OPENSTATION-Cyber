@@ -89,6 +89,11 @@ type Enrollment struct {
 	False   [][]int16 // audio that wrongly triggered this word earlier
 }
 
+// EnsembleSize is the number of independent heads trained per word model.
+// Taking the minimum score across independently seeded heads suppresses
+// single-head false-positive spikes with negligible NEON overhead.
+const EnsembleSize = 3
+
 // Model is a trained word, as stored on the station.
 type Model struct {
 	Name       string    `json:"name"`
@@ -98,8 +103,28 @@ type Model struct {
 	Recall     float64   `json:"recall"`      // held-out takes detected at Threshold
 	FalsePerH  float64   `json:"false_per_h"` // held-out negatives, triggers per hour
 	EvalHours  float64   `json:"eval_hours"`
-	Head       *Head     `json:"head"`
+	Head       *Head     `json:"head"`            // primary head (kept for backward compatibility)
+	Heads      []*Head   `json:"heads,omitempty"` // ensemble heads; Score returns min across Heads
 	TrainNotes []string  `json:"notes,omitempty"`
+}
+
+// Score evaluates the word model on a Ctx*EmbDim window using conservative
+// min-voting across all ensemble heads (falls back to Head for legacy models).
+func (m *Model) Score(x []float32) float32 {
+	if len(m.Heads) == 0 {
+		if m.Head == nil {
+			return 0
+		}
+		return m.Head.Score(x)
+	}
+	var a act
+	s := m.Heads[0].forward(x, &a)
+	for _, h := range m.Heads[1:] {
+		if v := h.forward(x, &a); v < s {
+			s = v
+		}
+	}
+	return s
 }
 
 // ReadModel parses and checks a stored model.
@@ -108,11 +133,25 @@ func ReadModel(b []byte) (*Model, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
+	if m.Head == nil && len(m.Heads) > 0 {
+		m.Head = m.Heads[0]
+	}
 	if m.Head == nil {
 		return nil, errors.New("kws: model has no head")
 	}
 	if err := m.Head.Validate(); err != nil {
 		return nil, err
+	}
+	for i, h := range m.Heads {
+		if h == nil {
+			return nil, fmt.Errorf("kws: ensemble head %d is nil", i)
+		}
+		if err := h.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if len(m.Heads) == 0 {
+		m.Heads = []*Head{m.Head}
 	}
 	return &m, nil
 }
@@ -261,7 +300,7 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 	for _, st := range streams[falseAt:] {
 		for e := Ctx - 1; e < st.Len(); e++ {
 			if EmbEnd(e) > preCtxSamp {
-				for range 4 { // exact past mistakes: weigh them up
+				for range 6 { // exact past mistakes: weigh them heavily
 					negs = append(negs, Sample{st.Window(e), 0})
 				}
 			}
@@ -278,43 +317,62 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 		return nil, errors.New("kws: no positive windows")
 	}
 
-	cfg := TrainConfig{
-		Seed:      seed,
-		Epochs:    40,
-		NegPerEp:  max(4*len(pos), 6000),
-		PosWeight: 2,
-		OnProgress: func(ep int, _ float64) {
-			progress("train", float64(ep)/40)
-		},
-	}
 	// Room and own-speech windows are the false alarms that matter most;
-	// make them as likely per epoch as the whole bundled set.
+	// make them at least as likely per epoch as the bundled general set.
 	weighted := append([]Sample(nil), negs...)
-	for range max(1, (len(negs)-userNeg)/max(userNeg, 1)/2) {
+	for range max(1, (len(negs)-userNeg)/max(userNeg, 1)) {
 		weighted = append(weighted, negs[:userNeg]...)
 	}
-	head, err := Train(pos, weighted, cfg)
-	if err != nil {
-		return nil, err
+
+	const epochs = 45
+	heads := make([]*Head, EnsembleSize)
+	for k := range EnsembleSize {
+		kIdx := k
+		cfg := TrainConfig{
+			Seed:          seed + uint64(k)*0x9e3779b97f4a7c15,
+			Epochs:        epochs,
+			NegPerEp:      max(6*len(pos), 8000),
+			PosWeight:     0.80,
+			WeightDecay:   3e-4,
+			Dropout:       0.20,
+			NegFocalAlpha: 3.0,
+			OnProgress: func(ep int, _ float64) {
+				progress("train", (float64(kIdx)+float64(ep)/epochs)/EnsembleSize)
+			},
+		}
+		h, err := Train(pos, weighted, cfg)
+		if err != nil {
+			return nil, err
+		}
+		heads[k] = h
 	}
 
 	progress("calibrate", 0)
-	m := &Model{Name: name, Created: time.Now().UTC(), Takes: len(words), Head: head, TrainNotes: notes}
-	// A held-out take counts as found if some pair of consecutive windows
-	// both pass, which is what the gate needs.
-	maxPos := make([]float32, len(testPos))
-	for i, hs := range testPos {
-		for j := 1; j < len(hs); j++ {
-			maxPos[i] = max(maxPos[i], min(head.Score(hs[j-1]), head.Score(hs[j])))
-		}
+	m := &Model{
+		Name:       name,
+		Created:    time.Now().UTC(),
+		Takes:      len(words),
+		Head:       heads[0],
+		Heads:      heads,
+		TrainNotes: notes,
 	}
+	// Measure the lowest threshold at which each held-out take actually fires
+	// through the exact runtime gate (Consecutive=3 with peak margin, or 2
+	// ultra-high windows) on the min-ensemble score stream.
 	scores := make([][]float32, len(evalStreams))
 	var embs int
 	for i, s := range evalStreams {
 		for e := Ctx - 1; e < s.Len(); e++ {
-			scores[i] = append(scores[i], head.Score(s.Window(e)))
+			scores[i] = append(scores[i], m.Score(s.Window(e)))
 		}
 		embs += s.Len()
+	}
+	posScores := make([][]float32, len(testPos))
+	for i, hs := range testPos {
+		posScores[i] = make([]float32, len(hs))
+		for j, w := range hs {
+			posScores[i][j] = m.Score(w)
+		}
 	}
 	m.EvalHours = float64(embs) * float64(StepSamp) / SampleRate / 3600
 	triggers := func(t float32) int {
@@ -330,25 +388,31 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 		return n
 	}
 	recall := func(t float32) float64 {
+		if len(posScores) == 0 {
+			return 0
+		}
 		k := 0
-		for _, v := range maxPos {
-			if v >= t {
-				k++
+		for _, sc := range posScores {
+			var g gate
+			for _, v := range sc {
+				if g.step(v, t) {
+					k++
+					break
+				}
 			}
 		}
-		return float64(k) / float64(len(maxPos))
+		return float64(k) / float64(len(posScores))
 	}
-	// Lowest threshold without false triggers on held-out data, plus margin.
-	// Scores of a real word saturate near 1, so the floor costs little recall
-	// and keeps a model that saw too few hard negatives from firing on noise.
+	// Lowest threshold without false triggers on held-out data, plus a stricter
+	// safety margin for precision.
 	thr := float32(0.98)
-	for t := float32(0.30); t <= 0.98; t += 0.02 {
+	for t := float32(0.40); t <= 0.98; t += 0.02 {
 		if triggers(t) == 0 {
 			thr = t
 			break
 		}
 	}
-	m.Threshold = min(0.97, max(0.8, thr+0.05))
+	m.Threshold = min(0.97, max(0.84, thr+0.06))
 	m.Recall = recall(m.Threshold)
 	m.FalsePerH = float64(triggers(m.Threshold)) / max(m.EvalHours, 1e-9)
 	progress("calibrate", 1)

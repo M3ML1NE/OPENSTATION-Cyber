@@ -7,15 +7,38 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"time"
 )
 
-// Ports returns OpenStation Max's local PCM tap port (9851) and HTTP API port (8080).
+// Ports returns OpenStation Max's local PCM tap port (9851) and HTTP API port
+// (8080), honouring optional JSON overrides in cfgPath when present.
 func Ports(cfgPath string) (audio, aliced int) {
-	return 9851, 8080
+	audio, aliced = 9851, 8080
+	if cfgPath == "" {
+		return audio, aliced
+	}
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return audio, aliced
+	}
+	var cfg struct {
+		Audio  struct{ Port int `json:"port"` } `json:"audio"`
+		Aliced struct{ Port int `json:"port"` } `json:"aliced"`
+	}
+	if json.Unmarshal(b, &cfg) == nil {
+		if cfg.Audio.Port > 0 {
+			audio = cfg.Audio.Port
+		}
+		if cfg.Aliced.Port > 0 {
+			aliced = cfg.Aliced.Port
+		}
+	}
+	return audio, aliced
 }
 
 // AudioStream connects to openstationd's raw 16 kHz mono S16_LE PCM TCP tap
@@ -75,13 +98,19 @@ const (
 func CallAlice(port, method int, word string) error {
 	client := &http.Client{Timeout: 2 * time.Second}
 	path := "/api/assistant/trigger"
-	body := fmt.Sprintf(`{"reason":"wakeword:%s"}`, word)
+	payload := struct {
+		Reason string `json:"reason"`
+	}{Reason: "wakeword"}
+	if word != "" {
+		payload.Reason = "wakeword:" + word
+	}
+	bodyBytes, _ := json.Marshal(payload)
 	if method == StopConversation {
 		path = "/api/assistant/stop"
-		body = `{}`
+		bodyBytes = []byte(`{}`)
 	}
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
-	resp, err := client.Post(url, "application/json", bytes.NewBufferString(body))
+	resp, err := client.Post(url, "application/json", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
 	}

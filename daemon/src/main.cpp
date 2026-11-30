@@ -2450,6 +2450,15 @@ int main(int argc, char** argv) {
     };
     std::function<bool()> stop_ringing_hook;
     inputs.start([&](HwEventType ev) {
+        if (ev == HwEventType::HwMuteOn || ev == HwEventType::HwMuteOff) {
+            bool st = (ev == HwEventType::HwMuteOn);
+            toggle_mic_mute_state(false, &st);
+            LOGI("Main", "Hardware mute switch -> %s", st ? "MUTED" : "LIVE");
+            if (stop_ringing_hook && stop_ringing_hook()) {
+                leds.trigger_screen_text("СТОП", 255, 100, 100, 2000);
+            }
+            return;
+        }
         if (ev != HwEventType::RotaryUp && ev != HwEventType::RotaryDown &&
             stop_ringing_hook && stop_ringing_hook()) {
             leds.trigger_screen_text("СТОП", 255, 100, 100, 2000);
@@ -2615,6 +2624,14 @@ int main(int argc, char** argv) {
             }
         }
     });
+
+    if (int hw_sw = inputs.hw_mute_switch(); hw_sw >= 0) {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        if (cfg.audio.mic_muted != (hw_sw == 1)) {
+            cfg.audio.mic_muted = (hw_sw == 1);
+            save_cfg(cfg);
+        }
+    }
 
     // Apply loaded hardware configuration right away (snapshot: input/geo threads may already mutate cfg)
     {
@@ -5413,11 +5430,19 @@ fi
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input) {
-            pcm_tap.push(pcm, count);
             DaemonConfig c_snap;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 c_snap = cfg;
+            }
+            bool suppress_tap = c_snap.audio.mic_muted || (inputs.hw_mute_switch() == 1) ||
+                                audio.is_playback_or_tail_active(400);
+            if (suppress_tap) {
+                thread_local std::vector<int16_t> zeros;
+                if (zeros.size() < count) zeros.assign(count, 0);
+                pcm_tap.push(zeros.data(), count);
+            } else {
+                pcm_tap.push(pcm, count);
             }
             if (c_snap.assistant.enabled &&
                 (c_snap.assistant.mode == "gemini" || c_snap.assistant.mode == "omniroute")) {
@@ -6430,6 +6455,29 @@ fi
                     }
                     if (v.get("keyword") && v.get("keyword")->is_str()) {
                         keyword = v.get("keyword")->as_str();
+                    }
+                }
+                const bool is_wakeword_req = wake || reason.rfind("wakeword", 0) == 0;
+                if (is_wakeword_req) {
+                    bool muted_now = false;
+                    bool ast_en = true;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        muted_now = cfg.audio.mic_muted || (inputs.hw_mute_switch() == 1);
+                        ast_en = cfg.assistant.enabled;
+                    }
+                    if (muted_now) {
+                        LOGI("Assistant", "Ignored wakeword trigger (%s): microphone is muted", reason.c_str());
+                        return HttpResponse::json("{\"ok\":false,\"ignored\":\"mic_muted\"}");
+                    }
+                    if (!ast_en) {
+                        return HttpResponse::json("{\"ok\":false,\"ignored\":\"disabled\"}");
+                    }
+                    if (try_stop_ringing_alert_cb && try_stop_ringing_alert_cb()) {
+                        return HttpResponse::json("{\"ok\":true,\"stoppedAlert\":true}");
+                    }
+                    if (assistant.is_active() || audio.is_playback_or_tail_active(350)) {
+                        return HttpResponse::json("{\"ok\":false,\"ignored\":\"busy\"}");
                     }
                 }
                 bool ok = wake ? assistant.trigger_wake_session(keyword)

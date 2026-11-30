@@ -2,10 +2,8 @@ package daemon
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -133,27 +131,31 @@ func TestHitRunsActions(t *testing.T) {
 }
 
 func TestAliceWakewordTag(t *testing.T) {
-	const plain = "1c000000e20f153a0f416c6963654361706162696c69747942020802e80fd201"
 	const tagged = `{"tag_alice_wakeword":true}`
 	for _, tc := range []struct {
-		name, settings, word, frame string
+		name, settings, word, wantReason string
 	}{
-		{"default", `{}`, "джарвис", plain},
-		{"first word", tagged, "джарвис", "55000000e20f4e3a0f416c6963654361706162696c697479423b0802a201360a340a321a0230015a2c080510021802222431666233373961332d613431352d353637642d396263352d393737636434343932386233e80fd201"},
-		{"second word", tagged, "домовёнок", "55000000e20f4e3a0f416c6963654361706162696c697479423b0802a201360a340a321a0230015a2c080510021802222462346431333731352d396435312d353565342d623362652d663236633738353432383461e80fd201"},
-		{"manual listen", tagged, "", plain},
+		{"default", `{}`, "джарвис", "wakeword"},
+		{"first word", tagged, "джарвис", "wakeword:джарвис"},
+		{"second word", tagged, "домовёнок", "wakeword:домовёнок"},
+		{"manual listen", tagged, "", "wakeword"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ln.Close()
-			deadline := time.Now().Add(3 * time.Second)
-			ln.SetDeadline(deadline)
+			got := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				var req struct {
+					Reason string `json:"reason"`
+				}
+				_ = json.Unmarshal(b, &req)
+				got <- req.Reason
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			_, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
 			dir := t.TempDir()
 			cfg := filepath.Join(dir, "quasar.cfg")
-			if err := os.WriteFile(cfg, fmt.Appendf(nil, `{"aliced":{"port":%d}}`, ln.Addr().(*net.TCPAddr).Port), 0o600); err != nil {
+			if err := os.WriteFile(cfg, fmt.Appendf(nil, `{"aliced":{"port":%s}}`, portStr), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(tc.settings), 0o600); err != nil {
@@ -175,34 +177,16 @@ func TestAliceWakewordTag(t *testing.T) {
 				hit := &Hit{Word: tc.word}
 				d.fireActions(hit, d.actionsFor(hit.Word))
 			}
-			conn, err := ln.AcceptTCP()
-			if err != nil {
-				t.Fatal(err)
+			select {
+			case r := <-got:
+				if r != tc.wantReason {
+					t.Fatalf("reason got %q, want %q", r, tc.wantReason)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for HTTP trigger")
 			}
-			defer conn.Close()
-			conn.SetDeadline(deadline)
-			var header [4]byte
-			if _, err := io.ReadFull(conn, header[:]); err != nil {
-				t.Fatal(err)
-			}
-			size := binary.LittleEndian.Uint32(header[:])
-			if size > 256 {
-				t.Fatalf("unexpected IPC frame length %d", size)
-			}
-			body := make([]byte, size)
-			if _, err := io.ReadFull(conn, body); err != nil {
-				t.Fatal(err)
-			}
-			conn.Close()
 			if status != nil && <-status != http.StatusOK {
 				t.Fatal("manual listen failed")
-			}
-			want, err := hex.DecodeString(tc.frame)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := append(header[:], body...); !bytes.Equal(got, want) {
-				t.Fatalf("IPC frame\n got %x\nwant %x", got, want)
 			}
 		})
 	}
