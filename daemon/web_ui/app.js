@@ -6449,15 +6449,18 @@
   });
 
   let wakewordOpened = false;
+  let wakewordUp = false;
   function applyPersonaVoiceMode(runtime) {
     const next = !!runtime?.enabled;
     personaStudioOwns = next;
     const manual = $("manualVoiceFields");
     if (manual) manual.hidden = next;
+    const card = $("wakewordCard");
+    if (card) card.classList.toggle("studio", next);
     const note = $("wakewordStudioNote");
     if (note) {
       note.hidden = !next;
-      if (next) note.textContent = "Сейчас: " + (runtime.name || "персонаж") + " · голос " + (runtime.voice || "—");
+      if (next) note.textContent = (runtime.name || "Персонаж") + " · " + (runtime.voice || "голос студии");
     }
     const toggle = $("wakewordToggle");
     if (toggle) toggle.disabled = next;
@@ -6484,8 +6487,14 @@
         } catch { /* cross-origin state stays inside the trainer */ }
       }
     }
+    wakewordUp = up;
     if (summary) summary.textContent = text;
     if (unavailable) unavailable.hidden = up;
+    const frame = $("wakewordFrame");
+    const wrap = $("wakewordFrameWrap");
+    const show = up && wakewordOpened;
+    if (frame) frame.hidden = !show;
+    if (wrap) wrap.hidden = !show;
     return up;
   }
   function openWakeword(reload) {
@@ -6495,11 +6504,13 @@
     if (!toggle || !panel || !frame) return;
     toggle.setAttribute("aria-expanded", "true");
     panel.hidden = false;
-    const base = wakewordServiceUrl(location) + "?embed=1";
-    if (!wakewordOpened || reload) {
-      frame.src = base;
+    if ((reload || !wakewordOpened) && wakewordUp) {
+      frame.src = wakewordServiceUrl(location) + "?embed=1";
       wakewordOpened = true;
     }
+    const show = wakewordUp && wakewordOpened;
+    frame.hidden = !show;
+    if ($("wakewordFrameWrap")) $("wakewordFrameWrap").hidden = !show;
   }
   function mountWakeword() {
     const toggle = $("wakewordToggle");

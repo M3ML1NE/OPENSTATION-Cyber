@@ -721,8 +721,8 @@
               </div>
               <div id="wakewordPanel" hidden>
                 <p class="hint" id="wakewordUnavailable" hidden>Сервис обучения на этой станции не запущен. Запись не начинается сама. <button type="button" class="btn btn-sm" id="wakewordRetry">Повторить</button></p>
-                <div class="wakeword-frame-wrap">
-                  <iframe id="wakewordFrame" title="Обучение слову активации" referrerpolicy="no-referrer"></iframe>
+                <div class="wakeword-frame-wrap" id="wakewordFrameWrap" hidden>
+                  <iframe id="wakewordFrame" title="Обучение слову активации" referrerpolicy="no-referrer" hidden></iframe>
                 </div>
               </div>
             </section>

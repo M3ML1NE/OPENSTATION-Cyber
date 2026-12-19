@@ -8,8 +8,9 @@
   :root { --bg:#f4f2fb; --card:#fff; --fg:#1d1b26; --muted:#6c6880; --accent:#7a55ff; --ok:#1f9d55; --bad:#d64545; --line:#e4e0f2; }
   @media (prefers-color-scheme: dark) { :root { --bg:#14131a; --card:#1e1c27; --fg:#ece9f6; --muted:#9a95ad; --line:#2f2c3b; } }
   * { box-sizing: border-box; }
-  html.embed, html.embed body { background: transparent; color: #ece9f6; }
-  html.embed main { max-width: none; padding: 4px 2px 28px; }
+  html.embed, html.embed body { background: #232329; color: #ece9f6; }
+  html.embed main { max-width: none; padding: 0 0 24px; }
+  html.embed h1, html.embed .station, html.embed main > .row > .grow > .muted { display: none; }
   html.embed .card { background: #221f2c; border-color: #3a3548; }
   html.embed button { background: #2a2636; color: #ece9f6; border-color: #3a3548; }
   html.embed button.primary { background: #7c5cff; border-color: #7c5cff; color: #fff; }
