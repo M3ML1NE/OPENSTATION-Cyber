@@ -250,6 +250,21 @@ input { accent-color: var(--accent); }
 }
 /* Long URLs / JSON examples in hints and plugin cards wrap instead of widening the page on phones. */
 .hint code, .pl-card code { overflow-wrap: anywhere; word-break: break-word; }
+.wakeword-card { margin-top: 14px; border: 1px solid var(--border); border-radius: 16px; background: #ffffff08; }
+.wakeword-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
+.wakeword-toggle { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  background: none; border: 0; color: inherit; text-align: left; padding: 0; cursor: pointer; }
+.wakeword-toggle:disabled { cursor: default; opacity: 1; }
+.wakeword-title { font-weight: 650; }
+.wakeword-toggle[aria-expanded="true"] .wakeword-title::before { content: "▾ "; }
+.wakeword-toggle[aria-expanded="false"] .wakeword-title::before { content: "▸ "; }
+.wakeword-frame-wrap { padding: 0 12px 12px; overflow: visible; }
+#wakewordFrame { width: 100%; min-height: 640px; height: 72vh; border: 1px solid var(--border); border-radius: 14px; background: #14131a; }
+@media (max-width: 760px) {
+  .wakeword-head { flex-wrap: wrap; }
+  #btnOpenWakewordTab { width: 100%; }
+  #wakewordFrame { height: auto; min-height: 720px; }
+}
 
 .ring-preview-wrap {
   position: relative;

@@ -55,6 +55,49 @@ test("APK picker allows iOS files and filters unsupported and oversized files be
   assert.match(errors[1], /160 МБ/);
 });
 
+test("studio mode hides manual voice fields and does not write them", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  const nameAt = html.indexOf('id="astName"');
+  const voiceAt = html.indexOf('id="astVoice"');
+  const manualAt = html.indexOf('id="manualVoiceFields"');
+  const trainerAt = html.indexOf('id="wakewordFrame"');
+  assert.ok(manualAt < nameAt && nameAt < voiceAt && voiceAt < html.indexOf("</div>\n            <section class=\"wakeword-card\""));
+  assert.ok(trainerAt > voiceAt);
+  assert.match(html, /id="btnOpenWakewordTab"[\s\S]{0,80}Открыть отдельно \(:8780\)/);
+  assert.doesNotMatch(html, /id="wakewordFrame"[^>]+src=/);
+  const bt = html.indexOf('id="dashBt"');
+  const air = html.indexOf('id="btnQuickAirplay"');
+  const talk = html.indexOf('id="dashTalk"');
+  assert.ok(bt < air && air < talk);
+  const logic = fragment("app.js", "function livePersonaRuntime", "function describeWakeword");
+  const runtime = vm.runInNewContext(logic + "\nlivePersonaRuntime", {});
+  const on = runtime({ plugins: [{ id: "live-personas", enabled: true, runtime: { enabled: true, activeName: "Джарвис", activeVoice: "Charon", activePersona: "jarvis" } }] });
+  assert.equal(on.enabled, true);
+  assert.equal(on.name, "Джарвис");
+  assert.equal(on.voice, "Charon");
+  assert.equal(runtime({ plugins: [{ id: "live-personas", enabled: true, runtime: { enabled: false } }] }).enabled, false);
+  assert.equal(runtime({ plugins: [] }).enabled, false);
+  const url = fragment("app.js", "function wakewordServiceUrl", "function livePersonaRuntime");
+  const serviceUrl = vm.runInNewContext(url + "\nwakewordServiceUrl", {});
+  assert.equal(serviceUrl({ protocol: "http:", hostname: "172.20.100.14" }), "http://172.20.100.14:8780/");
+  const airFn = fragment("app.js", "function airplayControl", "const mediaReceiverRows");
+  const control = vm.runInNewContext(airFn + "\nairplayControl", {});
+  assert.equal(JSON.stringify(control({ state: "running", installed: true })),
+    JSON.stringify({ hidden: false, disabled: false, pressed: true, label: "Включён", action: "stop" }));
+  assert.equal(control({ state: "stopped", installed: true }).action, "start");
+  assert.equal(control({ state: "missing", installed: false }).action, "install");
+  assert.equal(control({ state: "unsupported", message: "Нет root" }).hidden, false);
+  assert.equal(control({ state: "unsupported", message: "Нет root" }).label, "Нет root");
+  assert.equal(control({ state: "unsupported", message: "Нет root" }).action, "");
+  const src = fs.readFileSync(path.join(__dirname, "../web_ui/app.js"), "utf8");
+  assert.match(src, /if \(!personaStudioOwns\) \{\s*ast\.name/);
+  assert.match(src, /if \(!personaStudioOwns\) ast\.voiceName/);
+  assert.match(src, /if \(!personaStudioOwns\) ast\.openaiVoice/);
+  assert.match(src, /ast\.geminiTtsProvider/);
+  assert.match(src, /if \(personaStudioOwns\) return/);
+  assert.doesNotMatch(src, /enroll\/start|api\/listen/);
+});
+
 test("wake protection displays separate counters only when running", () => {
   const block = fragment("app.js", "const wakeStats =", "const bww =");
   const hint = {};

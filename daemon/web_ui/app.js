@@ -12,6 +12,7 @@
     return Boolean(pv && fv && pv === fv);
   };
   let state = null;
+  let personaStudioOwns = false;
   let ws = null;
   let wsReconnectTimer = null;
   let httpPollTimer = null;
@@ -328,10 +329,8 @@
     if (tabName === "home") loadHome();
     if (tabName === "system") refreshHealth();
     if (tabName === "plugins" && window.osPlugins) window.osPlugins.refresh(false);
-    if (tabName === "music") {
-      refreshMediaReceivers();
-      syncMusicProvider();
-    }
+    if (tabName === "music" || tabName === "overview") refreshMediaReceivers();
+    if (tabName === "music") syncMusicProvider();
     setSpotifyFrameVisibility();
   }
 
@@ -608,14 +607,16 @@
       const prov = providerEntry(pid);
       const ast = {
         enabled: $("astEnabled").checked,
-        name: ($("astName")?.value.trim()) || "Алиса",
-        wakePhrase: getWakePhrase(),
         systemPrompt: $("astPrompt")?.value || "",
         kwsIdleGuard: $("astWakeGuard") ? $("astWakeGuard").checked : true,
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
         quickMusicCommands: $("astQuickMusic")?.checked ?? true,
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
+      if (!personaStudioOwns) {
+        ast.name = ($("astName")?.value.trim()) || "Алиса";
+        ast.wakePhrase = getWakePhrase();
+      }
       if ($("astMode")) ast.mode = mode;
       ast.routing = $("astRouting").value;
       ast.pcAddress = $("astPcAddress").value.trim();
@@ -626,11 +627,11 @@
       if (isOpenAi) {
         if (newKey) ast.openaiApiKey = newKey;
         ast.openaiModel = ($("astModel")?.value.trim()) || $("astOpenAiModel")?.value || prov.defaultModel || "gpt-realtime-2.1-mini";
-        ast.openaiVoice = $("astVoice")?.value || prov.defaultVoice || "marin";
+        if (!personaStudioOwns) ast.openaiVoice = $("astVoice")?.value || prov.defaultVoice || "marin";
         if ($("astOpenAiProxyHost") && prov.routeSupported === true) ast.openaiProxyHost = $("astOpenAiProxyHost").value.trim();
         if ($("astOpenAiTranscription")) ast.openaiTranscription = $("astOpenAiTranscription").checked;
       } else {
-        ast.voiceName = $("astVoice")?.value || "Aoede";
+        if (!personaStudioOwns) ast.voiceName = $("astVoice")?.value || "Aoede";
         if (newKey) ast.geminiApiKey = newKey;
         ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
         if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
@@ -1509,6 +1510,7 @@
   }
 
   function applyTelemetry(d, populateInputs) {
+    syncPersonaStudio();
     if (!d) return;
     state = d;
     const hw = d.hardware || {};
@@ -4791,6 +4793,7 @@
     return "female";
   }
   async function applyAssistantNameChoice(rawName, hintGender) {
+    if (personaStudioOwns) return;
     const clean = (rawName || "").trim() || "Алиса";
     const wantGender = inferGender(clean, hintGender);
     if ($("astName")) $("astName").value = clean;
@@ -5797,6 +5800,49 @@
     });
   }
 
+  function wakewordServiceUrl(locationLike) {
+    const protocol = locationLike?.protocol || "http:";
+    const host = locationLike?.hostname || "";
+    return `${protocol}//${host}:8780/`;
+  }
+  function livePersonaRuntime(plugins) {
+    const list = Array.isArray(plugins) ? plugins : plugins?.plugins;
+    const item = Array.isArray(list) ? list.find(plugin => plugin && plugin.id === "live-personas") : null;
+    const runtime = item?.runtime || {};
+    return {
+      enabled: runtime.enabled === true,
+      name: runtime.activeName || "",
+      voice: runtime.activeVoice || "",
+      id: runtime.activePersona || ""
+    };
+  }
+  function describeWakeword(state) {
+    const words = Array.isArray(state?.words) ? state.words : [];
+    const shown = words.map(word => word?.name).filter(Boolean);
+    if (!shown.length) return "Сервис доступен · слов пока нет";
+    return "Сервис доступен · " + shown.join(", ");
+  }
+  function airplayControl(item) {
+    if (!item) return { hidden: false, disabled: true, pressed: false, label: "Статус недоступен", action: "" };
+    if (item.state === "unsupported") {
+      return { hidden: false, disabled: true, pressed: false, label: item.message || "Недоступен", action: "" };
+    }
+    const action = item.state === "running" ? "stop" : item.installed ? "start" : "install";
+    const label = {
+      running: "Включён",
+      stopped: "Выключен",
+      installing: "Установка…",
+      missing: "Установить",
+      error: "Ошибка",
+    }[item.state] || "Неизвестно";
+    return {
+      hidden: false,
+      disabled: item.state === "installing",
+      pressed: item.state === "running",
+      label,
+      action,
+    };
+  }
   const mediaReceiverRows = [
     ["airplay", "Airplay", "В AirPlay на устройстве в той же сети выберите «Яндекс станция Макс»."],
   ];
@@ -5804,17 +5850,58 @@
   let mediaReceiverRefreshing = false;
   let mediaReceiverAction = false;
 
+  function paintAirplay(item, installing) {
+    const view = airplayControl(item);
+    const dash = $("btnQuickAirplay");
+    const small = $("dashAirplay");
+    if (dash) {
+      dash.hidden = view.hidden;
+      dash.disabled = view.hidden || view.disabled || installing || mediaReceiverAction || !view.action;
+      dash.setAttribute("aria-pressed", String(view.pressed));
+      dash.title = view.label;
+      if (small) small.textContent = view.label;
+      dash.onclick = () => {
+        if (!view.action || dash.disabled) return;
+        toggleReceiver("airplay", view.action, "AirPlay 2");
+      };
+    }
+    return view;
+  }
+  async function toggleReceiver(key, action, label) {
+    if (mediaReceiverAction || !action) return;
+    mediaReceiverAction = true;
+    if ($("btnQuickAirplay")) $("btnQuickAirplay").disabled = true;
+    for (const [, name] of mediaReceiverRows) {
+      const button = $("media" + name + "Toggle");
+      if (button) button.disabled = true;
+    }
+    try {
+      await api("/api/music/receivers", "POST", { receiver: key, action });
+      if (label) {
+        if (action === "start") showToast(label + " включён");
+        else if (action === "stop") showToast(label + " выключен");
+        else if (action === "install") showToast("Установка " + label + " запущена…");
+      }
+    } catch (error) {
+      showToast(error.message || "Не удалось переключить приёмник", true);
+    } finally {
+      mediaReceiverAction = false;
+      refreshMediaReceivers();
+    }
+  }
   async function refreshMediaReceivers() {
-    if (!$("mediaReceivers") || mediaReceiverRefreshing || mediaReceiverAction) return;
+    if ((!$("mediaReceivers") && !$("btnQuickAirplay")) || mediaReceiverRefreshing || mediaReceiverAction) return;
     clearTimeout(mediaReceiverTimer);
     mediaReceiverRefreshing = true;
     try {
       const data = await api("/api/music/receivers");
       const installing = mediaReceiverRows.some(([key]) => data[key]?.state === "installing");
+      paintAirplay(data.airplay, installing);
       for (const [key, suffix, instructions] of mediaReceiverRows) {
         const item = data[key];
         const status = $("media" + suffix + "Status");
         const button = $("media" + suffix + "Toggle");
+        if (!status || !button) continue;
         const current = item?.state;
         const text = {
           missing: "Требуется установка",
@@ -5828,25 +5915,20 @@
         button.disabled = installing;
         const action = current === "running" ? "stop" : item?.installed ? "start" : "install";
         button.textContent = { install: "Установить", start: "Включить", stop: "Выключить" }[action];
-        button.onclick = async () => {
-          if (mediaReceiverAction) return;
-          mediaReceiverAction = true;
-          for (const [, name] of mediaReceiverRows) $("media" + name + "Toggle").disabled = true;
-          try {
-            await api("/api/music/receivers", "POST", { receiver: key, action });
-          } catch (error) {
-            showToast(error.message || "Не удалось переключить приёмник", true);
-          } finally {
-            mediaReceiverAction = false;
-            refreshMediaReceivers();
-          }
-        };
+        button.onclick = () => toggleReceiver(key, action, key === "airplay" ? "AirPlay 2" : suffix);
       }
       if (installing) mediaReceiverTimer = setTimeout(refreshMediaReceivers, 1500);
     } catch (_) {
+      const dash = $("btnQuickAirplay");
+      if (dash) {
+        dash.hidden = false;
+        dash.disabled = true;
+        dash.setAttribute("aria-pressed", "false");
+        if ($("dashAirplay")) $("dashAirplay").textContent = "Статус недоступен";
+      }
       for (const [, suffix] of mediaReceiverRows) {
-        $("media" + suffix + "Status").textContent = "Статус недоступен";
-        $("media" + suffix + "Toggle").hidden = true;
+        if ($("media" + suffix + "Status")) $("media" + suffix + "Status").textContent = "Статус недоступен";
+        if ($("media" + suffix + "Toggle")) $("media" + suffix + "Toggle").hidden = true;
       }
       mediaReceiverTimer = setTimeout(refreshMediaReceivers, 5000);
     } finally {
@@ -6366,6 +6448,95 @@
     }
   });
 
+  let wakewordOpened = false;
+  function applyPersonaVoiceMode(runtime) {
+    const next = !!runtime?.enabled;
+    personaStudioOwns = next;
+    const manual = $("manualVoiceFields");
+    if (manual) manual.hidden = next;
+    const note = $("wakewordStudioNote");
+    if (note) {
+      note.hidden = !next;
+      if (next) note.textContent = "Сейчас: " + (runtime.name || "персонаж") + " · голос " + (runtime.voice || "—");
+    }
+    const toggle = $("wakewordToggle");
+    if (toggle) toggle.disabled = next;
+    if (next && toggle && toggle.getAttribute("aria-expanded") !== "true") openWakeword(false);
+  }
+  async function probeWakeword() {
+    const base = wakewordServiceUrl(location);
+    const summary = $("wakewordSummary");
+    const unavailable = $("wakewordUnavailable");
+    if ($("btnOpenWakewordTab")) $("btnOpenWakewordTab").href = base;
+    let up = false;
+    try {
+      await fetch(base, { mode: "no-cors", cache: "no-store" });
+      up = true;
+    } catch { up = false; }
+    let text = up ? "Сервис доступен · слова внутри обучения" : "Сервис не запущен";
+    if (up) {
+      for (const url of ["/api/wakeword/state", base + "api/state"]) {
+        try {
+          const res = await fetch(url, { cache: "no-store" });
+          if (!res.ok) continue;
+          text = describeWakeword(await res.json());
+          break;
+        } catch { /* cross-origin state stays inside the trainer */ }
+      }
+    }
+    if (summary) summary.textContent = text;
+    if (unavailable) unavailable.hidden = up;
+    return up;
+  }
+  function openWakeword(reload) {
+    const toggle = $("wakewordToggle");
+    const panel = $("wakewordPanel");
+    const frame = $("wakewordFrame");
+    if (!toggle || !panel || !frame) return;
+    toggle.setAttribute("aria-expanded", "true");
+    panel.hidden = false;
+    const base = wakewordServiceUrl(location) + "?embed=1";
+    if (!wakewordOpened || reload) {
+      frame.src = base;
+      wakewordOpened = true;
+    }
+  }
+  function mountWakeword() {
+    const toggle = $("wakewordToggle");
+    if (!toggle) return;
+    probeWakeword();
+    toggle.addEventListener("click", () => {
+      if (personaStudioOwns) return;
+      const open = toggle.getAttribute("aria-expanded") === "true";
+      if (open) {
+        toggle.setAttribute("aria-expanded", "false");
+        if ($("wakewordPanel")) $("wakewordPanel").hidden = true;
+        return;
+      }
+      openWakeword(false);
+      probeWakeword();
+    });
+    if ($("wakewordRetry")) {
+      $("wakewordRetry").addEventListener("click", () => {
+        openWakeword(true);
+        probeWakeword();
+      });
+    }
+  }
+  let personaCheckAt = 0;
+  async function syncPersonaStudio() {
+    const now = Date.now();
+    if (now - personaCheckAt < 4000) return;
+    personaCheckAt = now;
+    try {
+      applyPersonaVoiceMode(livePersonaRuntime(await api("/api/plugins")));
+    } catch { /* keep the last known studio state; do not write voice settings */ }
+  }
+  window.addEventListener("openstation-personas", (event) => {
+    personaCheckAt = Date.now();
+    applyPersonaVoiceMode(event.detail || {});
+  });
+  mountWakeword();
   const house = window.createHouse({api,showToast,haCall,loadHome});
   const panel = window.createStationPanel({api,switchTab,showToast,pushSystemVolume,loadApps,safeMediaUrl});
   async function init() {

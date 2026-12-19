@@ -150,6 +150,7 @@
           <div data-widget="quick" class="dash-four">
             <button data-fire="btnQuickMute"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-3 0h6"/></svg>Микрофон<small id="dashMic">—</small></button>
             <button data-fire="btnQuickBt"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12-6 4V2l6 4L6 18"/></svg>Bluetooth<small id="dashBt">—</small></button>
+            <button type="button" id="btnQuickAirplay" aria-pressed="false" aria-label="AirPlay 2" disabled><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 17a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2"/><path d="M12 21 7 16h10z"/></svg>AirPlay 2<small id="dashAirplay">Проверка…</small></button>
             <button data-fire="btnQuickAlice"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 11v2m4-6v10m4-14v18m4-12v6m4-10v14m4-9v4" stroke-width="2.6"/></svg><span class="js-ast-name">Алиса</span><small id="dashTalk">Спросить</small></button>
             <button data-goto="music" data-target="tmKind"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="14" r="8"/><path d="M12 6V2m-3 0h6m4 6 2-2m-9 8 3-3"/></svg>Таймер<small>Создать</small></button>
           </div>
@@ -672,6 +673,7 @@
           <div class="card">
             <h2 id="astSettingsTitle">Настройки Алисы</h2>
             <div class="hint">Поиск использует OpenAI, если указан его ключ. Без него — Google с ключом Gemini. Доступность зависит от квоты поискового сервиса.</div>
+            <div id="manualVoiceFields">
             <div class="form-row">
               <label for="astName">Имя и слово активации</label>
               <div class="input-send-row">
@@ -686,7 +688,6 @@
               </div>
               <div class="hint" id="astNameHint">Ассистент сразу переключает фразу активации, голос и подачу ответов.</div>
             </div>
-
             <div class="form-row" id="astWakePhraseRow">
               <label>Слово активации (штатный споттер)</label>
               <div class="seg-group" id="astWakePhrasePresets">
@@ -695,9 +696,8 @@
               </div>
               <div class="hint">Одновременно работает только выбранное слово. Доступно для имени «Алиса».</div>
             </div>
-
-            <div class="form-row">
-              <label>Голос ответа</label>
+            <div class="form-row" id="manualVoiceRow">
+              <label for="astVoice">Голос ответа</label>
               <select id="astVoice">
                 <option value="Aoede">Aoede (женский, мягкий)</option>
                 <option value="Kore">Kore (женский, яркий)</option>
@@ -709,6 +709,24 @@
                 <option value="Orus">Orus (мужской, ровный)</option>
               </select>
             </div>
+            </div>
+            <section class="wakeword-card" id="wakewordCard">
+              <div class="wakeword-head">
+                <button type="button" class="wakeword-toggle" id="wakewordToggle" aria-expanded="false" aria-controls="wakewordPanel">
+                  <span class="wakeword-title">Обучение слову активации</span>
+                  <span class="hint" id="wakewordSummary" aria-live="polite">Проверка сервиса…</span>
+                  <span class="hint" id="wakewordStudioNote" hidden>Имя и голос задаёт Студия персонажей, эта карточка их не меняет.</span>
+                </button>
+                <a class="btn btn-sm" id="btnOpenWakewordTab" href="#" target="_blank" rel="noopener">Открыть отдельно (:8780)</a>
+              </div>
+              <div id="wakewordPanel" hidden>
+                <p class="hint" id="wakewordUnavailable" hidden>Сервис обучения на этой станции не запущен. Запись не начинается сама. <button type="button" class="btn btn-sm" id="wakewordRetry">Повторить</button></p>
+                <div class="wakeword-frame-wrap">
+                  <iframe id="wakewordFrame" title="Обучение слову активации" referrerpolicy="no-referrer"></iframe>
+                </div>
+              </div>
+            </section>
+
 
             <div class="form-row">
               <label>Чувствительность микрофонов <span id="lblMicSens">85%</span></label>

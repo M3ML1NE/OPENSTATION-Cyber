@@ -958,6 +958,11 @@
       const next = Boolean(e.target.checked);
       try {
         await reqJson("/api/plugins/toggle", "POST", { id: "live-personas", enabled: next });
+        window.dispatchEvent(new CustomEvent("openstation-personas", { detail: {
+          enabled: next && pl.runtime?.enabled !== false,
+          name: pl.runtime?.activeName || "",
+          voice: pl.runtime?.activeVoice || ""
+        } }));
         toast(next ? "Студия персонажей включена" : "Студия выключена, голос и лицо сброшены");
         await refresh();
       } catch (err) { e.target.checked = !next; toast(err.message, true); }
