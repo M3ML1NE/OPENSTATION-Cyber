@@ -27,7 +27,9 @@ public:
     void publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                        const std::string& hex_color, bool mic_muted,
                        int woofer_vol, const std::string& route,
-                       double lux, double temp_c, bool jack_plugged);
+                       double lux, double temp_c, bool jack_plugged,
+                       int master_vol_pct = -1, const std::string& screen_mode = "",
+                       const std::string& screen_text = "", int screen_brightness = -1);
 
     void request_sync() { sync_requested_.store(true); }
     bool is_connected() const { return connected_.load(); }

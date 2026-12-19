@@ -393,7 +393,9 @@ void MqttClient::flush_outbound_queue() {
 void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                                const std::string& hex_color, bool mic_muted,
                                int woofer_vol, const std::string& route,
-                               double lux, double temp_c, bool jack_plugged) {
+                               double lux, double temp_c, bool jack_plugged,
+                               int master_vol_pct, const std::string& screen_mode,
+                               const std::string& screen_text, int screen_brightness) {
     if (!connected_.load()) return;
     MqttConfig c;
     {
@@ -417,6 +419,15 @@ void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int b
     enqueue_publish(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
     enqueue_publish(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
     enqueue_publish(c.base_topic + "/route/state", route, true);
+    if (master_vol_pct >= 0) {
+        enqueue_publish(c.base_topic + "/volume/state", std::to_string(std::clamp(master_vol_pct, 0, 100)), true);
+    }
+    if (!screen_mode.empty()) enqueue_publish(c.base_topic + "/screen_mode/state", screen_mode, true);
+    if (!screen_text.empty()) enqueue_publish(c.base_topic + "/screen_text/state", screen_text.substr(0, 120), true);
+    if (screen_brightness >= 0) {
+        enqueue_publish(c.base_topic + "/screen_brightness/state",
+                        std::to_string(std::clamp(screen_brightness, 0, 100)), true);
+    }
 
     char lbuf[32], tbuf[32];
     snprintf(lbuf, sizeof(lbuf), "%.1f", lux);

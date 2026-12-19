@@ -161,6 +161,8 @@ private:
                                 SessionStyle style = SessionStyle::Normal,
                                 uint64_t detected_end = 0,
                                 const std::string& display_text = "");
+    void session_worker_omniroute(uint64_t sid, TriggerSource src, std::string initial_text,
+                                  AssistantConfig cfg_snap, bool announcement);
     void session_worker(uint64_t sid,
                         TriggerSource src,
                         std::string initial_text,

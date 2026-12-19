@@ -67,6 +67,7 @@ if(ANDROID)
         src/assistant/assistant_catalog.cpp
         src/assistant/gemini_live_parser.cpp
         src/assistant/openai_realtime.cpp
+        src/assistant/omniroute_client.cpp
         src/assistant/wake_word.cpp
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp

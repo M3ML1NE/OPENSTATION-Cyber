@@ -621,6 +621,12 @@ json::Value DaemonConfig::to_json() const {
     ast["wakePhrase"] = Value::make_str(assistant.wake_phrase);
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
+    ast["omnirouteUrl"] = Value::make_str(assistant.omniroute_url);
+    ast["omnirouteModel"] = Value::make_str(assistant.omniroute_model);
+    ast["omnirouteMaxTokens"] = Value::make_int(assistant.omniroute_max_tokens);
+    ast["ttsHost"] = Value::make_str(assistant.tts_host);
+    ast["ttsPort"] = Value::make_int(assistant.tts_port);
+    ast["ttsVoice"] = Value::make_str(assistant.tts_voice);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
     ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
@@ -877,6 +883,13 @@ void DaemonConfig::from_json(const json::Value& v) {
         // Empty = preserve stored secret because status JSON masks secrets.
         if (auto* x = ast->get("geminiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_api_key = x->as_str();
         if (auto* x = ast->get("geminiModel"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_model = x->as_str();
+        if (auto* x = ast->get("omnirouteUrl"); x && x->is_str() && !x->as_str().empty()) assistant.omniroute_url = x->as_str();
+        if (auto* x = ast->get("omnirouteApiKey"); x && x->is_str()) assistant.omniroute_api_key = x->as_str();
+        if (auto* x = ast->get("omnirouteModel"); x && x->is_str() && !x->as_str().empty()) assistant.omniroute_model = x->as_str();
+        if (auto* x = ast->get("omnirouteMaxTokens"); x) assistant.omniroute_max_tokens = x->as_int(assistant.omniroute_max_tokens);
+        if (auto* x = ast->get("ttsHost"); x && x->is_str() && !x->as_str().empty()) assistant.tts_host = x->as_str();
+        if (auto* x = ast->get("ttsPort"); x) assistant.tts_port = x->as_int(assistant.tts_port);
+        if (auto* x = ast->get("ttsVoice"); x && x->is_str() && !x->as_str().empty()) assistant.tts_voice = x->as_str();
         if (auto* x = ast->get("geminiProxyHost"); x && x->is_str()) assistant.gemini_proxy_host = x->as_str();
         if (auto* x = ast->get("voiceName"); x && x->is_str()) assistant.voice_name = x->as_str();
         if (auto* x = ast->get("systemPrompt"); x && x->is_str()) assistant.system_prompt = x->as_str();

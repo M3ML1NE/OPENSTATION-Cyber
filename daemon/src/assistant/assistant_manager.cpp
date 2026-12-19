@@ -17,6 +17,7 @@
 #include "assistant/assistant_voices.hpp"
 #include "assistant/gemini_live_parser.hpp"
 #include "assistant/openai_realtime.hpp"
+#include "assistant/omniroute_client.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "assistant/quiet_speech.hpp"
@@ -1959,6 +1960,30 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
     return true;
 }
 
+void AssistantManager::session_worker_omniroute(uint64_t sid, TriggerSource src,
+                                                std::string initial_text,
+                                                AssistantConfig cfg_snap, bool announcement) {
+    (void)announcement;
+    LOGI("Assistant", "Omni session #%llu started (src=%s, model=%s)",
+         static_cast<unsigned long long>(sid),
+         src == TriggerSource::WakeWord ? "wake" : "manual",
+         cfg_snap.omniroute_model.c_str());
+    json::Value prior = json::Value::make_arr();
+    OmniReply reply = omniroute_chat(cfg_snap.omniroute_url, cfg_snap.omniroute_model,
+                                     cfg_snap.system_prompt, {}, initial_text, prior,
+                                     cfg_snap.omniroute_max_tokens, 120000,
+                                     cfg_snap.omniroute_api_key);
+    if (!reply.ok) {
+        set_error(reply.error.empty() ? "Omniroute failed" : reply.error, true);
+        return;
+    }
+    int rate = 22050;
+    auto pcm = wyoming_tts_synthesize(cfg_snap.tts_host, cfg_snap.tts_port, cfg_snap.tts_voice,
+                                      reply.text, &rate);
+    if (!pcm.empty() && cb_.play_pcm) cb_.play_pcm(pcm.data(), pcm.size(), rate, 1, 0);
+    set_state(AssistantState::Idle);
+}
+
 void AssistantManager::session_worker(uint64_t sid,
                                       TriggerSource src,
                                       std::string initial_text,
@@ -1966,6 +1991,10 @@ void AssistantManager::session_worker(uint64_t sid,
                                       bool announcement,
                                       std::vector<ContextTurn> replay_context,
                                       SessionStyle style) {
+    if (cfg_snap.mode == "omniroute") {
+        session_worker_omniroute(sid, src, std::move(initial_text), std::move(cfg_snap), announcement);
+        return;
+    }
     run_turn(sid, src, std::move(initial_text), cfg_snap, announcement, std::move(replay_context), style);
 }
 

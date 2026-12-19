@@ -1,5 +1,6 @@
 #include "assistant/assistant_intents.hpp"
 #include "assistant/wake_word_policy.hpp"
+#include "assistant/omniroute_client.hpp"
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
@@ -1709,6 +1710,7 @@ int main(int argc, char** argv) {
         night_cap.store(cap);
         leds.night_light_limit.store(active?n.light:100);
         if(volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,AndroidVolumeWrite::Internal);
+        leds.night_light_limit.store(active ? n.light : 100);
         if(active!=night_was_active){
             night_was_active=active;
             DaemonConfig c;
@@ -2073,8 +2075,10 @@ int main(int argc, char** argv) {
                 break;
             }
             case HwEventType::MuteOn:
-            case HwEventType::MuteOff: {
-                const bool want_muted = (ev == HwEventType::MuteOn);
+            case HwEventType::MuteOff:
+            case HwEventType::HwMuteOn:
+            case HwEventType::HwMuteOff: {
+                const bool want_muted = (ev == HwEventType::MuteOn || ev == HwEventType::HwMuteOn);
                 const bool muted_now = toggle_mic_mute_state(false, &want_muted);
                 leds.trigger_screen_text(muted_now ? "МИКР: ВЫКЛ" : "МИКР: ВКЛ",
                                          muted_now ? 255 : 0, muted_now ? 70 : 225, muted_now ? 70 : 255, 2200);
@@ -6148,6 +6152,75 @@ fi
         }
     };
 
+    struct PcmTapServer {
+        int listen_fd = -1;
+        std::mutex mu;
+        std::vector<int> clients;
+        std::atomic<bool> stop{false};
+        std::thread acc;
+        void accept_all() {
+            if (listen_fd < 0) return;
+            for (;;) {
+                int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (cfd < 0) break;
+                std::lock_guard<std::mutex> lk(mu);
+                while (clients.size() >= 4) { ::close(clients.front()); clients.erase(clients.begin()); }
+                clients.push_back(cfd);
+            }
+        }
+        void reap_locked() {
+            for (auto it = clients.begin(); it != clients.end();) {
+                char b;
+                const ssize_t n = ::recv(*it, &b, 1, MSG_DONTWAIT | MSG_PEEK);
+                if (pcm_tap_peer_gone(static_cast<long>(n), errno, EAGAIN, EWOULDBLOCK)) {
+                    ::close(*it);
+                    it = clients.erase(it);
+                } else ++it;
+            }
+        }
+        void start(uint16_t port) {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (listen_fd < 0) return;
+            int one = 1;
+            ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = htons(port);
+            if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0 || ::listen(listen_fd, 16) < 0) {
+                ::close(listen_fd); listen_fd = -1; return;
+            }
+            LOGI("Main", "PCM tap TCP server listening on 127.0.0.1:%u", port);
+            acc = std::thread([this] {
+                while (!stop.load()) {
+                    pollfd pfd{}; pfd.fd = listen_fd; pfd.events = POLLIN;
+                    if (::poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN)) accept_all();
+                    std::lock_guard<std::mutex> lk(mu);
+                    reap_locked();
+                }
+            });
+        }
+        void push(const int16_t* pcm, size_t count) {
+            if (listen_fd < 0 || !pcm || count == 0) return;
+            std::lock_guard<std::mutex> lk(mu);
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(pcm);
+            const size_t nbytes = count * sizeof(int16_t);
+            for (auto it = clients.begin(); it != clients.end();) {
+                const ssize_t w = ::send(*it, bytes, nbytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    ::close(*it); it = clients.erase(it);
+                } else ++it;
+            }
+        }
+        ~PcmTapServer() {
+            stop.store(true);
+            if (listen_fd >= 0) ::shutdown(listen_fd, SHUT_RDWR);
+            if (acc.joinable()) acc.join();
+            for (int fd : clients) ::close(fd);
+            if (listen_fd >= 0) ::close(listen_fd);
+        }
+    } pcm_tap;
+    pcm_tap.start(9851);
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms, float raw_noise) {
@@ -6168,6 +6241,7 @@ fi
                 assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input,
                                          raw_rms, raw_noise, audio.echo_reference_aligned());
             }
+            pcm_tap.push(pcm, count);
             if (to_wyoming) {
                 wyoming.feed_audio_16k(pcm, count, rms);
             }
@@ -6463,6 +6537,8 @@ fi
         public_config["assistant"]["geminiApiKey"] = Value::make_str("");
         public_config["assistant"]["geminiApiKeySet"] = Value::make_bool(!c.assistant.gemini_api_key.empty());
         public_config["assistant"]["openaiApiKey"] = Value::make_str("");
+        public_config["assistant"]["omnirouteApiKey"] = Value::make_str("");
+        public_config["assistant"]["omnirouteApiKeySet"] = Value::make_bool(!c.assistant.omniroute_api_key.empty());
         public_config["assistant"]["openaiApiKeySet"] = Value::make_bool(!c.assistant.openai_api_key.empty());
         public_config["mqtt"]["password"] = Value::make_str("");
         public_config["mqtt"]["passwordConfigured"] = Value::make_bool(!c.mqtt.password.empty());
@@ -7537,6 +7613,13 @@ fi
             if (req.method == "GET" && req.path == "/api/assistant/search_sources") {
                 std::lock_guard<std::mutex> lk(search_sources_mu);
                 return HttpResponse::json(latest_search_sources.dump());
+            }
+            if ((req.method == "GET" || req.method == "POST") && req.path == "/api/omniroute/models") {
+                std::string url = cfg.assistant.omniroute_url;
+                std::string key = cfg.assistant.omniroute_api_key;
+                json::Value out = json::Value::make_obj();
+                out["models"] = omniroute_list_models(url, key);
+                return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/assistant/trigger") {
                 std::string reason = "webui";
@@ -9384,7 +9467,11 @@ fi
                     c.audio.output_route,
                     leds.current_lux(),
                     mc_temp,
-                    inputs.headphone_plugged());
+                    inputs.headphone_plugged(),
+                    volume_osd_pct.load(),
+                    c.led_screen.mode,
+                    "",
+                    c.led_screen.brightness);
             }
         }
 

@@ -27,6 +27,7 @@ void apply_eq_preset_defaults(const std::string& preset,
 struct NightSchedule {
     bool enabled=false;
     int start=1380,end=420,volume=20,light=12;
+    bool disable_ring=true;
     bool active(int minute) const {
         return enabled && (start<end ? minute>=start&&minute<end :
                            start>end && (minute>=start||minute<end));
@@ -132,6 +133,13 @@ struct AssistantConfig {
     std::string wake_phrase = "alisa"; // alisa or yandex (stock Yandex spotter only)
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
+    std::string omniroute_url = "http://127.0.0.1:4040/v1";
+    std::string omniroute_api_key;
+    std::string omniroute_model = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+    int omniroute_max_tokens = 320;
+    std::string tts_host = "127.0.0.1";
+    int tts_port = 10200;
+    std::string tts_voice = "alena_piper_ep119";
     // Transport remains independent from the Wyoming/off selector.
     std::string routing = "live"; // live, pc, cloud (offline/hybrid Vosk modes removed)
     std::string pc_address;

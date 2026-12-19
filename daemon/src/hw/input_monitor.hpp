@@ -13,6 +13,8 @@ enum class HwEventType {
     RotaryUp,
     RotaryDown,
     MuteToggle,
+    HwMuteOn,
+    HwMuteOff,
     MuteOn,
     MuteOff,
     MuteSyncOn,
@@ -70,6 +72,8 @@ private:
     Callback cb_;
     std::vector<WatchedFd> fds_;
     std::atomic<bool> running_{false};
+    std::atomic<int> hw_mute_sw_{-1};
+    int hw_mute_switch() const { return hw_mute_sw_.load(); }
     std::atomic<bool> hp_plugged_{false};
     std::atomic<bool> mute_latched_{false};
     std::atomic<bool> has_initial_mute_state_{false};

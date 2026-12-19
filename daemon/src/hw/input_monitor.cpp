@@ -21,6 +21,7 @@ constexpr int kKeyAction = 582;     // Custom Yandex Action button
 constexpr int kRotaryUp = 104;      // KEY_PAGEUP on rotary-volume
 constexpr int kRotaryDown = 109;    // KEY_PAGEDOWN on rotary-volume
 constexpr int kSwHeadphone = 2;     // SW_HEADPHONE_INSERT
+constexpr int kSwMuteDevice = 14;   // SW_MUTE_DEVICE on gpio_keypad (YNDX-0008 / YNDX-00052)
 
 inline bool has_remote_capabilities(int fd) {
     unsigned char bits[KEY_MAX / 8 + 1] = {};
@@ -251,6 +252,11 @@ void InputMonitor::poll_loop() {
                     } else if (ev.code == kRotaryDown) {
                         if (cb_) cb_(HwEventType::RotaryDown);
                     }
+                } else if (fds_[i].role == DevRole::Keypad && ev.type == EV_SW && ev.code == kSwMuteDevice) {
+                    const bool muted = ev.value != 0;
+                    hw_mute_sw_.store(muted ? 1 : 0);
+                    LOGI("InputMonitor", "Hardware SW_MUTE_DEVICE -> %s", muted ? "MUTED" : "LIVE");
+                    if (cb_) cb_(muted ? HwEventType::HwMuteOn : HwEventType::HwMuteOff);
                 } else if (fds_[i].role == DevRole::Keypad && ev.type == EV_KEY) {
                     if (ev.code == kKeyMute && (ev.value == 0 || ev.value == 1)) {
                         const auto mres = mute_tracker.on_switch_event(ev.value, now);
