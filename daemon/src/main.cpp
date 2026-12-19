@@ -1708,9 +1708,9 @@ int main(int argc, char** argv) {
         const bool active=is_night(n);
         const int cap=active?n.volume:100;
         night_cap.store(cap);
-        leds.night_light_limit.store(active?n.light:100);
+        leds.night_light_limit.store(active ? (n.disable_ring ? 0 : n.light) : 100);
         if(volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,AndroidVolumeWrite::Internal);
-        leds.night_light_limit.store(active ? n.light : 100);
+        leds.night_light_limit.store(active ? (n.disable_ring ? 0 : n.light) : 100);
         if(active!=night_was_active){
             night_was_active=active;
             DaemonConfig c;

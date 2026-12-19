@@ -1963,7 +1963,6 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
 void AssistantManager::session_worker_omniroute(uint64_t sid, TriggerSource src,
                                                 std::string initial_text,
                                                 AssistantConfig cfg_snap, bool announcement) {
-    (void)announcement;
     LOGI("Assistant", "Omni session #%llu started (src=%s, model=%s)",
          static_cast<unsigned long long>(sid),
          src == TriggerSource::WakeWord ? "wake" : "manual",
@@ -1973,14 +1972,57 @@ void AssistantManager::session_worker_omniroute(uint64_t sid, TriggerSource src,
                                      cfg_snap.system_prompt, {}, initial_text, prior,
                                      cfg_snap.omniroute_max_tokens, 120000,
                                      cfg_snap.omniroute_api_key);
+    for (int round = 0; round < 3 && reply.ok && !reply.tool_calls.empty(); ++round) {
+        if (session_abort_.load() || !running_.load()) return;
+        json::Value turn = json::Value::make_obj();
+        turn["role"] = json::Value::make_str("assistant");
+        turn["content"] = json::Value::make_str("");
+        json::Value tcs = json::Value::make_arr();
+        for (size_t ti = 0; ti < reply.tool_calls.size(); ++ti) {
+            json::Value tc = json::Value::make_obj();
+            tc["id"] = json::Value::make_str("call_" + std::to_string(round) + "_" + std::to_string(ti));
+            tc["type"] = json::Value::make_str("function");
+            json::Value f = json::Value::make_obj();
+            f["name"] = json::Value::make_str(reply.tool_calls[ti].name);
+            f["arguments"] = json::Value::make_str(reply.tool_calls[ti].args_json);
+            tc["function"] = std::move(f);
+            tcs.push(std::move(tc));
+        }
+        turn["tool_calls"] = std::move(tcs);
+        prior.push(std::move(turn));
+        for (size_t ti = 0; ti < reply.tool_calls.size(); ++ti) {
+            auto& t = reply.tool_calls[ti];
+            if (t.name == "stop" || t.name == "stop_assistant") return;
+            json::Value args = json::Value::make_obj();
+            json::Parser::parse(t.args_json, args);
+            json::Value res = cb_.execute_tool ? cb_.execute_tool(t.name, args, nullptr)
+                                               : json::Value::make_str("tool unavailable");
+            json::Value tr = json::Value::make_obj();
+            tr["role"] = json::Value::make_str("tool");
+            tr["tool_call_id"] = json::Value::make_str("call_" + std::to_string(round) + "_" + std::to_string(ti));
+            tr["content"] = json::Value::make_str(res.dump(-1));
+            prior.push(std::move(tr));
+        }
+        reply = omniroute_chat(cfg_snap.omniroute_url, cfg_snap.omniroute_model,
+                               cfg_snap.system_prompt, {}, "", prior,
+                               cfg_snap.omniroute_max_tokens, 120000, cfg_snap.omniroute_api_key);
+    }
     if (!reply.ok) {
-        set_error(reply.error.empty() ? "Omniroute failed" : reply.error, true);
+        set_error(reply.error.empty() ? "Omniroute failed" : reply.error, src != TriggerSource::Text);
         return;
     }
+    const std::string answer = trim_str(reply.text);
+    if (answer.empty() || session_abort_.load()) return;
     int rate = 22050;
     auto pcm = wyoming_tts_synthesize(cfg_snap.tts_host, cfg_snap.tts_port, cfg_snap.tts_voice,
-                                      reply.text, &rate);
-    if (!pcm.empty() && cb_.play_pcm) cb_.play_pcm(pcm.data(), pcm.size(), rate, 1, 0);
+                                      answer, &rate);
+    if (session_abort_.load()) return;
+    if (pcm.empty()) {
+        set_error("Wyoming TTS не озвучил ответ Omniroute", false);
+        return;
+    }
+    if (cb_.play_pcm) cb_.play_pcm(pcm.data(), pcm.size(), rate, 1, 0);
+    (void)announcement;
     set_state(AssistantState::Idle);
 }
 

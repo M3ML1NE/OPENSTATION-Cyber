@@ -4,7 +4,9 @@
 #endif
 #include <cassert>
 
+#include "assistant/assistant_catalog.hpp"
 #include "assistant/gemini_live_parser.hpp"
+#include "assistant/wake_word_policy.hpp"
 #include "assistant/live_event.hpp"
 
 #include <cstdint>
@@ -264,6 +266,56 @@ int main() {
     // Geo takes precedence over quota (legacy tried the route fallback first).
     assert(classify_gemini_close(1007, "quota") == ErrorKind::GeoBlocked);
     assert(classify_gemini_close(0, "billing") == ErrorKind::GeoBlocked);
+
+    {
+        openstation::AssistantConfig cfg;
+        auto setup = openstation::build_gemini_setup(cfg, false, false, "sys", openstation::json::Value::make_arr());
+        const auto* s = setup.get("setup");
+        assert(s && s->is_obj());
+        const auto* mods = s->get("generationConfig") ? s->get("generationConfig")->get("responseModalities") : nullptr;
+        assert(mods && mods->is_arr() && !mods->arr_val.empty());
+        assert(mods->arr_val[0].as_str() == "AUDIO");
+        assert(s->get("outputAudioTranscription") && s->get("outputAudioTranscription")->is_obj());
+    }
+
+    // Stream of real parser events: fragments, end, input vs output, interrupt, no duplicate speak.
+    {
+        const char* frames[] = {
+            R"({"serverContent":{"outputTranscription":{"text":"Свет "}}})",
+            R"({"serverContent":{"outputTranscription":{"text":"включён."}}})",
+            R"({"serverContent":{"inputTranscription":{"text":"включи свет"},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAECAwQF"}}]},"turnComplete":true}})",
+        };
+        std::string spoken;
+        int synths = 0;
+        bool live_played = false;
+        int gen = 0;
+        auto take = [&](const std::vector<LiveEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.kind == Kind::Interrupted) { ++gen; spoken.clear(); continue; }
+                if (ev.kind == Kind::UserTextDelta) continue;
+                if (ev.kind == Kind::ModelAudio) {
+                    if (openstation::play_live_model_audio("gemini-text-wyoming")) live_played = true;
+                    continue;
+                }
+                if (ev.kind == Kind::ModelTextDelta) spoken += ev.text;
+                if (ev.kind == Kind::TurnDone) {
+                    const int g = gen;
+                    const std::string text = spoken;
+                    spoken.clear();
+                    if (text.empty() || g != gen) continue;
+                    ++synths;
+                    assert(text == "Свет включён.");
+                    assert(text.find("включи свет") == std::string::npos);
+                }
+            }
+        };
+        for (const char* frame : frames) take(openstation::parse_gemini_server_json(frame));
+        assert(synths == 1);
+        assert(!live_played);
+        auto cut = openstation::parse_gemini_server_json(R"({"serverContent":{"interrupted":true}})");
+        take(cut);
+        assert(gen == 1);
+    }
 
     return 0;
 }
