@@ -73,8 +73,8 @@ test("studio mode hides manual voice fields and does not write them", () => {
   const runtime = vm.runInNewContext(logic + "\nlivePersonaRuntime", {});
   const on = runtime({ plugins: [{ id: "live-personas", enabled: true, runtime: { enabled: true, activeName: "Джарвис", activeVoice: "Charon", activePersona: "jarvis" } }] });
   assert.equal(on.enabled, true);
-  assert.equal(on.name, "Джарвис");
-  assert.equal(on.voice, "Charon");
+  assert.equal(on.name, undefined);
+  assert.equal(on.voice, undefined);
   assert.equal(runtime({ plugins: [{ id: "live-personas", enabled: true, runtime: { enabled: false } }] }).enabled, false);
   assert.equal(runtime({ plugins: [] }).enabled, false);
   const url = fragment("app.js", "function wakewordServiceUrl", "function livePersonaRuntime");
@@ -96,6 +96,18 @@ test("studio mode hides manual voice fields and does not write them", () => {
   assert.match(src, /ast\.geminiTtsProvider/);
   assert.match(src, /if \(personaStudioOwns\) return/);
   assert.doesNotMatch(src, /enroll\/start|api\/listen/);
+  assert.doesNotMatch(src, /activeName|activeVoice|wakewordStudioNote/);
+  const keep = fragment("app.js", "function wakewordFrameSrc", "function livePersonaRuntime");
+  const frameSrc = vm.runInNewContext(keep + "\nwakewordFrameSrc", {});
+  const loaded = "http://172.20.100.14:8780/?embed=1";
+  assert.equal(frameSrc(loaded, loaded, false), loaded);
+  assert.equal(frameSrc("", loaded, false), loaded);
+  assert.equal(frameSrc(loaded, "", false), loaded);
+  const ww = fs.readFileSync(path.join(__dirname, "../../wakeword/internal/daemon/ui/index.html"), "utf8");
+  assert.match(ww, /background: #232329/);
+  assert.match(ww, /html\.embed h1/);
+  assert.doesNotMatch(ww, /html\.embed h2/);
+  assert.match(ww, /«\$\{esc\(w\.name\)\}»/);
 });
 
 test("wake protection displays separate counters only when running", () => {

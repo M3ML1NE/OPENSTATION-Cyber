@@ -5805,16 +5805,16 @@
     const host = locationLike?.hostname || "";
     return `${protocol}//${host}:8780/`;
   }
+  function wakewordFrameSrc(current, next, reload) {
+    if (!next) return current || "";
+    if (!reload && current) return current;
+    return next;
+  }
   function livePersonaRuntime(plugins) {
     const list = Array.isArray(plugins) ? plugins : plugins?.plugins;
     const item = Array.isArray(list) ? list.find(plugin => plugin && plugin.id === "live-personas") : null;
     const runtime = item?.runtime || {};
-    return {
-      enabled: runtime.enabled === true,
-      name: runtime.activeName || "",
-      voice: runtime.activeVoice || "",
-      id: runtime.activePersona || ""
-    };
+    return { enabled: runtime.enabled === true };
   }
   function describeWakeword(state) {
     const words = Array.isArray(state?.words) ? state.words : [];
@@ -6457,11 +6457,6 @@
     if (manual) manual.hidden = next;
     const card = $("wakewordCard");
     if (card) card.classList.toggle("studio", next);
-    const note = $("wakewordStudioNote");
-    if (note) {
-      note.hidden = !next;
-      if (next) note.textContent = (runtime.name || "Персонаж") + " · " + (runtime.voice || "голос студии");
-    }
     const toggle = $("wakewordToggle");
     if (toggle) toggle.disabled = next;
     if (next && toggle && toggle.getAttribute("aria-expanded") !== "true") openWakeword(false);
@@ -6504,8 +6499,12 @@
     if (!toggle || !panel || !frame) return;
     toggle.setAttribute("aria-expanded", "true");
     panel.hidden = false;
-    if ((reload || !wakewordOpened) && wakewordUp) {
-      frame.src = wakewordServiceUrl(location) + "?embed=1";
+    const nextSrc = wakewordServiceUrl(location) + "?embed=1";
+    const kept = wakewordFrameSrc(frame.getAttribute("src") || "", wakewordUp ? nextSrc : "", reload);
+    if (wakewordUp && kept && kept !== (frame.getAttribute("src") || "")) {
+      frame.src = kept;
+      wakewordOpened = true;
+    } else if (frame.getAttribute("src")) {
       wakewordOpened = true;
     }
     const show = wakewordUp && wakewordOpened;
