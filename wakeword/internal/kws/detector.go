@@ -14,6 +14,7 @@ const Consecutive = 3
 // gate turns per-window scores into detections:
 //   - Consecutive (3) passes >= thr with run peak >= min(0.99, thr+0.03), OR
 //   - 2 consecutive ultra-confident passes >= min(0.99, max(thr+0.08, 0.96)),
+//
 // followed by a refractory period.
 type gate struct {
 	run, ultraRun, quiet int
@@ -109,8 +110,8 @@ func (v *vadGate) evalStep() {
 		}
 	}
 	sort.Float64s(sorted[:])
-	stepFloor := sorted[1]                        // 25th percentile
-	stepMed := 0.5 * (sorted[3] + sorted[4])      // median 10 ms energy
+	stepFloor := sorted[1]                   // 25th percentile
+	stepMed := 0.5 * (sorted[3] + sorted[4]) // median 10 ms energy
 	if !v.init {
 		v.floorDB = math.Max(18, math.Min(65, stepFloor))
 		v.init = true
@@ -177,8 +178,14 @@ type Detector struct {
 	ring   []float32 // last Ctx embeddings, oldest first
 	have   int
 	gates  []gate
+	veto   []HitVeto
 	// Scores holds the latest score of each model (for the UI meter).
 	Scores []float32
+}
+
+// SetVeto attaches per-model enrollment/false prototypes. Index matches models.
+func (d *Detector) SetVeto(v []HitVeto) {
+	d.veto = v
 }
 
 func NewDetector(models []*Model, sensitivity []float32) (*Detector, error) {
@@ -221,7 +228,7 @@ func (d *Detector) Push(pcm []int16, hit func(i int, score float32)) {
 					continue
 				}
 				thr := min(float32(0.99), max(float32(0.05), m.Threshold+d.sens[i]))
-				if d.gates[i].step(s, thr) {
+				if d.gates[i].step(s, thr) && (i >= len(d.veto) || d.veto[i].Allow(d.ring)) {
 					hit(i, s)
 				}
 			}

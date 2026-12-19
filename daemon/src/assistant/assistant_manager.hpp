@@ -74,6 +74,8 @@ public:
     void feed_playback_16k(const int16_t* samples, size_t count);
     bool trigger_session(const std::string& reason = "manual");
     bool trigger_wake_session(const std::string& keyword = "stock");
+    // Trained-daemon hit. Uses the WakeWord path so pre-roll (the command) is kept.
+    bool trigger_trained_wake(const std::string& keyword);
     bool toggle_session();
     bool begin_remote_turn();
     void feed_remote_audio_16k(const int16_t* samples, size_t count);
@@ -99,12 +101,14 @@ private:
     bool start_session_internal(TriggerSource src,
                                 const std::string& initial_text,
                                 const std::string& wake_kw,
-                                uint64_t interrupted_session = 0);
+                                uint64_t interrupted_session = 0,
+                                OpenOrigin origin = OpenOrigin::Other);
     void session_worker(uint64_t sid,
                         TriggerSource src,
                         std::string initial_text,
                         AssistantConfig cfg_snap,
-                        bool announcement);
+                        bool announcement,
+                        OpenOrigin origin);
     void session_worker_omniroute(uint64_t sid,
                                   TriggerSource src,
                                   std::string initial_text,
@@ -119,7 +123,9 @@ private:
     void set_error(const std::string& msg, bool play_chime = true);
 
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false) const;
-    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active);
+    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active,
+                                           TrainedWakeChoice trained);
+    void maybe_reload_trained_choice();
     bool is_stock_wake_active(const AssistantConfig& c) const;
 
     AssistantConfig cfg_;
@@ -138,6 +144,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> mic_muted_{false};
     std::atomic<AssistantState> state_{AssistantState::Idle};
+    int64_t trained_check_ms_ = 0;
+    int64_t trained_stamp_ = 0;
 
     // Circular pre-roll PCM buffer (16 kHz mono) for wake and interruption.
     std::mutex pre_mu_;

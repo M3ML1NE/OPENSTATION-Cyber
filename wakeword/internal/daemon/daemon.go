@@ -214,8 +214,53 @@ func (d *Daemon) rebuildDetector() error {
 	if err != nil {
 		return err
 	}
+	veto := make([]kws.HitVeto, len(d.detWords))
+	for i, id := range d.detWords {
+		veto[i] = d.hitVeto(id)
+	}
+	det.SetVeto(veto)
 	d.det = det
 	return nil
+}
+
+// hitVeto loads enrollment takes against marked falses and ordinary speech.
+// Caller holds d.mu. Missing audio leaves that side empty.
+func (d *Daemon) hitVeto(id string) kws.HitVeto {
+	dir := d.wordDir(id)
+	var v kws.HitVeto
+	add := func(paths []string, word bool) {
+		for _, p := range paths {
+			pcm, err := wav.ReadFile(p, kws.SampleRate)
+			if err != nil {
+				continue
+			}
+			var w []float32
+			var ok bool
+			if word {
+				w, ok = kws.WordWindow(pcm)
+			} else {
+				w, ok = kws.TailWindow(pcm)
+			}
+			if !ok {
+				continue
+			}
+			if word {
+				v.Pos = append(v.Pos, w)
+			} else {
+				v.Neg = append(v.Neg, w)
+			}
+		}
+	}
+	takes, _ := filepath.Glob(filepath.Join(dir, "take-*.wav"))
+	sort.Strings(takes)
+	add(takes, true)
+	falses, _ := filepath.Glob(filepath.Join(dir, "false-*.wav"))
+	sort.Strings(falses)
+	add(falses, false)
+	if pcm, err := wav.ReadFile(filepath.Join(dir, "speech.wav"), kws.SampleRate); err == nil {
+		v.Neg = append(v.Neg, kws.SampleWindows(pcm, 10)...)
+	}
+	return v
 }
 
 // Run streams audio until ctx ends, reconnecting to maind as needed.

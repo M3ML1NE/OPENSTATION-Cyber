@@ -197,6 +197,12 @@ func (d *Daemon) Handler() http.Handler {
 				break
 			}
 		}
+		// Marking false used to only store a wav. The live head kept firing
+		// on it (14/36 clips still scored 0.976–0.999). Rebuild so the veto
+		// sees the clip without a full retrain.
+		if s := d.settings.Words[h.Word]; s != nil && s.Enabled {
+			_ = d.rebuildDetector()
+		}
 		d.mu.Unlock()
 		writeJSON(w, map[string]bool{"ok": true})
 	})

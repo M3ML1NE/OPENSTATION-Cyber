@@ -1,4 +1,5 @@
 #include "assistant/listening_deadline.hpp"
+#include "assistant/wake_word_policy.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "assistant/omniroute_client.hpp"
@@ -18,8 +19,12 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
+#include <fstream>
 #include <memory>
+#include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace openstation {
@@ -86,6 +91,58 @@ size_t stock_phrase_index(const AssistantConfig& c) {
 bool stock_phrase_available(const AssistantConfig& c) {
     return stock_phrase_index(c) == 1 ? stock_yandex_available()
                                       : stock_alisa_available();
+}
+
+// A saved model is a word dir with model.json. enabled comes from settings;
+// a missing toggle defaults to on, matching the wakeword daemon.
+TrainedWakeChoice read_trained_wake_choice() {
+    TrainedWakeChoice c;
+    const std::string root = "/data/local/openstation/wakeword";
+    if (::access((root + "/wakeword").c_str(), X_OK) != 0) return c;
+    json::Value settings;
+    {
+        std::ifstream in(root + "/data/settings.json");
+        if (in) {
+            std::stringstream ss;
+            ss << in.rdbuf();
+            json::Parser::parse(ss.str(), settings);
+        }
+    }
+    const json::Value* words = settings.is_obj() ? settings.get("words") : nullptr;
+    const std::string words_dir = root + "/data/words";
+    DIR* d = ::opendir(words_dir.c_str());
+    if (!d) return c;
+    while (dirent* ent = ::readdir(d)) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string id = ent->d_name;
+        const std::string dir = words_dir + "/" + id;
+        if (::access((dir + "/model.json").c_str(), R_OK) != 0) continue;
+        SavedModel m;
+        m.id = id;
+        std::ifstream name_in(dir + "/name.txt");
+        if (name_in) std::getline(name_in, m.name);
+        m.enabled = true;
+        if (words && words->is_obj()) {
+            if (const json::Value* w = words->get(id); w && w->is_obj()) {
+                if (const json::Value* en = w->get("enabled"); en) m.enabled = en->as_bool(true);
+            }
+        }
+        c.models.push_back(std::move(m));
+    }
+    ::closedir(d);
+    return c;
+}
+
+int64_t trained_choice_stamp() {
+    int64_t sig = 0;
+    struct stat st {};
+    if (::stat("/data/local/openstation/wakeword/data/settings.json", &st) == 0) {
+        sig ^= static_cast<int64_t>(st.st_mtime) ^ (static_cast<int64_t>(st.st_size) << 1);
+    }
+    if (::stat("/data/local/openstation/wakeword/data/words", &st) == 0) {
+        sig ^= static_cast<int64_t>(st.st_mtime) << 8;
+    }
+    return sig;
 }
 
 bool use_stock_wake_config(const AssistantConfig& c) {
@@ -266,13 +323,17 @@ const char* AssistantManager::state_str(AssistantState st) {
 
 WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
                                                   int mic_sensitivity,
-                                                  bool stock_active) {
+                                                  bool stock_active,
+                                                  TrainedWakeChoice trained) {
     WakeWordSettings ww;
     const bool voice_enabled = c.enabled && (c.mode == "gemini" || c.mode == "omniroute");
-    ww.kws_enabled = voice_enabled && c.wake_word_enabled && !stock_active;
+    const std::string filtered = c.wake_word_enabled
+        ? filter_sherpa_keywords(c.kws_keywords, trained.models)
+        : std::string();
+    ww.kws_enabled = sherpa_kws_enabled(voice_enabled, c.wake_word_enabled, stock_active, c.kws_keywords, trained);
     ww.quick_commands = voice_enabled && c.quick_commands;
     ww.enabled = ww.kws_enabled || ww.quick_commands;
-    ww.keywords = c.wake_word_enabled ? c.kws_keywords : "";
+    ww.keywords = filtered;
     ww.threshold = c.kws_threshold;
     ww.score = c.kws_score;
     ww.num_threads = c.kws_threads;
@@ -303,7 +364,12 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     running_.store(true);
     set_state(AssistantState::Idle);
 
-    wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg)), [this](const std::string& kw) {
+    const TrainedWakeChoice trained = read_trained_wake_choice();
+    trained_stamp_ = trained_choice_stamp();
+    if (filter_sherpa_keywords(cfg.kws_keywords, trained.models) != cfg.kws_keywords) {
+        LOGI("Assistant", "Sherpa will not listen for saved trained model names");
+    }
+    wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg), trained), [this](const std::string& kw) {
         if (!running_.load() || mic_muted_.load()) return;
         if (steady_now_ms() < wake_suppress_until_ms_.load()) return;
 
@@ -317,10 +383,10 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         const auto st = state_.load();
         if (st == AssistantState::Speaking) {
             if (steady_now_ms() - last_speech_ms_.load() <= 800) {
-                start_session_internal(TriggerSource::WakeWord, "", kw, session_seq_.load());
+                start_session_internal(TriggerSource::WakeWord, "", kw, session_seq_.load(), OpenOrigin::Sherpa);
             }
         } else if (st == AssistantState::Idle || st == AssistantState::Error) {
-            start_session_internal(TriggerSource::WakeWord, "", kw);
+            start_session_internal(TriggerSource::WakeWord, "", kw, 0, OpenOrigin::Sherpa);
         }
     }, [this](const std::vector<int16_t>& pcm) {
         if (!cb_.quick_command || !local_asr_ready_ || !running_ || mic_muted_ || is_active() ||
@@ -437,7 +503,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         stock_ready_.store(false);
         stock_fallback_to_kws_.store(false);
     }
-    const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg));
+    const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg), read_trained_wake_choice());
     if (reload_wake) {
         wake_word_.restart(ww);
     } else {
@@ -457,7 +523,7 @@ void AssistantManager::set_mic_sensitivity(int sensitivity) {
         mic_sensitivity_ = clamped;
         cfg_copy = cfg_;
     }
-    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, is_stock_wake_active(cfg_copy)));
+    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, is_stock_wake_active(cfg_copy), read_trained_wake_choice()));
 }
 
 void AssistantManager::set_mic_muted(bool muted) {
@@ -480,10 +546,31 @@ void AssistantManager::set_mic_muted(bool muted) {
     }
 }
 
+void AssistantManager::maybe_reload_trained_choice() {
+    const int64_t now = steady_now_ms();
+    if (now - trained_check_ms_ < 1000) return;
+    trained_check_ms_ = now;
+    const int64_t sig = trained_choice_stamp();
+    if (!trained_choice_stamp_changed(trained_stamp_, sig)) return;
+    trained_stamp_ = sig;
+    AssistantConfig c;
+    int sens = 85;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        c = cfg_;
+        sens = mic_sensitivity_;
+    }
+    const TrainedWakeChoice trained = read_trained_wake_choice();
+    LOGI("Assistant", "Trained wake settings changed; Sherpa keywords refreshed without restart");
+    wake_word_.update_settings(to_ww_settings(c, sens, is_stock_wake_active(c), trained));
+}
+
 void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms,
                                       bool vqe_input) {
+    if (!running_.load()) return;
+    maybe_reload_trained_choice();
     if (remote_turn_.load()) return;
-    if (!samples || count == 0 || !running_.load() || mic_muted_.load()) {
+    if (!samples || count == 0 || mic_muted_.load()) {
         return;
     }
 
@@ -587,7 +674,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
                 } else {
                     LOGI("Assistant", "Stock Yandex spotter FIFO recovered; resuming stock spotter");
                 }
-                wake_word_.update_settings(to_ww_settings(c, sens, !fallback_now));
+                wake_word_.update_settings(to_ww_settings(c, sens, !fallback_now, read_trained_wake_choice()));
             }
         }
 
@@ -667,7 +754,12 @@ bool AssistantManager::is_active() const {
 
 bool AssistantManager::trigger_session(const std::string& reason) {
     if (is_active()) return true;
-    return start_session_internal(TriggerSource::Manual, "", reason);
+    return start_session_internal(TriggerSource::Manual, "", reason, 0, origin_from_manual_reason(reason));
+}
+
+bool AssistantManager::trigger_trained_wake(const std::string& keyword) {
+    if (!running_.load() || keyword.empty()) return false;
+    return start_session_internal(TriggerSource::WakeWord, "", keyword, 0, OpenOrigin::Trained);
 }
 
 bool AssistantManager::trigger_wake_session(const std::string& keyword) {
@@ -686,11 +778,11 @@ bool AssistantManager::trigger_wake_session(const std::string& keyword) {
     std::string phrase = keyword.empty() ? "stock" : keyword;
     if (phrase == "stock") phrase = "\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     else if (phrase == "yandex") phrase = "\xD1\x8F\xD0\xBD\xD0\xB4\xD0\xB5\xD0\xBA\xD1\x81";
-    return start_session_internal(TriggerSource::WakeWord, "", phrase);
+    return start_session_internal(TriggerSource::WakeWord, "", phrase, 0, OpenOrigin::Stock);
 }
 
 bool AssistantManager::begin_remote_turn() {
-    return start_session_internal(TriggerSource::Remote, "", "remote_push_to_talk");
+    return start_session_internal(TriggerSource::Remote, "", "remote_push_to_talk", 0, OpenOrigin::Remote);
 }
 
 void AssistantManager::feed_remote_audio_16k(const int16_t* samples, size_t count) {
@@ -779,7 +871,7 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
         return true;
     }
 
-    return start_session_internal(TriggerSource::Text, clean, "text");
+    return start_session_internal(TriggerSource::Text, clean, "text", 0, OpenOrigin::Text);
 }
 
 void AssistantManager::abort_active_session_locked() {
@@ -796,13 +888,14 @@ void AssistantManager::abort_active_session_locked() {
 
 bool AssistantManager::announce_update(const std::string& text) {
     if (trim_str(text).empty()) return false;
-    return start_session_internal(TriggerSource::Text, text, "update_announcement");
+    return start_session_internal(TriggerSource::Text, text, "update_announcement", 0, OpenOrigin::Text);
 }
 
 bool AssistantManager::start_session_internal(TriggerSource src,
                                               const std::string& initial_text,
                                               const std::string& wake_kw,
-                                              uint64_t interrupted_session) {
+                                              uint64_t interrupted_session,
+                                              OpenOrigin origin) {
     if (!running_.load()) return false;
     const bool announcement = src == TriggerSource::Text && wake_kw == "update_announcement";
 
@@ -918,7 +1011,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         emit_event("message", "user", initial_text);
     }
 
-    session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, src, initial_text, c, announcement);
+    session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, src, initial_text, c, announcement, origin);
     return true;
 }
 
@@ -1948,16 +2041,18 @@ void AssistantManager::session_worker(uint64_t sid,
                                       TriggerSource src,
                                       std::string initial_text,
                                       AssistantConfig cfg_snap,
-                                      bool announcement) {
+                                      bool announcement,
+                                      OpenOrigin origin) {
+    LOGI("Assistant", "Session #%llu started (src=%s, origin=%s, model=%s, voice=%s)",
+         static_cast<unsigned long long>(sid),
+         src == TriggerSource::WakeWord ? "wake" : (src == TriggerSource::Text ? "text" : "manual"),
+         open_origin_name(origin),
+         cfg_snap.gemini_model.c_str(),
+         cfg_snap.voice_name.c_str());
     if (cfg_snap.mode == "omniroute") {
         session_worker_omniroute(sid, src, std::move(initial_text), std::move(cfg_snap), announcement);
         return;
     }
-    LOGI("Assistant", "Session #%llu started (src=%s, model=%s, voice=%s)",
-         static_cast<unsigned long long>(sid),
-         src == TriggerSource::WakeWord ? "wake" : (src == TriggerSource::Text ? "text" : "manual"),
-         cfg_snap.gemini_model.c_str(),
-         cfg_snap.voice_name.c_str());
 
     TlsWsClient ws;
     std::string ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);

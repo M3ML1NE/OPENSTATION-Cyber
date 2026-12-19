@@ -1,4 +1,5 @@
 #include "assistant/assistant_intents.hpp"
+#include "assistant/wake_word_policy.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/omniroute_client.hpp"
@@ -31,6 +32,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -60,7 +62,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.45";
+constexpr const char* kFirmwareVersion = "1.6.73";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kStockAgentMigratedPath = "/data/local/openstation/.stock_agent_162";
@@ -5326,7 +5328,36 @@ int main(int argc, char** argv) {
 
     struct PcmTapServer {
         int listen_fd = -1;
+        std::mutex mu;
         std::vector<int> clients;
+        std::atomic<bool> stop{false};
+        std::thread acc;
+
+        void accept_all() {
+            if (listen_fd < 0) return;
+            for (;;) {
+                int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (cfd < 0) break;
+                std::lock_guard<std::mutex> lk(mu);
+                while (clients.size() >= 4) {
+                    ::close(clients.front());
+                    clients.erase(clients.begin());
+                }
+                clients.push_back(cfd);
+            }
+        }
+        void reap_locked() {
+            for (auto it = clients.begin(); it != clients.end();) {
+                char b;
+                const ssize_t n = ::recv(*it, &b, 1, MSG_DONTWAIT | MSG_PEEK);
+                if (pcm_tap_peer_gone(static_cast<long>(n), errno, EAGAIN, EWOULDBLOCK)) {
+                    ::close(*it);
+                    it = clients.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         void start(uint16_t port) {
             listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             if (listen_fd < 0) return;
@@ -5336,29 +5367,36 @@ int main(int argc, char** argv) {
             sa.sin_family = AF_INET;
             sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             sa.sin_port = htons(port);
-            if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0 || ::listen(listen_fd, 4) < 0) {
+            // Backlog 4 plus accept-only-inside-push left SYNs queued until
+            // dial tcp 127.0.0.1:9851 timed out. Accept on its own thread.
+            if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0 ||
+                ::listen(listen_fd, 16) < 0) {
                 ::close(listen_fd);
                 listen_fd = -1;
                 return;
             }
             LOGI("Main", "PCM tap TCP server listening on 127.0.0.1:%u (16kHz mono S16_LE)", port);
+            acc = std::thread([this] {
+                while (!stop.load()) {
+                    pollfd pfd{};
+                    pfd.fd = listen_fd;
+                    pfd.events = POLLIN;
+                    const int rc = ::poll(&pfd, 1, 200);
+                    if (stop.load()) break;
+                    if (rc > 0 && (pfd.revents & POLLIN)) accept_all();
+                    std::lock_guard<std::mutex> lk(mu);
+                    reap_locked();
+                }
+            });
         }
         void push(const int16_t* pcm, size_t count) {
             if (listen_fd < 0 || !pcm || count == 0) return;
-            for (;;) {
-                int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                if (cfd < 0) break;
-                if (clients.size() >= 4) {
-                    ::close(clients.front());
-                    clients.erase(clients.begin());
-                }
-                clients.push_back(cfd);
-            }
+            std::lock_guard<std::mutex> lk(mu);
             if (clients.empty()) return;
             const uint8_t* bytes = reinterpret_cast<const uint8_t*>(pcm);
             const size_t nbytes = count * sizeof(int16_t);
             for (auto it = clients.begin(); it != clients.end();) {
-                ssize_t w = ::send(*it, bytes, nbytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+                const ssize_t w = ::send(*it, bytes, nbytes, MSG_NOSIGNAL | MSG_DONTWAIT);
                 if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                     ::close(*it);
                     it = clients.erase(it);
@@ -5368,6 +5406,9 @@ int main(int argc, char** argv) {
             }
         }
         ~PcmTapServer() {
+            stop.store(true);
+            if (listen_fd >= 0) ::shutdown(listen_fd, SHUT_RDWR);
+            if (acc.joinable()) acc.join();
             for (int fd : clients) ::close(fd);
             if (listen_fd >= 0) ::close(listen_fd);
         }
@@ -6477,8 +6518,18 @@ fi
                         return HttpResponse::json("{\"ok\":false,\"ignored\":\"busy\"}");
                     }
                 }
-                bool ok = wake ? assistant.trigger_wake_session(keyword)
-                               : assistant.trigger_session(reason);
+                bool ok = false;
+                switch (route_assistant_trigger(wake, reason)) {
+                    case TriggerRoute::TrainedWake:
+                        ok = assistant.trigger_trained_wake(trained_wake_keyword(reason));
+                        break;
+                    case TriggerRoute::StockWake:
+                        ok = assistant.trigger_wake_session(keyword);
+                        break;
+                    case TriggerRoute::Manual:
+                        ok = assistant.trigger_session(reason);
+                        break;
+                }
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 400);
             }
             if (req.method == "POST" && req.path == "/api/assistant/stop") {

@@ -367,6 +367,19 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 		}
 		embs += s.Len()
 	}
+	// Marked false clips are the misses that matter. Leaving them out of
+	// calibration kept threshold at the 0.84 floor while those clips still fired.
+	for _, st := range streams[falseAt:] {
+		var sc []float32
+		for e := Ctx - 1; e < st.Len(); e++ {
+			if EmbEnd(e) > preCtxSamp {
+				sc = append(sc, m.Score(st.Window(e)))
+			}
+		}
+		if len(sc) > 0 {
+			scores = append(scores, sc)
+		}
+	}
 	posScores := make([][]float32, len(testPos))
 	for i, hs := range testPos {
 		posScores[i] = make([]float32, len(hs))

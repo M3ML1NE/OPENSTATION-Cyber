@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace openstation {
 
@@ -101,5 +105,222 @@ struct WakeIdleGate {
         return true;
     }
 };
+
+// SavedModel is one enrolled word that has model.json. enabled is the user's
+// toggle. A disabled saved word must not be handed back to Sherpa.
+struct SavedModel {
+    std::string id;
+    std::string name;
+    bool enabled = false;
+};
+
+struct TrainedWakeChoice {
+    std::vector<SavedModel> models;
+};
+
+inline void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+// normalize_wake_key folds case and a pure-Latin spelling ("Alexa") onto the
+// same key as the enrolled id ("алекса"). "Алиса" stays distinct from "Алекса".
+inline std::string normalize_wake_key(std::string_view raw) {
+    std::string letters;
+    bool any_cyr = false;
+    for (size_t i = 0; i < raw.size();) {
+        const uint8_t b0 = static_cast<uint8_t>(raw[i]);
+        uint32_t cp = b0;
+        size_t n = 1;
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < raw.size()) {
+            cp = ((b0 & 0x1F) << 6) | (static_cast<uint8_t>(raw[i + 1]) & 0x3F);
+            n = 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < raw.size()) {
+            cp = ((b0 & 0x0F) << 12) | ((static_cast<uint8_t>(raw[i + 1]) & 0x3F) << 6) |
+                 (static_cast<uint8_t>(raw[i + 2]) & 0x3F);
+            n = 3;
+        }
+        i += n;
+        if (cp >= 'A' && cp <= 'Z') cp = cp - 'A' + 'a';
+        else if (cp >= 0x0410 && cp <= 0x042F) { cp += 0x20; any_cyr = true; }
+        else if (cp >= 0x0430 && cp <= 0x044F) any_cyr = true;
+        else if (cp == 0x0401 || cp == 0x0451) { cp = 0x0435; any_cyr = true; } // ё → е
+        if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9') ||
+            (cp >= 0x0430 && cp <= 0x044F) || cp == 0x0451) {
+            append_utf8_cp(letters, cp);
+        }
+    }
+    if (any_cyr || letters.empty()) return letters;
+    std::string cyr;
+    for (char c : letters) {
+        switch (c) {
+            case 'a': cyr += "\xD0\xB0"; break;
+            case 'b': cyr += "\xD0\xB1"; break;
+            case 'c': cyr += "\xD0\xBA"; break;
+            case 'd': cyr += "\xD0\xB4"; break;
+            case 'e': cyr += "\xD0\xB5"; break;
+            case 'f': cyr += "\xD1\x84"; break;
+            case 'g': cyr += "\xD0\xB3"; break;
+            case 'h': cyr += "\xD1\x85"; break;
+            case 'i': cyr += "\xD0\xB8"; break;
+            case 'j': cyr += "\xD0\xB4\xD0\xB6"; break;
+            case 'k': cyr += "\xD0\xBA"; break;
+            case 'l': cyr += "\xD0\xBB"; break;
+            case 'm': cyr += "\xD0\xBC"; break;
+            case 'n': cyr += "\xD0\xBD"; break;
+            case 'o': cyr += "\xD0\xBE"; break;
+            case 'p': cyr += "\xD0\xBF"; break;
+            case 'q': cyr += "\xD0\xBA"; break;
+            case 'r': cyr += "\xD1\x80"; break;
+            case 's': cyr += "\xD1\x81"; break;
+            case 't': cyr += "\xD1\x82"; break;
+            case 'u': cyr += "\xD1\x83"; break;
+            case 'v': cyr += "\xD0\xB2"; break;
+            case 'w': cyr += "\xD0\xB2"; break;
+            case 'x': cyr += "\xD0\xBA\xD1\x81"; break;
+            case 'y': cyr += "\xD0\xB8"; break;
+            case 'z': cyr += "\xD0\xB7"; break;
+            default: break;
+        }
+    }
+    return cyr;
+}
+
+inline bool saved_model_matches(std::string_view keyword, const SavedModel& m) {
+    const std::string key = normalize_wake_key(keyword);
+    if (key.empty()) return false;
+    if (key == normalize_wake_key(m.id)) return true;
+    return !m.name.empty() && key == normalize_wake_key(m.name);
+}
+
+inline bool keyword_has_saved_model(std::string_view keyword, const std::vector<SavedModel>& models) {
+    for (const SavedModel& m : models) {
+        if (saved_model_matches(keyword, m)) return true;
+    }
+    return false;
+}
+
+// filter_sherpa_keywords drops every Sherpa entry that names a saved model,
+// enabled or not. Other entries stay. An empty model list leaves the list as-is.
+inline std::string filter_sherpa_keywords(std::string_view raw, const std::vector<SavedModel>& models) {
+    if (models.empty()) return std::string(raw);
+    std::string out;
+    std::string cur;
+    auto flush = [&] {
+        const std::string trimmed = [&] {
+            size_t a = 0, b = cur.size();
+            while (a < b && (cur[a] == ' ' || cur[a] == '\t')) ++a;
+            while (b > a && (cur[b - 1] == ' ' || cur[b - 1] == '\t')) --b;
+            return cur.substr(a, b - a);
+        }();
+        cur.clear();
+        if (trimmed.empty()) return;
+        std::string_view piece = trimmed;
+        const size_t at = piece.find('@');
+        const std::string_view label = at == std::string_view::npos ? piece : piece.substr(at + 1);
+        const std::string_view phrase = at == std::string_view::npos ? piece : piece.substr(0, at);
+        if (keyword_has_saved_model(label, models) || keyword_has_saved_model(phrase, models)) return;
+        if (!out.empty()) out.push_back('\n');
+        out.append(trimmed);
+    };
+    for (char ch : raw) {
+        if (ch == '\n' || ch == '\r' || ch == '/' || ch == ';' || ch == ',') flush();
+        else cur.push_back(ch);
+    }
+    flush();
+    return out;
+}
+
+inline bool trained_model_enabled(const TrainedWakeChoice& c, std::string_view keyword) {
+    for (const SavedModel& m : c.models) {
+        if (m.enabled && saved_model_matches(keyword, m)) return true;
+    }
+    return false;
+}
+
+// sherpa_kws_enabled is on only for keywords that are not a saved model.
+// Station case: kwsKeywords "Алекса", model "алекса" disabled → nothing left, Sherpa off.
+// "Джарвис" with no model stays. Empty package does not strip.
+inline bool sherpa_kws_enabled(bool voice_enabled, bool wake_word_enabled, bool stock_active,
+                               std::string_view keywords, const TrainedWakeChoice& trained) {
+    if (!voice_enabled || !wake_word_enabled || stock_active) return false;
+    return !filter_sherpa_keywords(keywords, trained.models).empty();
+}
+
+// A settings or words-dir stamp change means the toggle must be applied
+// without restarting openstationd.
+inline bool trained_choice_stamp_changed(int64_t prev, int64_t now) {
+    return prev != now;
+}
+
+// Fixed open labels for the start log. Never returns any part of an arbitrary reason.
+enum class OpenOrigin { Sherpa, Trained, Stock, Action, Remote, Api, Text, Other };
+
+inline const char* open_origin_name(OpenOrigin o) {
+    switch (o) {
+        case OpenOrigin::Sherpa: return "sherpa";
+        case OpenOrigin::Trained: return "trained";
+        case OpenOrigin::Stock: return "stock";
+        case OpenOrigin::Action: return "action";
+        case OpenOrigin::Remote: return "remote";
+        case OpenOrigin::Api: return "api";
+        case OpenOrigin::Text: return "text";
+        case OpenOrigin::Other: return "other";
+    }
+    return "other";
+}
+
+// Manual HTTP/button reasons only. Unknown text collapses to other.
+inline OpenOrigin origin_from_manual_reason(std::string_view reason) {
+    if (reason == "button") return OpenOrigin::Action;
+    if (reason.size() > 9 && reason.substr(0, 9) == "wakeword:") return OpenOrigin::Trained;
+    if (reason == "webui" || reason == "launcher" || reason == "assist_button" || reason == "test_chime") {
+        return OpenOrigin::Api;
+    }
+    return OpenOrigin::Other;
+}
+
+enum class TriggerRoute { Manual, StockWake, TrainedWake };
+
+// route_assistant_trigger: "wakeword:<word>" is the trained daemon's hit.
+// It must take the WakeWord session path so the pre-roll (the command already
+// in the mic buffer) is kept. A bare package or "wakeword:" with no word is not that.
+inline TriggerRoute route_assistant_trigger(bool wake_flag, std::string_view reason) {
+    constexpr std::string_view kPrefix = "wakeword:";
+    if (reason.size() > kPrefix.size() && reason.substr(0, kPrefix.size()) == kPrefix) {
+        return TriggerRoute::TrainedWake;
+    }
+    if (wake_flag) return TriggerRoute::StockWake;
+    return TriggerRoute::Manual;
+}
+
+// Only the wake paths snap pre-roll. Manual drops it, which cuts the command
+// spoken in the same breath as a trained hit.
+inline bool route_keeps_command_preroll(TriggerRoute route) {
+    return route == TriggerRoute::TrainedWake || route == TriggerRoute::StockWake;
+}
+
+inline std::string trained_wake_keyword(std::string_view reason) {
+    constexpr std::string_view kPrefix = "wakeword:";
+    if (reason.size() <= kPrefix.size() || reason.substr(0, kPrefix.size()) != kPrefix) return {};
+    return std::string(reason.substr(kPrefix.size()));
+}
+
+// pcm_tap_peer_gone: a tap client that sent FIN stays CLOSE_WAIT if nobody
+// recv()s. send() can still succeed, so the slot is never freed and the
+// listen backlog (station: rx_queue on :9851, dial timeout) fills.
+inline bool pcm_tap_peer_gone(long n, int err, int eagain, int ewouldblock) {
+    if (n == 0) return true;
+    if (n < 0 && err != eagain && err != ewouldblock) return true;
+    return false;
+}
 
 } // namespace openstation
