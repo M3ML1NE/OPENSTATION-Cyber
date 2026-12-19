@@ -354,11 +354,7 @@ void OouraFft::cft1st_128(float* a) const {
 #elif defined(WEBRTC_HAS_NEON)
   cft1st_128_neon(a);
 #elif defined(WEBRTC_ARCH_X86_FAMILY)
-  if (use_sse2_) {
-    cft1st_128_SSE2(a);
-  } else {
-    cft1st_128_C(a);
-  }
+  cft1st_128_C(a);
 #else
   cft1st_128_C(a);
 #endif
@@ -369,11 +365,7 @@ void OouraFft::cftmdl_128(float* a) const {
 #elif defined(WEBRTC_HAS_NEON)
   cftmdl_128_neon(a);
 #elif defined(WEBRTC_ARCH_X86_FAMILY)
-  if (use_sse2_) {
-    cftmdl_128_SSE2(a);
-  } else {
-    cftmdl_128_C(a);
-  }
+  cftmdl_128_C(a);
 #else
   cftmdl_128_C(a);
 #endif
@@ -384,11 +376,7 @@ void OouraFft::rftfsub_128(float* a) const {
 #elif defined(WEBRTC_HAS_NEON)
   rftfsub_128_neon(a);
 #elif defined(WEBRTC_ARCH_X86_FAMILY)
-  if (use_sse2_) {
-    rftfsub_128_SSE2(a);
-  } else {
-    rftfsub_128_C(a);
-  }
+  rftfsub_128_C(a);
 #else
   rftfsub_128_C(a);
 #endif
@@ -400,11 +388,7 @@ void OouraFft::rftbsub_128(float* a) const {
 #elif defined(WEBRTC_HAS_NEON)
   rftbsub_128_neon(a);
 #elif defined(WEBRTC_ARCH_X86_FAMILY)
-  if (use_sse2_) {
-    rftbsub_128_SSE2(a);
-  } else {
-    rftbsub_128_C(a);
-  }
+  rftbsub_128_C(a);
 #else
   rftbsub_128_C(a);
 #endif
