@@ -133,6 +133,7 @@ struct AssistantConfig {
     std::string wake_phrase = "alisa"; // alisa or yandex (stock Yandex spotter only)
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
+    std::string gemini_tts_provider = "gemini"; // gemini | wyoming; ignored outside mode=gemini
     std::string omniroute_url = "http://127.0.0.1:4040/v1";
     std::string omniroute_api_key;
     std::string omniroute_model = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";

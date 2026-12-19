@@ -56,6 +56,18 @@ int main() {
     assert(std::string(open_origin_name(OpenOrigin::Sherpa)) == "sherpa");
     assert(std::string(open_origin_name(OpenOrigin::Remote)) == "remote");
     assert(std::string(open_origin_name(OpenOrigin::Stock)) == "stock");
+    assert(std::string(speak_route("gemini", "gemini")) == "gemini-live");
+    assert(std::string(speak_route("gemini", "")) == "gemini-live");
+    assert(std::string(speak_route("gemini", "wyoming")) == "gemini-text-wyoming");
+    assert(std::string(speak_route("omniroute", "gemini")) == "omniroute-wyoming");
+    assert(std::string(speak_route("omniroute", "wyoming")) == "omniroute-wyoming");
+    assert(std::string(speak_route("openai", "wyoming")) == "unchanged");
+    assert(std::string(speak_route("wyoming", "wyoming")) == "unchanged");
+    assert(!play_live_model_audio(speak_route("gemini", "wyoming")));
+    assert(play_live_model_audio(speak_route("gemini", "gemini")));
+    assert(synthesize_final_text("gemini-text-wyoming"));
+    assert(!synthesize_final_text("gemini-live"));
+    assert(!tts_error_switches_provider());
 
     // Trained hit keeps the command pre-roll. Manual does not.
     assert(route_assistant_trigger(false, "wakeword:алекса") == TriggerRoute::TrainedWake);

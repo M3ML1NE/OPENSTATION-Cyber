@@ -318,6 +318,25 @@ inline std::string trained_wake_keyword(std::string_view reason) {
 // pcm_tap_peer_gone: a tap client that sent FIN stays CLOSE_WAIT if nobody
 // recv()s. send() can still succeed, so the slot is never freed and the
 // listen backlog (station: rx_queue on :9851, dial timeout) fills.
+// gemini: answer text is always Gemini. wyoming speaks only the finished reply.
+// omniroute always uses Wyoming and must not read or write this selector.
+inline const char* speak_route(std::string_view mode, std::string_view gemini_tts_provider) {
+    if (mode == "omniroute") return "omniroute-wyoming";
+    if (mode == "gemini" && gemini_tts_provider == "wyoming") return "gemini-text-wyoming";
+    if (mode == "gemini") return "gemini-live";
+    return "unchanged";
+}
+
+inline bool play_live_model_audio(std::string_view route) {
+    return route != "gemini-text-wyoming" && route != "omniroute-wyoming";
+}
+
+inline bool synthesize_final_text(std::string_view route) {
+    return route == "gemini-text-wyoming" || route == "omniroute-wyoming";
+}
+
+inline bool tts_error_switches_provider() { return false; }
+
 inline bool pcm_tap_peer_gone(long n, int err, int eagain, int ewouldblock) {
     if (n == 0) return true;
     if (n < 0 && err != eagain && err != ewouldblock) return true;

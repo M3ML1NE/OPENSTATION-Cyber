@@ -636,6 +636,11 @@
         if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
         if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       }
+      if ($("astGeminiTts")) ast.geminiTtsProvider = $("astGeminiTts").value === "wyoming" ? "wyoming" : "gemini";
+      if ($("astOmniUrl")) ast.omnirouteUrl = $("astOmniUrl").value.trim();
+      if ($("astOmniModel")) ast.omnirouteModel = $("astOmniModel").value.trim();
+      if ($("astTtsHost")) ast.ttsHost = $("astTtsHost").value.trim();
+      if ($("astTtsPort")) ast.ttsPort = parseInt($("astTtsPort").value, 10) || 10200;
       if ($("astFollowUp")) ast.followUpSec = Number.isFinite(parseInt($("astFollowUp").value, 10)) ? parseInt($("astFollowUp").value, 10) : 4;
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
@@ -1895,6 +1900,13 @@
           $("astName").value = cfgAst.name || "Алиса";
         }
         if ($("astMode") && !saveTimer && !configPushInFlight) $("astMode").value = cfgAst.mode || "gemini";
+        if ($("astGeminiTts")) $("astGeminiTts").value = cfgAst.geminiTtsProvider === "wyoming" ? "wyoming" : "gemini";
+        if ($("astOmniUrl")) $("astOmniUrl").value = cfgAst.omnirouteUrl || "http://127.0.0.1:4040/v1";
+        if ($("astOmniModel")) $("astOmniModel").value = cfgAst.omnirouteModel || "";
+        if ($("astTtsHost")) $("astTtsHost").value = cfgAst.ttsHost || "127.0.0.1";
+        if ($("astTtsPort")) $("astTtsPort").value = cfgAst.ttsPort || 10200;
+        if ($("astGeminiTtsRow")) $("astGeminiTtsRow").hidden = ($("astMode")?.value || "gemini") !== "gemini";
+        if ($("astOmniRow")) $("astOmniRow").hidden = ($("astMode")?.value || "") !== "omniroute";
         if ($("astApiKey")) $("astApiKey").value = "";
         if ($("astProxyHost")) {
           $("astProxyHost").value =
@@ -2498,6 +2510,8 @@
   if ($("astMode")) {
     $("astMode").addEventListener("change", () => {
       const mode = uiProviderMode();
+      if ($("astGeminiTtsRow")) $("astGeminiTtsRow").hidden = mode !== "gemini";
+      if ($("astOmniRow")) $("astOmniRow").hidden = mode !== "omniroute";
       const pid = providerOf({ mode });
       if ($("wizProvider") && $("wizProvider").value !== pid) $("wizProvider").value = pid;
       wizBannerSig = "";

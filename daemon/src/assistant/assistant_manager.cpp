@@ -2442,6 +2442,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         barge_suppress_old_turn = false;
         barge_suppress_deadline_ms = 0;
 
+        const bool speak_wyoming = cfg_snap.mode == "gemini" && cfg_snap.gemini_tts_provider == "wyoming";
+        int tts_gen = 0;
         session_start_tp = std::chrono::steady_clock::now();
         setup_deadline_tp = session_start_tp + std::chrono::seconds(10);
         listen_idle_since = session_start_tp;
@@ -2455,6 +2457,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         // Provider-neutral dispatch of one LiveEvent. Returns false to stop
         // processing the rest of the frame (the legacy handlers' early returns).
         auto reset_after_interrupt = [&]() {
+            ++tts_gen;
             input_interrupted_reply = reply_started || had_interaction ||
                 steady_now_ms() < named_reply_stop_until_ms_.load();
             command_gate.reset();
@@ -2815,6 +2818,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 return true;
             }
             case live::LiveEvent::Kind::ModelAudio: {
+                if (speak_wyoming) return true;
                 std::lock_guard<std::mutex> playback_lock(playback_mu_);
                 if (name_interrupt_pending_.load() || session_abort_.load()) return true;
                 { std::lock_guard<std::mutex> lk(tx_mu_); if (pending_full_.active) return true; }
@@ -2893,9 +2897,28 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 return true;
             }
             case live::LiveEvent::Kind::TurnDone: {
+                std::string final_reply;
+                if (speak_wyoming) {
+                    std::lock_guard<std::mutex> lk(hist_mu_);
+                    final_reply = trim_str(live_model_text_);
+                }
                 {
                     std::lock_guard<std::mutex> lk(hist_mu_);
                     conversation_.complete(cur_hold_id_.load());
+                }
+                if (speak_wyoming && !final_reply.empty() && !session_abort_.load()) {
+                    const int gen = tts_gen;
+                    int rate = 22050;
+                    auto pcm = wyoming_tts_synthesize(cfg_snap.tts_host, cfg_snap.tts_port, cfg_snap.tts_voice,
+                                                     final_reply, &rate);
+                    if (gen != tts_gen || session_abort_.load()) return true;
+                    if (pcm.empty()) {
+                        set_error("Wyoming TTS не озвучил ответ Gemini", false);
+                        return true;
+                    }
+                    if (cb_.play_pcm) {
+                        cb_.play_pcm(pcm.data(), pcm.size(), rate, 1, cur_hold_id_.load());
+                    }
                 }
                 response_tag_open = false;
                 flush_live_user();

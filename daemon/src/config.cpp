@@ -621,6 +621,7 @@ json::Value DaemonConfig::to_json() const {
     ast["wakePhrase"] = Value::make_str(assistant.wake_phrase);
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
+    ast["geminiTtsProvider"] = Value::make_str(assistant.gemini_tts_provider == "wyoming" ? "wyoming" : "gemini");
     ast["omnirouteUrl"] = Value::make_str(assistant.omniroute_url);
     ast["omnirouteModel"] = Value::make_str(assistant.omniroute_model);
     ast["omnirouteMaxTokens"] = Value::make_int(assistant.omniroute_max_tokens);
@@ -883,6 +884,9 @@ void DaemonConfig::from_json(const json::Value& v) {
         // Empty = preserve stored secret because status JSON masks secrets.
         if (auto* x = ast->get("geminiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_api_key = x->as_str();
         if (auto* x = ast->get("geminiModel"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_model = x->as_str();
+        if (auto* x = ast->get("geminiTtsProvider"); x && x->is_str()) {
+            assistant.gemini_tts_provider = x->as_str() == "wyoming" ? "wyoming" : "gemini";
+        }
         if (auto* x = ast->get("omnirouteUrl"); x && x->is_str() && !x->as_str().empty()) assistant.omniroute_url = x->as_str();
         if (auto* x = ast->get("omnirouteApiKey"); x && x->is_str()) assistant.omniroute_api_key = x->as_str();
         if (auto* x = ast->get("omnirouteModel"); x && x->is_str() && !x->as_str().empty()) assistant.omniroute_model = x->as_str();

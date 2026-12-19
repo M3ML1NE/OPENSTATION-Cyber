@@ -881,10 +881,28 @@
                     <select id="astMode">
                       <option value="gemini">Встроенный ассистент</option>
                       <option value="openai">ChatGPT (OpenAI Realtime)</option>
+                      <option value="omniroute">Omniroute</option>
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
                     <div class="hint" id="astModeHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
+                  </div>
+                  <div class="form-row" id="astGeminiTtsRow">
+                    <label for="astGeminiTts">Озвучка ответа Gemini</label>
+                    <select id="astGeminiTts">
+                      <option value="gemini">Gemini Live</option>
+                      <option value="wyoming">Wyoming</option>
+                    </select>
+                    <div class="hint">Текст всегда пишет Gemini. Wyoming озвучивает только готовый ответ. На Omniroute не влияет.</div>
+                  </div>
+                  <div class="form-row" id="astOmniRow" hidden>
+                    <label for="astOmniUrl">Omniroute URL</label>
+                    <input type="text" id="astOmniUrl" value="http://127.0.0.1:4040/v1" autocomplete="off" />
+                    <label for="astOmniModel">Модель Omniroute</label>
+                    <input type="text" id="astOmniModel" autocomplete="off" />
+                    <label for="astTtsHost">Wyoming TTS</label>
+                    <input type="text" id="astTtsHost" placeholder="127.0.0.1" autocomplete="off" />
+                    <input type="number" id="astTtsPort" min="1" max="65535" value="10200" />
                   </div>
                   <div class="form-row">
                     <label for="astModel" id="astModelLabel">Модель Gemini Live</label>
