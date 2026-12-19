@@ -296,9 +296,8 @@ void DaemonConfig::sanitize_and_validate() {
         assistant.cloud_workspace.clear();
     if (cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace).empty() ||
         !cloud_chat::valid_key(assistant.cloud_api_key)) assistant.cloud_api_key.clear();
-    if (!is_one_of(assistant.mode, {"gemini", "openai", "wyoming", "off"})) {
-        assistant.mode = "gemini";
-    }
+    assistant.mode = normalize_assistant_mode(assistant.mode);
+    assistant.gemini_tts_provider = normalize_gemini_tts(assistant.gemini_tts_provider);
     if (assistant.mode == "gemini" && assistant.openai_api_key.empty() == false &&
         assistant.gemini_api_key.empty()) {
         LOGW("Config", "mode=gemini but only an OpenAI key is set: the config was probably switched by an older launcher");

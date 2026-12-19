@@ -5638,6 +5638,44 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        if (name == "radio_ambient_control") {
+            std::string act = args.get("action") ? args.get("action")->as_str("play_ambient") : "play_ambient";
+            std::string preset = args.get("preset") ? args.get("preset")->as_str("") : "";
+            std::string url = args.get("url") ? args.get("url")->as_str("") : "";
+            int sleep_min = args.get("sleep_minutes") ? std::clamp(args.get("sleep_minutes")->as_int(0), 0, 480) : 0;
+            if (!ensure_launcher_service_udp(8086)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("StationAudioService (UDP 8086) did not respond");
+                return res;
+            }
+            Value payload = Value::make_obj();
+            if (act == "stop" || act == "off") {
+                payload["cmd"] = Value::make_str("radio_stop");
+                bool sent = send_udp_json(8086, payload.dump(-1));
+                res["ok"] = Value::make_bool(sent);
+                res["action"] = Value::make_str("stop");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+            std::string mode = (act == "play_radio" || !url.empty() ||
+                                preset == "record" || preset == "europa_plus" || preset == "relax_fm" ||
+                                preset == "monte_carlo" || preset == "jazz" || preset == "lofi")
+                                   ? "radio" : "ambient";
+            if (preset.empty() && url.empty()) preset = (mode == "radio") ? "relax_fm" : "rain";
+            payload["cmd"] = Value::make_str("radio_play");
+            payload["mode"] = Value::make_str(mode);
+            payload["preset"] = Value::make_str(preset);
+            if (!url.empty()) payload["url"] = Value::make_str(url);
+            if (sleep_min > 0) payload["sleepMinutes"] = Value::make_int(sleep_min);
+            bool sent = send_udp_json(8086, payload.dump(-1));
+            res["ok"] = Value::make_bool(sent);
+            res["mode"] = Value::make_str(mode);
+            res["preset"] = Value::make_str(preset);
+            if (sleep_min > 0) res["sleepMinutes"] = Value::make_int(sleep_min);
+            res["stopSession"] = Value::make_bool(true);
+            return res;
+        }
+
         if (name == "stop_assistant") {
             res["ok"] = Value::make_bool(true);
             res["stopSession"] = Value::make_bool(true);

@@ -198,6 +198,17 @@ inline bool is_voice_mode(const std::string& mode) {
     return mode == "gemini" || mode == "openai" || mode == "omniroute";
 }
 
+inline const char* normalize_assistant_mode(std::string_view mode) {
+    if (mode == "openai" || mode == "wyoming" || mode == "omniroute" || mode == "off") {
+        return mode == "openai" ? "openai" : mode == "wyoming" ? "wyoming" : mode == "omniroute" ? "omniroute" : "off";
+    }
+    return "gemini";
+}
+
+inline const char* normalize_gemini_tts(std::string_view provider) {
+    return provider == "wyoming" ? "wyoming" : "gemini";
+}
+
 // Voice of the active backend (each backend has its own voice catalogue).
 inline const std::string& active_voice(const AssistantConfig& c) {
     return c.mode == "openai" ? c.openai_voice : c.voice_name;

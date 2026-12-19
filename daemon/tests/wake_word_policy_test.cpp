@@ -1,4 +1,5 @@
 #include "assistant/wake_word_policy.hpp"
+#include "config.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -68,6 +69,13 @@ int main() {
     assert(synthesize_final_text("gemini-text-wyoming"));
     assert(!synthesize_final_text("gemini-live"));
     assert(!tts_error_switches_provider());
+    assert(std::string(normalize_assistant_mode("omniroute")) == "omniroute");
+    assert(std::string(normalize_assistant_mode("gemini")) == "gemini");
+    assert(std::string(normalize_assistant_mode("nope")) == "gemini");
+    assert(std::string(normalize_gemini_tts("wyoming")) == "wyoming");
+    assert(std::string(normalize_gemini_tts("live")) == "gemini");
+    assert(std::string(normalize_gemini_tts("wyoming")) == "wyoming");
+    assert(std::string(normalize_assistant_mode("omniroute")) == "omniroute");
 
     // Trained hit keeps the command pre-roll. Manual does not.
     assert(route_assistant_trigger(false, "wakeword:алекса") == TriggerRoute::TrainedWake);
