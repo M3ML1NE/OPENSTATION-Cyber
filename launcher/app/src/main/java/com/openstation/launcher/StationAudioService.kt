@@ -118,6 +118,7 @@ class StationAudioService : Service() {
         private set
     lateinit var soundCloudPlayer: SoundCloudPlayer
         private set
+    private lateinit var ambientSleep: AmbientSleep
     private var udpSocket: DatagramSocket? = null
     private var specUdpSocket: DatagramSocket? = null
     private var dynProc: Any? = null
@@ -430,15 +431,29 @@ class StationAudioService : Service() {
         musicPlayer = YandexMusicPlayer(this)
         radioPlayer = RadioPlayer(this) { act -> handleRadioTransport(act) }
         soundCloudPlayer = SoundCloudPlayer(this)
+        ambientSleep = AmbientSleep(
+            this,
+            handler,
+            running = { running },
+            toast = { title, text, color -> volumeOverlayManager?.showToastPill(title, text, color, 3200L) },
+            pauseOthers = {
+                if (musicPlayer.getSnapshot().playing) musicPlayer.pause()
+                radioPlayer.stopSilently()
+                soundCloudPlayer.stopSilently()
+            }
+        )
         musicPlayer.onActivationRequested = {
+            ambientSleep.stop()
             radioPlayer.stopSilently()
             soundCloudPlayer.stopSilently()
         }
         radioPlayer.onActivationRequested = {
+            ambientSleep.stop()
             musicPlayer.yieldToOtherPlayer()
             soundCloudPlayer.stopSilently()
         }
         soundCloudPlayer.onActivationRequested = {
+            ambientSleep.stop()
             musicPlayer.yieldToOtherPlayer()
             radioPlayer.stopSilently()
         }
@@ -963,7 +978,18 @@ class StationAudioService : Service() {
                 "launch_radio" -> {
                     openRadioActivity()
                 }
+                "radio_stop" -> ambientSleep.stop(showToast = true, toastText = "Воспроизведение остановлено")
                 "radio_play" -> {
+                    if (isCyberAmbientPayload(obj.has("mode"), obj.has("preset"), obj.has("sleepMinutes"))) {
+                        ambientSleep.play(
+                            obj.optString("mode", "ambient"),
+                            obj.optString("preset", ""),
+                            obj.optString("url", ""),
+                            obj.optInt("sleepMinutes", 0).coerceIn(0, 480)
+                        )
+                        return@handleUdpJson
+                    }
+                    ambientSleep.stop()
                     val st = RadioPlayer.Station(
                         id = obj.optString("id", ""),
                         name = obj.optString("name", "Интернет-радио"),

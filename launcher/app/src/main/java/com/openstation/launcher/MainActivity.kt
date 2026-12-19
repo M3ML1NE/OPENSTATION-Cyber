@@ -335,6 +335,7 @@ class MainActivity : Activity() {
     private var assistantVoiceState = "Aoede"
     /** Active backend ("gemini" / "openai"): selects the voice/key config keys. */
     private var assistantProviderState = AssistantPersonalities.PROVIDER_GEMINI
+    private var geminiTtsProviderState = AssistantPersonalities.TTS_GEMINI
     /** `assistant.voices[]` of the last status (empty = daemon published no catalogue). */
     private var assistantVoiceOptions: List<VoiceOption> = emptyList()
     private var assistantVoiceGenderState = ""
@@ -3840,9 +3841,16 @@ class MainActivity : Activity() {
                     assistantEnabled = astCfg?.optBoolean("enabled", true) ?: true
                     val pName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
                     val pProvider = AssistantPersonalities.providerOf(astCfg)
+                    geminiTtsProviderState = AssistantPersonalities.geminiTtsProvider(
+                        astCfg?.optString(AssistantPersonalities.KEY_GEMINI_TTS, "")
+                    )
                     val pVoiceKey = AssistantPersonalities.voiceKey(pProvider)
                     val pVoice = (astCfg?.optString(pVoiceKey, "") ?: "").trim().ifEmpty {
-                        if (AssistantPersonalities.isOpenAi(pProvider)) "marin" else "Aoede"
+                        when {
+                            AssistantPersonalities.isOpenAi(pProvider) -> "marin"
+                            AssistantPersonalities.isOmniroute(pProvider) -> ""
+                            else -> "Aoede"
+                        }
                     }
                     val pPrompt = astCfg?.optString("systemPrompt", "") ?: ""
                     val pVoiceOptions = AssistantPersonalities.voicesFromStatus(ast)
@@ -5929,7 +5937,7 @@ class MainActivity : Activity() {
             val patch = JSONObject().put("name", clean)
             val wantMale = AssistantPersonalities.isLikelyMaleName(clean)
             val curIsMale = AssistantPersonalities.isMaleVoice(assistantVoiceState, assistantProviderState)
-            if (wantMale != curIsMale) {
+            if (wantMale != curIsMale && !AssistantPersonalities.isOmniroute(assistantProviderState)) {
                 assistantVoiceState = AssistantPersonalities.defaultVoiceForName(clean, assistantProviderState)
                 assistantVoiceGenderState = assistantVoiceOptions.firstOrNull { it.id == assistantVoiceState }?.gender.orEmpty()
                 patch.put(AssistantPersonalities.voiceKey(assistantProviderState), assistantVoiceState)
@@ -6000,6 +6008,27 @@ class MainActivity : Activity() {
         }
         panel.addView(wakeRow)
 
+        if (!AssistantPersonalities.isOpenAi(assistantProviderState) &&
+            !AssistantPersonalities.isOmniroute(assistantProviderState)
+        ) {
+            panel.addView(makeModalSubHeading("Озвучка Gemini"))
+            val ttsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            listOf(
+                AssistantPersonalities.TTS_GEMINI to "Gemini Live",
+                AssistantPersonalities.TTS_WYOMING to "Wyoming"
+            ).forEach { (id, lbl) ->
+                ttsRow.addView(makeModalChoicePill(lbl, id == geminiTtsProviderState) {
+                    geminiTtsProviderState = id
+                    val patch = JSONObject()
+                    AssistantPersonalities.geminiTtsFields(id).forEach { (k, v) -> patch.put(k, v) }
+                    postAsync("http://127.0.0.1:8080/api/config", JSONObject().put("assistant", patch).toString())
+                    Toast.makeText(this, "Озвучка: $lbl", Toast.LENGTH_SHORT).show()
+                    closeHomeCustomizationMenu()
+                })
+            }
+            panel.addView(ttsRow)
+        }
+        if (!AssistantPersonalities.isOmniroute(assistantProviderState)) {
         panel.addView(makeModalSubHeading("Голос ассистента"))
         val voiceOptions = AssistantPersonalities.voicesFor(
             assistantProviderState,
@@ -6028,6 +6057,7 @@ class MainActivity : Activity() {
         val voiceRows = ArrayList<LinearLayout>()
         addWrappedModalPills(voicePills, dp(690) - dp(44), voiceRows)
         voiceRows.forEach { panel.addView(it) }
+        }
 
         panel.addView(makeModalSubHeading("Характер ответов"))
         val promptScroll = HorizontalScrollView(this).apply {

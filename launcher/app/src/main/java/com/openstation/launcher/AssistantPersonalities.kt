@@ -44,6 +44,10 @@ private class OrgJsonStatusJson(private val obj: JSONObject) : StatusJson {
 internal object AssistantPersonalities {
     const val PROVIDER_GEMINI = "gemini"
     const val PROVIDER_OPENAI = "openai"
+    const val PROVIDER_OMNIROUTE = "omniroute"
+    const val TTS_GEMINI = "gemini"
+    const val TTS_WYOMING = "wyoming"
+    const val KEY_GEMINI_TTS = "geminiTtsProvider"
 
     private const val UNIVERSAL_PROMPT =
         "Ты — девушка, голосовая помощница Алиса на умной колонке Яндекс Станция Макс с открытой прошивкой OpenStation Max (полный root-доступ и живой доступ в интернет). Отвечай по-русски живо, дружелюбно, естественно и кратко (1-3 предложения, если не просят подробнее). Обязательно используй локальные инструменты: web_search, get_weather, fetch_url, set_volume, set_eq_preset, set_audio_route, set_led_ring, manage_timer, tv_hdmi_cec, remote_control, music_control и manage_apps."
@@ -145,28 +149,77 @@ internal object AssistantPersonalities {
     fun isOpenAi(provider: String?): Boolean =
         (provider ?: "").trim().equals(PROVIDER_OPENAI, ignoreCase = true)
 
-    /** Active backend of the saved config: `config.assistant.mode`; anything but "openai" is Gemini. */
+    fun isOmniroute(provider: String?): Boolean =
+        (provider ?: "").trim().equals(PROVIDER_OMNIROUTE, ignoreCase = true)
+
+    /** Gemini Live, including an unset mode. OpenAI and Omniroute stay themselves; wyoming/off are untouched here. */
     fun providerOf(cfgAssistant: JSONObject?): String = providerMode(cfgAssistant?.optString("mode", ""))
 
-    fun providerMode(mode: String?): String =
-        if ((mode ?: "").trim().equals(PROVIDER_OPENAI, ignoreCase = true)) PROVIDER_OPENAI else PROVIDER_GEMINI
+    fun providerMode(mode: String?): String {
+        val m = (mode ?: "").trim()
+        return when {
+            m.equals(PROVIDER_OPENAI, ignoreCase = true) -> PROVIDER_OPENAI
+            m.equals(PROVIDER_OMNIROUTE, ignoreCase = true) -> PROVIDER_OMNIROUTE
+            else -> PROVIDER_GEMINI
+        }
+    }
+
+    /** Missing or unknown stays the stock Gemini Live voice. Only an explicit wyoming selects Piper. */
+    fun geminiTtsProvider(raw: String?): String =
+        if ((raw ?: "").trim().equals(TTS_WYOMING, ignoreCase = true)) TTS_WYOMING else TTS_GEMINI
 
     /** Config key that stores the voice / the "key is stored" flag of the given backend. */
-    fun voiceKey(provider: String): String =
-        if (isOpenAi(provider)) "openaiVoice" else "voiceName"
+    fun voiceKey(provider: String): String = when {
+        isOpenAi(provider) -> "openaiVoice"
+        isOmniroute(provider) -> "ttsVoice"
+        else -> "voiceName"
+    }
 
-    fun keySetField(provider: String): String =
-        if (isOpenAi(provider)) "openaiApiKeySet" else "geminiApiKeySet"
+    fun keySetField(provider: String): String = when {
+        isOpenAi(provider) -> "openaiApiKeySet"
+        isOmniroute(provider) -> "omnirouteApiKeySet"
+        else -> "geminiApiKeySet"
+    }
 
-    fun apiKeyField(provider: String): String =
-        if (isOpenAi(provider)) "openaiApiKey" else "geminiApiKey"
+    fun apiKeyField(provider: String): String = when {
+        isOpenAi(provider) -> "openaiApiKey"
+        isOmniroute(provider) -> "omnirouteApiKey"
+        else -> "geminiApiKey"
+    }
 
     fun proxyHostField(provider: String): String =
         if (isOpenAi(provider)) "openaiProxyHost" else "geminiProxyHost"
 
     /** Human label of a backend for texts the launcher composes itself. */
-    fun providerLabel(provider: String): String =
-        if (isOpenAi(provider)) "ChatGPT (OpenAI Realtime)" else "Gemini Live"
+    fun providerLabel(provider: String): String = when {
+        isOpenAi(provider) -> "ChatGPT (OpenAI Realtime)"
+        isOmniroute(provider) -> "Omniroute"
+        else -> "Gemini Live"
+    }
+
+    /**
+     * Mode switch never carries [KEY_GEMINI_TTS]. Omniroute also skips the voice key so a
+     * Gemini voiceName / geminiTtsProvider already saved is left alone.
+     */
+    fun modeSwitchFields(provider: String, voice: String): Map<String, String> {
+        val out = linkedMapOf("mode" to providerMode(provider))
+        if (!isOmniroute(provider)) out[voiceKey(provider)] = voice
+        return out
+    }
+
+    /** The only patch that writes the Gemini speech choice. */
+    fun geminiTtsFields(choice: String): Map<String, String> =
+        mapOf(KEY_GEMINI_TTS to geminiTtsProvider(choice))
+
+    /** Show Omniroute even when the daemon has not published providers[] yet. */
+    fun withOmniroute(providers: List<ProviderOption>): List<ProviderOption> {
+        if (providers.any { isOmniroute(it.id) }) return providers
+        val gemini = providers.firstOrNull { it.id.equals(PROVIDER_GEMINI, ignoreCase = true) }
+            ?: ProviderOption(PROVIDER_GEMINI, providerLabel(PROVIDER_GEMINI), "", "", false, "", true, emptyList())
+        val rest = providers.filterNot { it.id.equals(PROVIDER_GEMINI, ignoreCase = true) }
+        val omni = ProviderOption(PROVIDER_OMNIROUTE, providerLabel(PROVIDER_OMNIROUTE), "", "", false, "", false, emptyList())
+        return listOf(gemini) + rest + listOf(omni)
+    }
 
     /** `assistant.voices[]` of the status' `assistant` object; empty when no catalogue is published. */
     fun voicesFromStatus(assistantJson: JSONObject?): List<VoiceOption> =
@@ -228,6 +281,7 @@ internal object AssistantPersonalities {
         providers: List<ProviderOption> = emptyList(),
         fallbackGemini: List<VoiceOption> = geminiModalVoices
     ): List<VoiceOption> {
+        if (isOmniroute(provider)) return emptyList()
         if (published.isNotEmpty()) return published
         providers.firstOrNull { it.id.equals(provider, ignoreCase = true) }
             ?.takeIf { it.voices.isNotEmpty() }

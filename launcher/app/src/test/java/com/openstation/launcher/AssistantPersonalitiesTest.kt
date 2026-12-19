@@ -54,6 +54,49 @@ class AssistantPersonalitiesTest {
         assertEquals("gemini", AssistantPersonalities.providerMode("gemini"))
         assertEquals("openai", AssistantPersonalities.providerMode("openai"))
         assertEquals("openai", AssistantPersonalities.providerMode(" OpenAI "))
+        assertEquals("omniroute", AssistantPersonalities.providerMode("omniroute"))
+        assertEquals("omniroute", AssistantPersonalities.providerMode(" Omniroute "))
+        assertEquals("gemini", AssistantPersonalities.providerMode("wyoming"))
+    }
+
+    @Test fun geminiSpeechChoiceIsIndependentOfOtherSaves() {
+        assertEquals("gemini", AssistantPersonalities.geminiTtsProvider(null))
+        assertEquals("gemini", AssistantPersonalities.geminiTtsProvider(""))
+        assertEquals("gemini", AssistantPersonalities.geminiTtsProvider("live"))
+        assertEquals("wyoming", AssistantPersonalities.geminiTtsProvider(" Wyoming "))
+        assertEquals(
+            mapOf("geminiTtsProvider" to "wyoming"),
+            AssistantPersonalities.geminiTtsFields("wyoming")
+        )
+        assertEquals(
+            mapOf("mode" to "gemini", "voiceName" to "Aoede"),
+            AssistantPersonalities.modeSwitchFields("gemini", "Aoede")
+        )
+        assertEquals(
+            mapOf("mode" to "openai", "openaiVoice" to "marin"),
+            AssistantPersonalities.modeSwitchFields("openai", "marin")
+        )
+        assertEquals(
+            mapOf("mode" to "omniroute"),
+            AssistantPersonalities.modeSwitchFields("omniroute", "Aoede")
+        )
+        assertFalse(AssistantPersonalities.modeSwitchFields("gemini", "Aoede").containsKey("geminiTtsProvider"))
+        assertFalse(AssistantPersonalities.modeSwitchFields("omniroute", "alena").containsKey("geminiTtsProvider"))
+        assertFalse(AssistantPersonalities.modeSwitchFields("openai", "marin").containsKey("geminiTtsProvider"))
+        assertEquals("ttsVoice", AssistantPersonalities.voiceKey("omniroute"))
+        assertEquals("omnirouteApiKey", AssistantPersonalities.apiKeyField("omniroute"))
+        val shown = AssistantPersonalities.withOmniroute(emptyList())
+        assertEquals(listOf("gemini", "omniroute"), shown.map { it.id })
+        val again = AssistantPersonalities.withOmniroute(shown)
+        assertEquals(2, again.size)
+        assertEquals(emptyList<VoiceOption>(), AssistantPersonalities.voicesFor("omniroute", listOf(VoiceOption("Aoede", "Aoede"))))
+    }
+
+    @Test fun cyberAmbientPayloadDoesNotStealUpstreamRadio() {
+        assertFalse(isCyberAmbientPayload(false, false, false))
+        assertTrue(isCyberAmbientPayload(true, false, false))
+        assertTrue(isCyberAmbientPayload(false, true, false))
+        assertTrue(isCyberAmbientPayload(false, false, true))
     }
 
     @Test fun configKeysFollowTheProvider() {

@@ -118,6 +118,9 @@ class SetupWizardActivity : Activity() {
     private lateinit var llStep4ProviderRow: LinearLayout
     private lateinit var tvStep4ProviderLabel: TextView
     private lateinit var tvStep4ProviderHint: TextView
+    private lateinit var tvStep4TtsLabel: TextView
+    private lateinit var llStep4TtsRow: LinearLayout
+    private lateinit var tvStep4VoiceLabel: TextView
     private lateinit var llStep4VoiceRow: LinearLayout
     private val namePills = LinkedHashMap<String, TextView>()
     private val wakePills = LinkedHashMap<String, TextView>()
@@ -170,7 +173,9 @@ class SetupWizardActivity : Activity() {
     private var curVoice = "Aoede"
     private var curProxyHost = "ai-pool.comss.one"
     private var curProvider = AssistantPersonalities.PROVIDER_GEMINI
-    private var curProviders: List<ProviderOption> = emptyList()
+    private var curGeminiTts = AssistantPersonalities.TTS_GEMINI
+    private var curProviders: List<ProviderOption> = AssistantPersonalities.withOmniroute(emptyList())
+    private val ttsPills = LinkedHashMap<String, TextView>()
     private var curVoiceOptions: List<VoiceOption> = emptyList()
     private var voicePillsWrapLimit = -1
     private var publishedVoices: List<VoiceOption> = emptyList()
@@ -995,8 +1000,12 @@ class SetupWizardActivity : Activity() {
         rightCol.addView(tvStep4ProviderLabel)
         rightCol.addView(llStep4ProviderRow)
         rightCol.addView(tvStep4ProviderHint)
-        tvStep4ProviderLabel.visibility = View.GONE
-        llStep4ProviderRow.visibility = View.GONE
+        tvStep4TtsLabel = makeSubLabel("Озвучка Gemini")
+        llStep4TtsRow = makeChoiceRow()
+        rightCol.addView(tvStep4TtsLabel)
+        rightCol.addView(llStep4TtsRow)
+        renderTtsPills()
+        renderProviderPills()
 
         rightCol.addView(makeSubLabel("Имя и слово активации · «Алиса»/«Яндекс» — для штатного споттера, остальные — OpenStation KWS"))
         val nameRow = makeChoiceRow()
@@ -1030,7 +1039,8 @@ class SetupWizardActivity : Activity() {
         }
         rightCol.addView(llStep4WakePhraseRow)
 
-        rightCol.addView(makeSubLabel("Голос ассистента"))
+        tvStep4VoiceLabel = makeSubLabel("Голос ассистента")
+        rightCol.addView(tvStep4VoiceLabel)
         llStep4VoiceRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
@@ -1689,9 +1699,22 @@ class SetupWizardActivity : Activity() {
         }
         styleMap(voicePills, curVoice)
         styleMap(providerPills, curProvider)
-        tvStep4ProviderHint.visibility = if (
-            AssistantPersonalities.isOpenAi(curProvider) && tvStep4ProviderLabel.visibility == View.VISIBLE
-        ) View.VISIBLE else View.GONE
+        val geminiUi = !AssistantPersonalities.isOpenAi(curProvider) &&
+            !AssistantPersonalities.isOmniroute(curProvider)
+        tvStep4TtsLabel.visibility = if (geminiUi) View.VISIBLE else View.GONE
+        llStep4TtsRow.visibility = if (geminiUi) View.VISIBLE else View.GONE
+        styleMap(ttsPills, curGeminiTts)
+        tvStep4VoiceLabel.visibility = if (AssistantPersonalities.isOmniroute(curProvider)) View.GONE else View.VISIBLE
+        llStep4VoiceRow.visibility = if (AssistantPersonalities.isOmniroute(curProvider)) View.GONE else View.VISIBLE
+        tvStep4ProviderHint.visibility = if (tvStep4ProviderLabel.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+        tvStep4ProviderHint.text = when {
+            AssistantPersonalities.isOpenAi(curProvider) -> OPENAI_MODE_HINT
+            AssistantPersonalities.isOmniroute(curProvider) ->
+                "Текст пишет Omniroute. Озвучка только Wyoming и не меняет выбор Gemini."
+            curGeminiTts == AssistantPersonalities.TTS_WYOMING ->
+                "Текст пишет Gemini. Озвучка — Wyoming."
+            else -> "Текст пишет Gemini. Озвучка — штатный Gemini Live."
+        }
         styleMap(promptPills, activePromptPreset)
         styleMap(routePills, curRoute)
         styleMap(eqPills, curEq)
@@ -1773,7 +1796,7 @@ class SetupWizardActivity : Activity() {
         val patch = JSONObject().put("name", clean)
         val wantMale = AssistantPersonalities.isLikelyMaleName(clean)
         val curIsMale = AssistantPersonalities.isMaleVoice(curVoice, curProvider)
-        if (wantMale != curIsMale) {
+        if (wantMale != curIsMale && !AssistantPersonalities.isOmniroute(curProvider)) {
             curVoice = AssistantPersonalities.defaultVoiceForName(clean, curProvider)
             curVoiceGender = genderOfVoice(curVoice)
             curVoiceByProvider[curProvider] = curVoice
@@ -1811,6 +1834,26 @@ class SetupWizardActivity : Activity() {
         addWrappedPills(llStep4VoiceRow, pills)
     }
 
+    private fun renderTtsPills() {
+        ttsPills.clear()
+        llStep4TtsRow.removeAllViews()
+        listOf(
+            AssistantPersonalities.TTS_GEMINI to "Gemini Live",
+            AssistantPersonalities.TTS_WYOMING to "Wyoming"
+        ).forEach { (id, lbl) ->
+            val p = makeChoicePill(lbl) {
+                if (curGeminiTts == id) return@makeChoicePill
+                curGeminiTts = id
+                val patch = JSONObject()
+                AssistantPersonalities.geminiTtsFields(id).forEach { (k, v) -> patch.put(k, v) }
+                pushConfigPatch(JSONObject().put("assistant", patch), "Озвучка: $lbl")
+                syncChoicesHighlight()
+            }
+            ttsPills[id] = p
+            llStep4TtsRow.addView(p)
+        }
+    }
+
     private fun renderProviderPills() {
         providerPills.clear()
         llStep4ProviderRow.removeAllViews()
@@ -1839,11 +1882,10 @@ class SetupWizardActivity : Activity() {
         curHasKey = curProviders.firstOrNull { it.id == providerId }?.keySet == true
         LiveOrbState.updateAssistantProvider(providerId)
         LiveOrbState.updateAssistantPersona(curAssistantName, curVoice, curVoiceGender)
+        val patch = JSONObject()
+        AssistantPersonalities.modeSwitchFields(providerId, curVoice).forEach { (k, v) -> patch.put(k, v) }
         pushConfigPatch(
-            JSONObject().put(
-                "assistant",
-                JSONObject().put("mode", providerId).put(AssistantPersonalities.voiceKey(providerId), curVoice)
-            ),
+            JSONObject().put("assistant", patch),
             "Бэкенд: ${AssistantPersonalities.providerLabel(providerId)}"
         )
         syncChoicesHighlight()
@@ -1937,17 +1979,28 @@ class SetupWizardActivity : Activity() {
     private fun openApiKeyDialog() {
         val provider = curProvider
         val isOpenAi = AssistantPersonalities.isOpenAi(provider)
+        val isOmni = AssistantPersonalities.isOmniroute(provider)
         val info = curProviders.firstOrNull { it.id == provider }
         val et =
             EditText(this).apply {
-                hint = if (isOpenAi) (info?.keyPlaceholder?.ifBlank { OPENAI_KEY_PLACEHOLDER } ?: OPENAI_KEY_PLACEHOLDER)
-                else "Вставьте ключ Gemini API (AIza... или AQ...)"
+                hint = when {
+                    isOpenAi -> info?.keyPlaceholder?.ifBlank { OPENAI_KEY_PLACEHOLDER } ?: OPENAI_KEY_PLACEHOLDER
+                    isOmni -> "Ключ Omniroute, если прокси его требует"
+                    else -> "Вставьте ключ Gemini API (AIza... или AQ...)"
+                }
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                 setSingleLine(true)
             }
-        val title = if (isOpenAi) "Ключ OpenAI API" else "Ключ Google Gemini Live API"
-        val message = if (isOpenAi) (info?.warning?.ifBlank { OPENAI_ACCOUNT_RISK } ?: OPENAI_ACCOUNT_RISK)
-        else "Удобно вставить через QR-код с экрана Wi-Fi."
+        val title = when {
+            isOpenAi -> "Ключ OpenAI API"
+            isOmni -> "Ключ Omniroute"
+            else -> "Ключ Google Gemini Live API"
+        }
+        val message = when {
+            isOpenAi -> info?.warning?.ifBlank { OPENAI_ACCOUNT_RISK } ?: OPENAI_ACCOUNT_RISK
+            isOmni -> "Не меняет ключ Gemini и выбор озвучки Gemini."
+            else -> "Удобно вставить через QR-код с экрана Wi-Fi."
+        }
         AlertDialog
             .Builder(this)
             .setTitle(title)
@@ -1982,7 +2035,7 @@ class SetupWizardActivity : Activity() {
                 val body = JSONObject().put("provider", provider)
                 if (isOpenAi) {
                     if (curOpenAiProxyHost.isNotBlank()) body.put("openaiProxyHost", curOpenAiProxyHost)
-                } else {
+                } else if (!AssistantPersonalities.isOmniroute(provider)) {
                     body.put("geminiProxyHost", curProxyHost)
                 }
                 if (!overrideKey.isNullOrBlank()) body.put(AssistantPersonalities.apiKeyField(provider), overrideKey)
@@ -2197,24 +2250,35 @@ class SetupWizardActivity : Activity() {
                         ) {
                             curProvider = polledProvider
                         }
-                        for (prov in listOf(AssistantPersonalities.PROVIDER_GEMINI, AssistantPersonalities.PROVIDER_OPENAI)) {
+                        curGeminiTts = AssistantPersonalities.geminiTtsProvider(
+                            astCfg?.optString(AssistantPersonalities.KEY_GEMINI_TTS, "")
+                        )
+                        for (prov in listOf(
+                            AssistantPersonalities.PROVIDER_GEMINI,
+                            AssistantPersonalities.PROVIDER_OPENAI,
+                            AssistantPersonalities.PROVIDER_OMNIROUTE
+                        )) {
                             val saved = astCfg?.optString(AssistantPersonalities.voiceKey(prov), "")?.trim().orEmpty()
                             if (saved.isNotEmpty()) curVoiceByProvider[prov] = saved
                         }
                         val providerInfo = providers.firstOrNull { it.id == curProvider }
                         val keySetField = AssistantPersonalities.keySetField(curProvider)
-                        curHasKey = astCfg?.optBoolean(keySetField, false) == true ||
+                        curHasKey = AssistantPersonalities.isOmniroute(curProvider) ||
+                            astCfg?.optBoolean(keySetField, false) == true ||
                             !(astCfg?.optString(AssistantPersonalities.apiKeyField(curProvider), "") ?: "").isBlank() ||
                             (astCfg?.has(keySetField) != true && providerInfo?.keySet == true)
                         val savedVoice = astCfg?.optString(AssistantPersonalities.voiceKey(curProvider), "")?.trim().orEmpty()
-                        curVoice = savedVoice.ifEmpty {
-                            if (AssistantPersonalities.isOpenAi(curProvider)) {
-                                AssistantPersonalities.defaultVoiceForName(curAssistantName, curProvider)
-                            } else "Aoede"
+                        if (!AssistantPersonalities.isOmniroute(curProvider)) {
+                            curVoice = savedVoice.ifEmpty {
+                                if (AssistantPersonalities.isOpenAi(curProvider)) {
+                                    AssistantPersonalities.defaultVoiceForName(curAssistantName, curProvider)
+                                } else "Aoede"
+                            }
+                            curVoiceByProvider[curProvider] = curVoice
                         }
-                        curVoiceByProvider[curProvider] = curVoice
-                        if (providers != curProviders) {
-                            curProviders = providers
+                        val shownProviders = AssistantPersonalities.withOmniroute(providers)
+                        if (shownProviders != curProviders) {
+                            curProviders = shownProviders
                             renderProviderPills()
                         }
                         if (polledVoices != publishedVoices || publishedVoiceProvider != polledProvider) {
