@@ -1,0 +1,183 @@
+/* Secondary controls keep their native input semantics in both levels. */
+body:not(.simple-panel) .settings-fold {display:contents}
+body:not(.simple-panel) .settings-fold > summary,
+.simple-panel .settings-secondary,
+.simple-panel :is(#badgeAgentMode,#badgeSpeakerProfile,#astNameHint,#btnNewYearMood),
+.simple-panel #astSettingsTitle + .hint,
+.simple-panel #tab-alice label:has(+ #micSensitivity) ~ .hint,
+.simple-panel #healthCard .settings-fold .settings-copy > h3,
+.simple-panel #stationTimeCard h3 {display:none!important}
+
+#tab-alice > .grid-2, #tab-remote > .grid-2, #tab-sound > .grid-2 {align-items:start}
+#tab-remote .stack > .tv-tools {margin:0}
+.simple-panel .settings-chat {display:contents}
+.simple-panel #tab-alice > .grid-2 > .card {order:2}
+.simple-panel #assistantRoute {grid-column:1/-1;order:3}
+.simple-panel #assistantRoute .settings-fold:first-child {border-top:0}
+.simple-panel #assistantRoute .settings-fold:first-child > summary {padding-top:2px}
+.simple-panel #assistantRoute .settings-fold:last-child:not([open]) > summary {padding-bottom:2px}
+.simple-panel #astSettingsTitle {margin-bottom:20px}
+.simple-panel #astNamePresets {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}
+.simple-panel #ringModes {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}
+@media (max-width:480px) {
+  .simple-panel #astNamePresets {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .simple-panel #ringModes {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+.simple-panel .settings-fold {
+  min-width:0;
+  border-top:1px solid var(--border);
+  text-align:left;
+}
+.simple-panel .settings-fold > summary {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  min-height:46px;
+  padding:13px 2px;
+  list-style:none;
+  color:var(--text);
+  font-size:.94rem;
+  font-weight:550;
+  line-height:1.35;
+  cursor:pointer;
+  overflow-wrap:anywhere;
+}
+.simple-panel .settings-fold > summary::-webkit-details-marker {display:none}
+.simple-panel .settings-fold > summary::after,
+#settingsResults button::after {
+  content:"";
+  width:7px;
+  height:7px;
+  margin-right:5px;
+  border:solid currentColor;
+  border-width:0 1.6px 1.6px 0;
+  transform:rotate(45deg);
+  flex:none;
+  color:var(--muted);
+}
+.simple-panel .settings-fold[open] > summary::after {transform:rotate(225deg)}
+.simple-panel .settings-fold[open] > summary, .simple-panel .settings-fold > summary:hover {color:var(--accent)}
+.simple-panel .settings-fold[open] {padding-bottom:12px}
+.simple-panel .settings-fold > .settings-copy {margin:0!important;padding:0;border:0}
+.simple-panel .settings-fold + .btn-row {margin-top:12px}
+.simple-panel :is(#tab-music,#homeStudio) > .settings-fold {
+  border-radius:16px;
+  border:1px solid var(--border);
+  background:var(--card);
+  padding:3px 18px;
+  margin:16px 0;
+}
+.simple-panel :is(#zigbeeCard,#mediaReceivers) {
+  padding:0;
+  background:none;
+  border:0;
+  box-shadow:none;
+  margin:0 0 14px;
+}
+.simple-panel #tab-sound .ring-preview-wrap {width:152px;height:152px}
+.simple-panel #tab-sound .ring-svg {filter:none}
+.simple-panel #tab-sound .big-val {font-size:1.48rem}
+.simple-panel #tab-alice #aliceHistory {max-height:300px}
+.simple-panel #tab-alice #aliceHistory:has(#aliceEmptyHint) {height:auto;min-height:0}
+#musicYandexGrid:has(> #musicMain[hidden]) {grid-template-columns: minmax(0,1fr)}
+.setting-match {scroll-margin-block:82px 160px;outline:2px solid var(--accent)!important;outline-offset:4px;border-radius:8px}
+
+/* Task finder. Use native dialog focus containment and a single scroll area. */
+#settingsFinder {
+  box-sizing:border-box;
+  width:min(520px,calc(100% - 24px));
+  max-width:none;
+  max-height:80vh;
+  max-height:min(80dvh,670px);
+  height:auto;
+  padding:18px 20px;
+  margin:auto;
+  border:1px solid var(--border);
+  border-radius:20px;
+  color:var(--text);
+  background:var(--card);
+  box-shadow:0 20px 70px #0005;
+  overflow:hidden;
+}
+#settingsFinder[open] {display:flex;flex-direction:column}
+#settingsFinder::backdrop {background:#080b0ec4}
+#settingsFinder header, #settingsResults button {display:flex;align-items:center;justify-content:space-between;gap:12px}
+#settingsFinder header {margin-bottom:12px;flex:none}
+#settingsTitle {font-size:1.2rem;font-weight:600;letter-spacing:-.02em;margin:0}
+#settingsFinder button {appearance:none;border:0;color:inherit;cursor:pointer;background:none;font:inherit;touch-action:manipulation}
+#settingsFinder header button {
+  width:40px;
+  height:40px;
+  border-radius:50%;
+  font-size:26px;
+  color:var(--muted);
+  background:var(--bg);
+  flex:none;
+  line-height:1;
+}
+#settingsQuery {
+  width:100%;
+  min-width:0;
+  padding:12px 14px;
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:12px;
+  color:var(--text);
+  font:inherit;
+  font-size:16px;
+  flex:none;
+}
+#settingsQuery::placeholder {color:var(--muted)}
+#settingsFinder :focus-visible {outline:2px solid var(--accent);outline-offset:1px}
+#settingsFinder .hint {margin:16px 0 8px;flex:none}
+#settingsResults {
+  overflow:auto;
+  overscroll-behavior:contain;
+  min-height:0;
+  margin:0 -8px;
+  padding:3px;
+  scrollbar-width:thin;
+}
+#settingsResults button {
+  width:100%;
+  text-align:left;
+  min-height:54px;
+  padding:10px 12px;
+  border-radius:10px;
+  font-size:1rem;
+  line-height:1.3;
+}
+#settingsResults button::after {transform:rotate(-45deg)}
+#settingsResults button:hover,#settingsResults button:focus-visible {background:var(--bg)}
+#settingsResults small {display:block;margin-top:3px;color:var(--muted);font-size:.82rem}
+#settingsResults span {min-width:0;overflow-wrap:anywhere}
+
+@media (max-width:760px) {
+  #settingsFinder {padding:12px 14px;margin:12px auto auto;max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px)}
+  #settingsFinder[open] {max-height:min(var(--finder-space, 86vh),86vh)}
+  #settingsResults button {font-size:.95rem}
+  #settingsFinder header {margin-bottom:8px}
+}
+@media (max-height:440px) {
+  #settingsFinder {padding:10px 14px}
+  #settingsFinder header {margin-bottom:5px}
+  #settingsFinder .hint {margin-top:6px;margin-bottom:4px}
+}
+
+.simple-panel #btnAliceStop.inactive {display:none}
+#homeStudio #houseDevices {margin:10px 0 0}
+.simple-panel #homeStudio > .settings-fold {margin:0}
+#musicProvider:empty, .simple-panel #musicStatusBanner.optional-playing-info {display:none}
+.simple-panel #healthCard .settings-fold > summary {color:var(--text);font-size:.94rem;padding:13px 2px}
+.simple-panel #healthCard .settings-fold[open] > summary {color:var(--accent)}
+.simple-panel #aliceTextPrompt::placeholder {color:var(--muted)}
+.simple-panel #tab-alice .mic-diag-box {margin-top:0!important}
+.simple-panel #tab-alice .input-send-row + .settings-fold {margin-top:16px}
+#tab-music .music-provider-switch {width:100%;border:0;gap:4px}
+#tab-music .music-provider-switch .seg {min-height:40px;flex:1 1 auto}
+@media (max-width:520px) {
+  #tab-music .music-provider-switch {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #tab-music .music-provider-switch:empty {display:none}
+  #tab-music .music-provider-switch .seg:last-child:nth-child(odd) {grid-column:1/-1}
+}

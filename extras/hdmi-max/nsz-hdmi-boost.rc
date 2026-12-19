@@ -1,0 +1,9 @@
+service vendor.nsz-hdmi-boost /system/bin/sh /data/local/openstation/nsz-hdmi-boost/hdmi-auto.sh
+    class late_start
+    user root
+    group root system audio shell
+    seclabel u:r:su:s0
+    disabled
+
+on property:sys.boot_completed=1
+    start vendor.nsz-hdmi-boost

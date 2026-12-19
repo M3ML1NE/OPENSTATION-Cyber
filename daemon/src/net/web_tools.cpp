@@ -3,7 +3,9 @@
 #include "utils/logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -347,42 +349,59 @@ std::string classify_weather_condition(const std::string& sym_or_code, const std
 std::string detect_timezone_by_ip(const std::atomic<bool>* abort_req) {
     {
         HttpClientRequest req;
-        req.url = "http://ip-api.com/json/?fields=status,timezone";
-        req.timeout_ms = 4500;
+        req.url = "https://ipwho.is/?lang=ru";
+        req.timeout_ms = 4000;
+        req.max_redirects = 0;
         req.abort_req = abort_req;
         HttpClientResponse r = http_perform(req);
         json::Value doc;
-        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc)) {
-            if (doc.get("status") && doc.get("status")->as_str() == "success") {
-                if (const auto* tz = doc.get("timezone"); tz && tz->is_str()) {
-                    std::string z = trim_ws(tz->as_str());
-                    if (!z.empty()) return z;
-                }
+        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc) &&
+            doc.get("success") && doc.get("success")->as_bool(false)) {
+            const auto* tz = doc.get("timezone");
+            const auto* id = (tz && tz->is_obj()) ? tz->get("id") : nullptr;
+            if (id && id->is_str()) {
+                std::string z = trim_ws(id->as_str());
+                if (!z.empty()) return z;
             }
         }
     }
-    HttpClientRequest req;
-    req.url = "https://ipwho.is/?lang=ru";
-    req.timeout_ms = 5500;
-    req.max_redirects = 0;
-    req.abort_req = abort_req;
-    HttpClientResponse r = http_perform(req);
-    json::Value doc;
-    if (!r.ok || r.status_code != 200 || !json::Parser::parse(r.body, doc)) return "";
-    if (!doc.get("success") || !doc.get("success")->as_bool(false)) return "";
-    const auto* tz = doc.get("timezone");
-    if (!tz || !tz->is_obj()) return "";
-    const auto* id = tz->get("id");
-    return id && id->is_str() ? trim_ws(id->as_str()) : "";
+    if (abort_req && abort_req->load()) return "";
+    {
+        HttpClientRequest req;
+        req.url = "http://ip-api.com/json/?fields=status,timezone";
+        req.timeout_ms = 3500;
+        req.max_redirects = 0;
+        req.abort_req = abort_req;
+        HttpClientResponse r = http_perform(req);
+        json::Value doc;
+        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc) &&
+            doc.get("status") && doc.get("status")->as_str() == "success") {
+            const auto* tz = doc.get("timezone");
+            if (tz && tz->is_str()) {
+                std::string z = trim_ws(tz->as_str());
+                if (!z.empty()) return z;
+            }
+        }
+    }
+    return "";
 }
 
 GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
     GeoLocationResult out;
+    // Negative cache (3 min) prevents repeated 6-10s stalls when IP geo services are unreachable
+    static std::atomic<int64_t> s_geo_fail_until_ms{0};
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ms < s_geo_fail_until_ms.load()) {
+        out.error = "IP geolocation recently unreachable (cooldown)";
+        return out;
+    }
     // Provider 1: ip-api.com (fast JSON with Russian city names)
     {
         HttpClientRequest req;
         req.url = "http://ip-api.com/json/?lang=ru&fields=status,message,country,regionName,city,lat,lon,timezone";
-        req.timeout_ms = 4500;
+        req.timeout_ms = 2500;
         req.abort_req = abort_req;
         HttpClientResponse r = http_perform(req);
         json::Value doc;
@@ -400,11 +419,15 @@ GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
             }
         }
     }
+    if (abort_req && abort_req->load()) {
+        out.error = "aborted";
+        return out;
+    }
     // Provider 2 fallback: ipwho.is
     {
         HttpClientRequest req;
         req.url = "https://ipwho.is/?lang=ru";
-        req.timeout_ms = 5500;
+        req.timeout_ms = 3000;
         req.abort_req = abort_req;
         HttpClientResponse r = http_perform(req);
         json::Value doc;
@@ -423,6 +446,9 @@ GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
             }
         }
         out.error = r.error.empty() ? "IP geolocation unreachable" : r.error;
+    }
+    if (!(abort_req && abort_req->load())) {
+        s_geo_fail_until_ms.store(now_ms + 3LL * 60 * 1000);
     }
     return out;
 }
@@ -524,16 +550,29 @@ json::Value tool_get_weather(const std::string& city,
     }
     int n_days = std::clamp(days, 1, 3);
 
-    // Provider 1: wttr.in JSON (localized in Russian, works for Cyrillic & Latin cities)
-    {
+    // Provider 1: wttr.in JSON (localized in Russian, works for Cyrillic & Latin cities).
+    // On some networks (DPI throttling of foreign hosting) its 26 KB answer stalls after the first
+    // ~16 KB: every request then waited out the whole timeout before met.no. After a failure the
+    // provider is skipped for 30 minutes, so only one request pays for it.
+    static std::atomic<int64_t> s_wttr_skip_until_ms{0};
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ms >= s_wttr_skip_until_ms.load()) {
         HttpClientRequest req;
         req.url = "https://wttr.in/" + url_encode(c) + "?format=j1&lang=ru";
-        req.timeout_ms = 6500;
+        req.timeout_ms = 4000;
         req.abort_req = abort_req;
         req.headers["Accept"] = "application/json";
         HttpClientResponse r = http_perform(req);
         json::Value doc;
-        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc)) {
+        const bool wttr_ok = r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc);
+        if (!wttr_ok && !(abort_req && abort_req->load())) {
+            s_wttr_skip_until_ms.store(now_ms + 30LL * 60 * 1000);
+            LOGW("Weather", "wttr.in failed (%s, status %d); using met.no for 30 min",
+                 r.error.empty() ? "bad response" : r.error.c_str(), r.status_code);
+        }
+        if (wttr_ok) {
             const auto* cc_arr = doc.get("current_condition");
             if (cc_arr && cc_arr->is_arr() && !cc_arr->arr_val.empty()) {
                 const auto& cur = cc_arr->arr_val[0];

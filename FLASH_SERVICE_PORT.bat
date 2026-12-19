@@ -8,6 +8,7 @@ echo.
 echo ========================================================================
 echo   OpenStation Max — Прошивка через сервисный порт (USB Boot)
 echo   Поддержка всех ревизий: YNDX-0008, YNDX-00052, YNDX-00053
+echo   Раздел misc не прошивается (заводской профиль сохраняется)
 echo ========================================================================
 echo.
 echo   Выберите действие:
@@ -27,8 +28,8 @@ if "%CHOICE%"=="" set "CHOICE=0"
 
 if /i "%CHOICE%"=="0" goto MODE_GUI
 if /i "%CHOICE%"=="G" goto MODE_GUI
-if "%CHOICE%"=="1" goto SELECT_REV_WIPE
-if "%CHOICE%"=="2" goto SELECT_REV_KEEP
+if "%CHOICE%"=="1" goto MODE_WIPE
+if "%CHOICE%"=="2" goto MODE_KEEP
 if "%CHOICE%"=="3" goto MODE_DRV
 if "%CHOICE%"=="4" goto MODE_UPDATE_ENTRY
 if "%CHOICE%"=="5" goto MODE_AFTER_UBT
@@ -47,32 +48,6 @@ if exist "%~dp0OpenStationFlasher.exe" (
 
 :MODE_UPDATE_ENTRY
 call "%~dp0ПЕРЕХОД_ДЛЯ_UPDATE.bat"
-goto CHECK_RC
-
-:SELECT_REV_WIPE
-set "REV_PARAM=auto"
-echo.
-echo   Ревизия Станции (см. наклейку на дне):
-echo     [1] Не знаю / не менять misc (безопасно по умолчанию)
-echo     [2] YNDX-0008 / YNDX-00052 (Intel Wi-Fi/BT)
-echo     [3] YNDX-00053 (Realtek / Unisoc Wi-Fi/BT)
-set /p "R_CHOICE=Выберите ревизию [1-3] (Enter = 1): "
-if "%R_CHOICE%"=="2" set "REV_PARAM=0008"
-if "%R_CHOICE%"=="3" set "REV_PARAM=00053"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\flash_service_port.ps1" -WipeData -Revision "%REV_PARAM%"
-goto CHECK_RC
-
-:SELECT_REV_KEEP
-set "REV_PARAM=auto"
-echo.
-echo   Ревизия Станции (см. наклейку на дне):
-echo     [1] Не знаю / не менять misc (безопасно по умолчанию)
-echo     [2] YNDX-0008 / YNDX-00052 (Intel Wi-Fi/BT)
-echo     [3] YNDX-00053 (Realtek / Unisoc Wi-Fi/BT)
-set /p "R_CHOICE=Выберите ревизию [1-3] (Enter = 1): "
-if "%R_CHOICE%"=="2" set "REV_PARAM=0008"
-if "%R_CHOICE%"=="3" set "REV_PARAM=00053"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\flash_service_port.ps1" -KeepData -Revision "%REV_PARAM%"
 goto CHECK_RC
 
 :MODE_AFTER_UBT

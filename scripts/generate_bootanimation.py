@@ -330,6 +330,19 @@ def render_frame(
                     fill=(232, 198, 134, int(sa * 0.48)),
                     width=2,
                 )
+                # Subtle animated sheen gliding along rule during boot animation (zero impact on phase=0 U-Boot frame)
+                if phase > 0.001:
+                    glint_norm = (phase / (2.0 * math.pi)) % 1.0
+                    gx_c = (cx - rule_half) + glint_norm * (2.0 * rule_half)
+                    g_hw = 28.0
+                    gx0 = max(cx - rule_half, gx_c - g_hw)
+                    gx1 = min(cx + rule_half, gx_c + g_hw)
+                    if gx1 > gx0:
+                        odraw.line(
+                            [(gx0, ry), (gx1, ry)],
+                            fill=(0, 224, 255, int(sa * 0.85)),
+                            width=3,
+                        )
             draw_spaced_text_centered(
                 odraw,
                 cx,

@@ -7,7 +7,8 @@ call :run "store init" || set "any_error=1"
 call :run "amlmmc enc" || set "any_error=1"
 call :run "setenv silent 0" || set "any_error=1"
 call :run "setenv lock 10000000" || set "any_error=1"
-call :run "setenv avb2 0" || set "any_error=1"
+call :run "setenv avb2 1" || set "any_error=1"
+call :run "setenv jtag disable" || set "any_error=1"
 call :run "saveenv" || set "any_error=1"
 exit /b %any_error%
 :run

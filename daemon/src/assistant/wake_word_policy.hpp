@@ -3,6 +3,7 @@
 #include "hw/voice_gain_policy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -52,15 +53,15 @@ struct WakeIdleGate {
         const float ref_rms = initialized
             ? std::clamp(stationary_rms, 25.0f, 800.0f)
             : std::clamp(audio_noise_rms, 25.0f, 800.0f);
-        // High sensitivity wakes on +18%..+22% above stationary floor; lower sensitivity needs +30%.
-        const float ratio = 1.32f - sens_norm * 0.14f;
-        const float margin = 20.0f - sens_norm * 7.0f;
-        return std::max(45.0f, ref_rms * ratio + margin);
+        // High sensitivity wakes on +12%..+16% above stationary floor; lower sensitivity needs +24%.
+        const float ratio = 1.25f - sens_norm * 0.12f;
+        const float margin = 16.0f - sens_norm * 6.0f;
+        return std::max(40.0f, ref_rms * ratio + margin);
     }
 
     float fallback_energy_rms(int mic_sensitivity, float audio_noise_rms) const {
         const float wake_thr = rms_wake_threshold(mic_sensitivity, audio_noise_rms);
-        return std::max(450.0f, std::max(dialogue_activity_threshold(audio_noise_rms), wake_thr) * 1.35f);
+        return std::max(380.0f, std::max(dialogue_activity_threshold(audio_noise_rms), wake_thr) * 1.30f);
     }
 
     bool should_bypass_vad(float rms_i16, float peak_i16,
@@ -91,8 +92,8 @@ struct WakeIdleGate {
 
         const float wake_thr = rms_wake_threshold(mic_sensitivity, audio_noise_rms);
         // 512-sample stationary room noise commonly hits ~3.7-4.0x RMS peaks (Gaussian tail);
-        // use 4.6x wake_thr so stationary hiss stays bypassed while transients/speech wake VAD.
-        const float peak_thr = std::max(260.0f, wake_thr * 4.6f);
+        // use 4.4x wake_thr so stationary hiss stays bypassed while soft whispers/plosives wake VAD.
+        const float peak_thr = std::max(210.0f, wake_thr * 4.4f);
         if (rms_i16 > wake_thr || peak_i16 > peak_thr) {
             hold_wins = kDefaultWakeHoldWins;
             return false;
@@ -321,6 +322,126 @@ inline bool pcm_tap_peer_gone(long n, int err, int eagain, int ewouldblock) {
     if (n == 0) return true;
     if (n < 0 && err != eagain && err != ewouldblock) return true;
     return false;
+}
+
+// Silero VAD ring buffer length handed to sherpa-onnx (seconds of 16 kHz audio).
+inline float wake_vad_buffer_seconds(bool quick_commands) {
+    return quick_commands ? 20.0f : 6.0f;
+}
+
+// Consecutive voiced VAD windows after which the detector is reset: ~70% of its buffer, so a
+// never-ending "speech" (TV, music) cannot make sherpa-onnx grow the buffer without bound.
+inline size_t wake_vad_reset_windows(bool quick_commands, size_t window_samples) {
+    const double samples = wake_vad_buffer_seconds(quick_commands) * 16000.0 * 0.7;
+    const size_t win = window_samples == 0 ? 1 : window_samples;
+    return static_cast<size_t>(samples) / win;
+}
+
+// A rolling history of 32 ms energy/VAD decisions. No additional PCM.
+struct WakeAddressHistory {
+    enum class Decision { Accept, NoSpeech, Mention };
+    struct Frame { float level; bool audible, voiced, sibilant; };
+    static constexpr int capacity = 96;
+    std::array<Frame,capacity> frames{};
+    int head = 0, count = 0;
+
+    void reset() { head = count = 0; }
+    static bool has_sibilance(const float* pcm, size_t count) {
+        size_t crossings = 0;
+        for (size_t i = 1; i < count; ++i)
+            crossings += (pcm[i] < 0.f) != (pcm[i-1] < 0.f);
+        return crossings * 3 > count;
+    }
+    void push(float rms, float floor, bool voiced, bool sibilant = false) {
+        frames[head] = {rms, rms >= std::max(32.f, floor * 1.65f), voiced, sibilant};
+        head = (head + 1) % capacity;
+        count = std::min(capacity, count + 1);
+    }
+    const Frame& ago(int index) const {
+        return frames[(head + capacity - 1 - index) % capacity];
+    }
+    // Transport commands have no wake name. Require a short isolated speech
+    // burst even over music. Each frame is 32 ms, and one encoder chunk can
+    // defer the hit by ~640 ms. Do not treat continuous vocals as commands.
+    bool isolated_music_word(bool next) const {
+        // The music bed can remain well above the room noise floor in a
+        // pause. Require foreground energy within 23 dB of the voice peak.
+        float peak = 0;
+        for (int i = 0; i < std::min(count, 40); ++i) peak = std::max(peak, ago(i).level);
+        const auto foreground = [peak](const Frame& f) {
+            return f.audible && f.level >= .07f * peak;
+        };
+        int begin = 0;
+        while (begin < count && !foreground(ago(begin))) ++begin;
+        if (begin < 3 || begin > 30 || begin == count) return false;
+        int voiced = 0, gap = 0;
+        const int max_frames = next ? 35 : 17;
+        for (int i = begin; i < count; ++i) {
+            const auto& f = ago(i);
+            if (!foreground(f)) {
+                if (++gap < 5) continue;
+                if (voiced < 3) return false;
+                // Both forms of "следующая" start with /s/. A vowel lasting
+                // >=96 ms before that consonant suggests a connected phrase.
+                // A band-limited microphone may miss /s/ altogether.
+                const int onset = i - gap;
+                if (next && onset - begin >= 6) {
+                    for (int j = 0; j < 6; ++j) {
+                        const auto& frame = ago(onset - j);
+                        if (foreground(frame) && frame.sibilant) return j < 3;
+                    }
+                }
+                return true;
+            } else {
+                if (i - begin >= max_frames) return false;
+                gap = 0;
+                voiced += f.voiced;
+            }
+        }
+        return false;
+    }
+
+    Decision check(int start_ago_ms, bool playback) const {
+        int audible = 0, voiced = 0;
+        const int span = std::clamp(start_ago_ms / 32 + 3, 38, capacity);
+        float peak = 0;
+        for (int i=0; i<std::min(span,count); ++i) {
+            const auto& f = ago(i);
+            audible += f.audible;
+            voiced += f.voiced && f.audible;
+            peak = std::max(peak, f.level);
+        }
+        // Never accept a click or pure energy fallback as an idle name.
+        // Over music the hardware VQE can confuse VAD, so use energy only.
+        if (audible < 3 || (!playback && voiced < 2)) return Decision::NoSpeech;
+        if (playback || start_ago_ms < 0 || start_ago_ms > 2000) return Decision::Accept;
+        // Look immediately BEFORE the first keyword token, allowing 96 ms
+        // of alignment uncertainty. A pause or clear foreground onset
+        // separates an address from background conversation.
+        int speech = 0, gap = 0;
+        float preceding = 0;
+        const int begin = start_ago_ms / 32 + 3;
+        for (int i=begin; i<std::min(count,begin+21); ++i) {
+            const auto& f = ago(i);
+            if (!f.audible) {
+                if (++gap >= 7) break;
+            } else {
+                gap = 0;
+                speech += f.voiced;
+                preceding = std::max(preceding, f.level);
+            }
+        }
+        if (speech >= 6 && peak < 2.5f * preceding) return Decision::Mention;
+        return Decision::Accept;
+    }
+};
+
+inline float wake_threshold(float configured, int sensitivity) {
+    const float sens = std::clamp(sensitivity, 10, 100) / 100.f;
+    return std::clamp(configured * (.95f - sens * .35f), .09f, .35f);
+}
+inline bool use_idle_calibration(bool guard, float threshold, float score) {
+    return guard && std::abs(threshold - .20f) < 1e-4f && std::abs(score - 1.5f) < 1e-4f;
 }
 
 } // namespace openstation

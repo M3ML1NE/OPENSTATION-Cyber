@@ -1,5 +1,8 @@
 #pragma once
 
+#include "utils/log_export.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -99,6 +102,39 @@ public:
         if (cb_copy) {
             cb_copy(line);
         }
+    }
+
+    std::vector<uint8_t> download(const std::string& version) {
+        auto snapshot = [](const std::string& path) {
+            const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if (fd < 0) return log_export::Snapshot{};
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                if (FILE* f = fdopen(fd, "rb")) return log_export::Snapshot(f);
+            }
+            close(fd);
+            return log_export::Snapshot{};
+        };
+        log_export::Snapshot current, previous;
+        std::string events;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (fp_) {
+                std::fflush(fp_);
+                current = snapshot(log_path_);
+                if (current.end < static_cast<long>(log_export::kBytes))
+                    previous = snapshot(log_path_ + ".old");
+            }
+            if (!current.file) {
+                for (const auto& line : ring_) events += line + "\n";
+            }
+        }
+        if (current.file) {
+            events = current.tail(log_export::kBytes);
+            if (previous.file)
+                events.insert(0, previous.tail(log_export::kBytes - events.size()));
+        }
+        return log_export::format(version, events);
     }
 
     std::vector<std::string> recent(size_t max_lines = 100) {

@@ -2,7 +2,7 @@
 .SYNOPSIS
   Автодиагностика и безопасный авто-ремонт раздела misc по ADB (USB или RJ45/Wi-Fi).
   Определяет физический чип Wi-Fi/BT (Intel 0008/00052 vs Realtek/Unisoc 00053)
-  и при проблемах с Wi-Fi/BT или несовпадении DTB прошивает правильный 1 MiB образ misc.
+  и при проблемах с Wi-Fi/BT или несовпадении DTB записывает в misc универсальную команду загрузчика с нужной платой (серийник и MAC станции сохраняются).
 #>
 [CmdletBinding()]
 param(
@@ -120,8 +120,8 @@ if (-not $selectedRev -and -not $Force) {
     }
     Write-Host "Выберите вашу ревизию станции (написана в конце S/N на дне станции):" -ForegroundColor White
     $hint = if ($checkOut -match "CHIP=intel") { " (авто-подсказка: ревизия 0008 / 00052)" } elseif ($checkOut -match "CHIP=(realtek|unisoc)") { " (авто-подсказка: ревизия 00053)" } else { "" }
-    Write-Host "  [1] Ревизия 0008 или 00052 (Intel Wi-Fi/BT -> misc.img)$hint" -ForegroundColor Cyan
-    Write-Host "  [2] Ревизия 00053 (Realtek / Unisoc -> misc_00053.img)" -ForegroundColor Cyan
+    Write-Host "  [1] Ревизия 0008 или 00052 (Intel Wi-Fi/BT -> плата rev35f)$hint" -ForegroundColor Cyan
+    Write-Host "  [2] Ревизия 00053 (Realtek / Unisoc -> плата rev376f)" -ForegroundColor Cyan
     Write-Host "  [N] Отмена" -ForegroundColor Gray
     $choice = (Read-Host "Введите 1, 2 или N").Trim().ToUpperInvariant()
     switch ($choice) {

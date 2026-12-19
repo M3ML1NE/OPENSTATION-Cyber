@@ -21,4 +21,14 @@ int main() {
     assert(openstation::normalize_device_power_action("wake") == "screen_wake");
     assert(openstation::normalize_device_power_action("sleep") == "screen_sleep");
     assert(openstation::normalize_device_power_action("reboot") == "reboot");
+
+    using openstation::is_liked_music_query;
+    assert(is_liked_music_query("Избранное"));
+    assert(is_liked_music_query("мой плейлист Избранное"));
+    assert(is_liked_music_query("Мне нравится"));
+    assert(is_liked_music_query("мои любимые треки"));
+    assert(is_liked_music_query("", "Избранное", ""));
+    assert(!is_liked_music_query("Любэ - Конь", "Конь", "Любэ"));
+    assert(!is_liked_music_query("Избранное", "", "Би-2"));
+    assert(!is_liked_music_query("мой плейлист Дорога"));
 }

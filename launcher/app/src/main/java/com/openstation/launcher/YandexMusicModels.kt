@@ -14,7 +14,9 @@ data class YmTrack(
     val durationMs: Long,
     val batchId: String = "",
     val available: Boolean = true,
-    val liked: Boolean = false
+    val liked: Boolean = false,
+    val permalinkUrl: String = "",
+    internal val localPath: String? = null // never serialized to the TV/web status
 ) {
     val stableId: String
         get() = realId.ifBlank { id }
@@ -45,6 +47,7 @@ data class YmTrack(
         .put("batchId", batchId)
         .put("available", available)
         .put("liked", liked)
+        .apply { if (permalinkUrl.isNotBlank()) put("permalinkUrl", permalinkUrl) }
 
     companion object {
         fun fromApiJson(obj: JSONObject, batchId: String = "", likedOverride: Boolean? = null): YmTrack? {
@@ -117,7 +120,8 @@ data class YmTrack(
                 durationMs = obj.optLong("durationMs", 0L),
                 batchId = obj.optString("batchId", ""),
                 available = obj.optBoolean("available", true),
-                liked = obj.optBoolean("liked", false)
+                liked = obj.optBoolean("liked", false),
+                permalinkUrl = obj.optString("permalinkUrl", "")
             )
         }
     }
@@ -157,10 +161,10 @@ data class YmRotorBatch(
 
 enum class YmWaveMood(val key: String, val label: String, val seed: String?) {
     ANY("any", "Моя волна", null),
-    ENERGETIC("energetic", "Бодрая ⚡", "moodEnergy:active"),
-    FUN("fun", "Весёлая 🎉", "moodEnergy:fun"),
-    CALM("calm", "Спокойная 🌙", "moodEnergy:calm"),
-    SAD("sad", "Грустная 🌧", "moodEnergy:sad");
+    ENERGETIC("energetic", "Бодрая", "moodEnergy:active"),
+    FUN("fun", "Весёлая", "moodEnergy:fun"),
+    CALM("calm", "Спокойная", "moodEnergy:calm"),
+    SAD("sad", "Грустная", "moodEnergy:sad");
 
     companion object {
         fun fromKey(k: String?): YmWaveMood {
@@ -185,6 +189,7 @@ data class YmPlayerSnapshot(
     val durationMs: Long = 0L,
     val queueSize: Int = 0,
     val currentIndex: Int = -1,
+    val shuffle: Boolean = false,
     val queuePreview: List<YmTrack> = emptyList(),
     val account: YmAccount = YmAccount(),
     val lastError: String = "",
@@ -205,6 +210,7 @@ data class YmPlayerSnapshot(
             .put("durationMs", durationMs)
             .put("queueSize", queueSize)
             .put("currentIndex", currentIndex)
+            .put("shuffle", shuffle)
             .put("hasAuth", account.loggedIn)
             .put("userUid", account.uid)
             .put("userLogin", account.login)
@@ -219,6 +225,7 @@ data class YmPlayerSnapshot(
             o.put("album", currentTrack.album)
             o.put("coverUrl", currentTrack.coverUrl(400))
             o.put("liked", currentTrack.liked)
+            o.put("permalinkUrl", currentTrack.permalinkUrl)
             o.put("currentTrack", currentTrack.toJson())
         } else {
             o.put("trackId", "")
@@ -227,6 +234,7 @@ data class YmPlayerSnapshot(
             o.put("album", "")
             o.put("coverUrl", "")
             o.put("liked", false)
+            o.put("permalinkUrl", "")
         }
         val qArr = JSONArray()
         for (t in queuePreview) qArr.put(t.toJson())
@@ -265,6 +273,7 @@ data class YmPlayerSnapshot(
                 durationMs = o.optLong("durationMs", 0L),
                 queueSize = o.optInt("queueSize", 0),
                 currentIndex = o.optInt("currentIndex", -1),
+                shuffle = o.optBoolean("shuffle", false),
                 queuePreview = qList,
                 account = acct,
                 lastError = o.optString("error", ""),

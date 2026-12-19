@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.45",
-    [string]$Changelog = "Комплексное улучшение UX по отзывам: плавный старт приветственного звука без скачка громкости, стабильная бегущая строка трека, мгновенное отключение LED-кольца и реакция режима «Музыка» только на внутренний звук, перебивание ассистента голосом (VQE barge-in), защита от случайного отключения микрофона ИИ и надёжная кнопка Mute, бинды пульта вслепую (двойной тап / удержание), унификация мобильного/ПК Web UI и ТВ-меню, а также зацикленный сигнал таймера.",
+    [string]$Version = "2.0.11",
+    [string]$Changelog = "OpenStation Max 2.0.11 — исправлены SoundCloud и Spotify на ТВ (совместимость с Android 9 WebView 66 и ошибка forbidden origin), время Казахстана (Asia/Almaty и Asia/Qostanay теперь автоматически используют UTC+5 вместо устаревшего +06), добавлен «Ночной режим (не беспокоить)» с полным выключением часов и кольца по расписанию (0%), добавлена подсказка по режиму кольца «Выкл» (подсветка срабатывает при активации), переработана сетка вкладки «Алиса» и улучшен вид «Звука», Маркета, Радио и Мастера на ТВ. Также добавлены защита API (permit_join, music/state, лимит длины запроса SoundCloud), экспоненциальный backoff для аудиозахвата и прокси, и чистая подпись «Новогоднее настроение» в истории диалога.",
     [switch]$Clean,
     [switch]$RebuildIme
 )
@@ -69,6 +69,11 @@ function Resolve-FirstTool {
 }
 
 Write-Host "=== Сборка прошивки OpenStation Max v$Version ===" -ForegroundColor Cyan
+
+$daemonVersion = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\daemon\src\main.cpp"), 'kFirmwareVersion\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $daemonVersion -or $daemonVersion -ne $Version) {
+    throw "Версия службы '$daemonVersion' не совпадает с версией прошивки '$Version'."
+}
 
 $sdkRoot = Resolve-AndroidSdkRoot
 $javaHome = Resolve-Java17Home
@@ -155,6 +160,26 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher Gradle build failed" }
 } finally { Pop-Location }
+
+# Validate the actual Gradle output before copying any part of the firmware package.
+$launcherMetadata = Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\launcher\app\build\outputs\apk\release\output-metadata.json" | ConvertFrom-Json
+$launcherRelease = $launcherMetadata.elements | Where-Object { $_.outputFile -eq "app-release.apk" }
+if ($launcherRelease.versionName -ne $Version) {
+    throw "Версия ТВ-лаунчера '$($launcherRelease.versionName)' не совпадает с версией прошивки '$Version'."
+}
+
+# Home Assistant installer: a separate release asset pinned by SHA-256 inside the daemon.
+$haInstaller = Join-Path $RootDir "firmware\openstation-ha-installer"
+$haPinText = Get-Content -Raw (Join-Path $RootDir "daemon/src/net/ha_installer_pin.hpp")
+$haPin = if ($haPinText -match 'kHaInstallerSha256\[\] = "([0-9a-f]*)"') { $Matches[1] } else { "" }
+if ($haPin) {
+    if (-not (Test-Path $haInstaller)) { throw "Нет firmware\openstation-ha-installer (закреплён в демоне). Запустите scripts/build_ha_installer.ps1." }
+    $haSha = (Get-FileHash -Path $haInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($haSha -ne $haPin) { throw "SHA-256 firmware\openstation-ha-installer не совпадает с ha_installer_pin.hpp. Запустите scripts/build_ha_installer.ps1 и пересоберите." }
+    Write-Host "  Home Assistant installer: sha256 $($haSha.Substring(0,16))... (приложите firmware\openstation-ha-installer к релизу v$Version)" -ForegroundColor Gray
+} else {
+    Write-Host "  Home Assistant installer не закреплён: установка HA в этой сборке недоступна." -ForegroundColor Yellow
+}
 
 Write-Host "[4/4] Упаковка firmware/ и генерация manifest.json (SHA-256)..." -ForegroundColor Yellow
 $fwDir = "$RootDir\firmware"

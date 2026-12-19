@@ -29,6 +29,8 @@ class OtaProgressActivity : Activity() {
     private lateinit var progress: ProgressBar
     private var lastProgress = -1
     private var seenUpdate = false
+    private var seenRestarting = false
+    private var targetVersion = ""
     private var closed = false
     private fun dp(n: Int) = (n * resources.displayMetrics.density + 0.5f).toInt()
     private fun text(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
@@ -37,6 +39,7 @@ class OtaProgressActivity : Activity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        targetVersion = OtaUiGuard.normalizeVersion(intent.getStringExtra("targetVersion"))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         val root = LinearLayout(this).apply {
@@ -73,26 +76,53 @@ class OtaProgressActivity : Activity() {
                 if (closed || isFinishing) return@post
                 if (data != null) {
                     val state = data.optString("state")
-                    val active = state in setOf("downloading", "verifying", "installing", "restarting")
-                    if (active) {
-                        seenUpdate = true
-                        title.text = if (state == "restarting") "Завершаем обновление" else "Обновляем станцию"
-                        details.text = data.optString("progressText").ifBlank { "Пожалуйста, не отключайте питание" }
-                        val value = data.optInt("progressPct", 0).coerceIn(0, 100)
-                        percent.text = "$value%"
-                        if (value != lastProgress) {
-                            ObjectAnimator.ofInt(progress, "progress", progress.progress, value * 10).apply {
-                                duration = 450; interpolator = DecelerateInterpolator(); start()
-                            }
-                            lastProgress = value
+                    val installedVer = data.optString("installedVersion", "")
+                    if (targetVersion.isBlank()) {
+                        val lv = OtaUiGuard.normalizeVersion(data.optString("latestVersion"))
+                        if (lv.isNotEmpty() && lv != OtaUiGuard.normalizeVersion(installedVer)) {
+                            targetVersion = lv
                         }
-                    } else if (state == "error") {
-                        title.text = "Не удалось обновиться"
-                        details.text = data.optString("error").ifBlank { "Попробуйте ещё раз" } + "\nНажмите Назад, чтобы закрыть"
-                        percent.text = ""
-                    } else if (seenUpdate && state == "up_to_date") {
-                        title.text = "Обновление установлено"
-                        details.text = "Перезагружаем станцию…"
+                    }
+                    when (OtaUiGuard.classifyProgressPoll(state, seenUpdate, seenRestarting, installedVer, targetVersion)) {
+                        OtaProgressOutcome.PROGRESS -> {
+                            seenUpdate = true
+                            if (state == "restarting") seenRestarting = true
+                            title.text = if (state == "restarting") "Завершаем обновление" else "Обновляем станцию"
+                            details.text = data.optString("progressText").ifBlank { "Пожалуйста, не отключайте питание" }
+                            val value = data.optInt("progressPct", 0).coerceIn(0, 100)
+                            percent.text = "$value%"
+                            if (value != lastProgress) {
+                                ObjectAnimator.ofInt(progress, "progress", progress.progress, value * 10).apply {
+                                    duration = 450; interpolator = DecelerateInterpolator(); start()
+                                }
+                                lastProgress = value
+                            }
+                        }
+                        OtaProgressOutcome.ERROR -> {
+                            val errMsg = data.optString("error").ifBlank {
+                                data.optString("lastError").ifBlank { "Попробуйте ещё раз" }
+                            }
+                            title.text = "Не удалось обновиться"
+                            details.text = "$errMsg\nНажмите Назад, чтобы закрыть"
+                            percent.text = ""
+                            return@post
+                        }
+                        OtaProgressOutcome.ROLLED_BACK -> {
+                            title.text = "Обновление остановлено (откат)"
+                            val instLabel = OtaUiGuard.normalizeVersion(installedVer).ifBlank { "?" }
+                            val tgtLabel = targetVersion.ifBlank { "?" }
+                            details.text = "Служба openstationd вернулась к версии v$instLabel вместо v$tgtLabel.\nНажмите Назад, чтобы закрыть"
+                            percent.text = ""
+                            return@post
+                        }
+                        OtaProgressOutcome.SUCCESS_REBOOTING -> {
+                            title.text = "Обновление установлено"
+                            details.text = "Перезапуск сервисов завершён…"
+                            percent.text = "100%"
+                            handler.postDelayed({ if (!closed && !isFinishing && !isDestroyed) finish() }, 2500L)
+                            return@post
+                        }
+                        OtaProgressOutcome.WAIT -> {}
                     }
                 } else if (seenUpdate) {
                     details.text = "Связь временно недоступна. Проверяем состояние…"

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/spotify.css">
+  <style>
+    .sc-accent { color: #ff7a3c; }
+    .sc-art { background: radial-gradient(at 75% 0, #5c2a12, #251722 65%, #121520); color: #ff7a3c; }
+    .sc-seek { width: 100%; accent-color: #ff6a2b; }
+    .sc-wave-btn { background: linear-gradient(135deg, #ff5500, #ff8833); color: #fff; border: none; }
+    .sc-user-pill { display: flex; align-items: center; padding: 8px 12px; border-radius: 12px; background: rgba(255,106,43,.10); border: 1px solid rgba(255,122,60,.25); }
+    .sc-user-pill img { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; margin-right: 10px; flex: none; }
+    .sc-user-pill > div { margin-right: 10px; }
+  </style>
+  <script defer src="/soundcloud.js"></script>
+  <title>SoundCloud · OpenStation</title>
+</head>
+<body class="spotify-pane">
+  <main class="sp-layout">
+    <section class="card sp-player" aria-label="Плеер SoundCloud">
+      <div class="sp-art sc-art">
+        <svg viewBox="0 0 48 48" width="54" height="54" fill="currentColor" aria-hidden="true">
+          <path d="M21 15a9 9 0 0 1 8.8 7.1A6.5 6.5 0 0 1 36 35H20a4 4 0 0 1-1-7.87V15.3A9 9 0 0 1 21 15Zm-5 4v16h-2V19h2Zm-4 4v12h-2V23h2Zm-4 4v8H6v-8h2Z"/>
+        </svg>
+        <img id="scCover" alt="" hidden>
+      </div>
+      <div class="sp-now-playing">
+        <p class="sp-caption sc-accent">SoundCloud</p>
+        <h2 id="scTitle">Музыка SoundCloud</h2>
+        <p id="scArtist" class="hint">Тренды, поиск без входа, личная лента и лайки аккаунта.</p>
+        <a id="scTrackLink" class="sp-source-link" target="_blank" rel="noopener noreferrer" hidden>Открыть в SoundCloud</a>
+      </div>
+      <div class="btn-row" style="justify-content:center;">
+        <button type="button" class="btn sc-wave-btn" id="scPlayWave">Включить поток SoundCloud</button>
+      </div>
+      <div id="scTransport" hidden>
+        <div>
+          <label class="sp-sr-only" for="scSeek">Позиция трека</label>
+          <input id="scSeek" class="sc-seek" type="range" min="0" max="1000" value="0">
+          <div class="sp-timestamps"><span id="scPosition">0:00</span><span id="scDuration">0:00</span></div>
+        </div>
+        <div class="btn-row sp-controls">
+          <button type="button" class="btn btn-sm" data-sc-act="previous" aria-label="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-accent" data-sc-act="toggle" id="scPlayPause">Пауза</button>
+          <button type="button" class="btn btn-sm" data-sc-act="next" aria-label="Следующий трек"><img class="sp-ico sp-ico-btn" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-sm" id="scLikeBtn" aria-label="Нравится" title="Нравится"><img class="sp-ico sp-ico-btn" src="/sprites/heart.svg" alt="" aria-hidden="true" /></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card sp-library" aria-label="Каталог SoundCloud">
+      <div class="sp-header">
+        <div class="seg-group" id="scSections" aria-label="Разделы SoundCloud">
+          <button type="button" class="seg active" data-sec="discover" aria-pressed="true">Тренды</button>
+          <button type="button" class="seg" data-sec="search" aria-pressed="false">Поиск</button>
+          <button type="button" class="seg" data-sec="likes" aria-pressed="false">Лайки</button>
+          <button type="button" class="seg" data-sec="feed" aria-pressed="false">Лента</button>
+          <button type="button" class="seg" data-sec="playlists" aria-pressed="false">Плейлисты</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="scAccountToggle">Аккаунт</button>
+      </div>
+
+      <p class="hint sp-notice" id="scNotice" role="status" hidden></p>
+
+      <div id="scAccount" class="sp-account" hidden>
+        <div id="scLogin">
+          <h3>Личный аккаунт SoundCloud</h3>
+          <p class="hint">Поиск и тренды работают сразу без входа. Подключите аккаунт, чтобы видеть <strong>Мои лайки</strong>, <strong>Ленту подписок</strong> и свои плейлисты.</p>
+          <div class="btn-row" id="scTvAuthRow">
+            <button type="button" class="btn btn-accent" id="scTvSignIn">Войти через SoundCloud на экране</button>
+          </div>
+          <p class="hint">Или вставьте <code>oauth_token</code> из cookie браузера на <code>soundcloud.com</code>:</p>
+          <form class="input-send-row" id="scAuthForm">
+            <input id="scTokenInput" type="password" placeholder="oauth_token (например 2-29... или oauth_token=...)" autocomplete="off" required>
+            <button class="btn btn-sm btn-accent" type="submit">Подключить</button>
+          </form>
+        </div>
+        <div id="scLinked" hidden>
+          <div class="sc-user-pill">
+            <img id="scAvatar" alt="" hidden>
+            <div style="flex:1;min-width:0;">
+              <strong id="scUserName">Профиль</strong>
+              <div class="hint" id="scUserSub">Аккаунт подключён</div>
+            </div>
+            <button type="button" class="btn btn-sm" id="scLogout">Выйти</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="scCatalog" style="display:grid;grid-gap:12px;gap:12px;margin-top:14px;">
+        <form id="scSearchForm" class="input-send-row">
+          <input id="scQuery" type="search" placeholder="Трек, артист или ссылка https://soundcloud.com/..." autocomplete="off">
+          <button type="submit" class="btn btn-sm btn-accent">Найти</button>
+        </form>
+        <div id="scPlBackRow" hidden>
+          <button type="button" class="btn btn-sm" id="scPlBack">← К плейлистам</button>
+          <span class="hint" id="scPlTitle" style="margin-left:8px;"></span>
+        </div>
+        <div id="scList" class="sp-results"></div>
+        <div id="scMoreRow" hidden style="text-align:center;">
+          <button type="button" class="btn btn-sm" id="scLoadMore">Загрузить ещё</button>
+        </div>
+        <p class="hint" id="scEmpty" hidden>Ничего не найдено.</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

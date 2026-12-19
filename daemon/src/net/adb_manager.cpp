@@ -624,8 +624,8 @@ bool AdbManager::perform_adbd_transition(bool want_enable, int target_port, cons
     {
         std::lock_guard<std::mutex> lk(mu_);
         st_ = fresh;
+        last_repair_tp_ = std::chrono::steady_clock::now();
     }
-    last_repair_tp_ = std::chrono::steady_clock::now();
     notify_listener_if_changed(want_enable, target_port, fresh.listening);
     return ok;
 }
@@ -702,7 +702,7 @@ void AdbManager::update_config(const NetworkConfig& cfg, const std::string& host
     }
     sync_disabled_marker(cfg.wifi_adb_enabled);
     if (wake) {
-        mismatch_seen_ = false;
+        mismatch_seen_.store(false);
         {
             std::lock_guard<std::mutex> wlk(wake_mu_);
             wake_req_.store(true);
@@ -825,15 +825,20 @@ void AdbManager::worker_loop() {
                 bool need_restart = tcp_or_proc_down || usb_only_drift;
 
                 if (need_restart && !adbd_restarting) {
-                    if (!mismatch_seen_) {
-                        mismatch_seen_ = true;
+                    if (!mismatch_seen_.load()) {
+                        mismatch_seen_.store(true);
                         first_mismatch_tp_ = now;
                     } else if ((now - first_mismatch_tp_) >= std::chrono::seconds(2)) {
                         int cooldown_sec = usb_only_drift
                                                ? ((usb_only_drift_attempts_ >= 2) ? 600 : 15)
                                                : ((cur.consecutive_failures >= 3) ? 60 : 15);
-                        if ((now - last_repair_tp_) >= std::chrono::seconds(cooldown_sec)) {
-                            mismatch_seen_ = false;
+                        std::chrono::steady_clock::time_point last_rep{};
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            last_rep = last_repair_tp_;
+                        }
+                        if ((now - last_rep) >= std::chrono::seconds(cooldown_sec)) {
+                            mismatch_seen_.store(false);
                             std::string reason = !cur.adbd_running
                                                      ? "adbd_not_running"
                                                      : (!cur.listening ? "tcp_port_not_listening" : "usb_gadget_drift");
@@ -844,7 +849,7 @@ void AdbManager::worker_loop() {
                         }
                     }
                 } else {
-                    mismatch_seen_ = false;
+                    mismatch_seen_.store(false);
                 }
             } else {
                 // Wi-Fi ADB explicitly disabled: close TCP port if listening (check target port & default 5555)
@@ -854,8 +859,13 @@ void AdbManager::worker_loop() {
                                   is_tcp_port_listening_proc("/proc/net/tcp", 5555) ||
                                   (svc_p > 0 && (is_tcp_port_listening_proc("/proc/net/tcp6", svc_p) ||
                                                  is_tcp_port_listening_proc("/proc/net/tcp", svc_p)));
+                std::chrono::steady_clock::time_point last_rep{};
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_rep = last_repair_tp_;
+                }
                 if (tcp_active && !adbd_restarting &&
-                    (now - last_repair_tp_) >= std::chrono::seconds(15)) {
+                    (now - last_rep) >= std::chrono::seconds(15)) {
                     int close_p = cur.listening ? c.wifi_adb_port : (svc_p > 0 ? svc_p : 5555);
                     perform_adbd_transition(false, close_p, "disabled_by_config");
                 }

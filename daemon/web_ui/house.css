@@ -1,0 +1,104 @@
+#homeStudio {display:grid;gap:14px;margin-bottom:14px;min-width:0}
+#homeStudio [hidden] {display:none!important}
+#homeStudio h2 {margin:0;letter-spacing:-.02em}
+#homeStudio .row-between {flex-wrap:wrap;gap:10px}
+#homeStudio button {touch-action:manipulation;min-height:42px}
+#homeStudio .house-block {min-width:0;overflow-wrap:anywhere}
+.house-columns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+#houseFavorites {margin:0 0 20px}
+#houseFavorites h2 {margin:0 0 12px;letter-spacing:-.02em;font-size:1.32rem}
+.favorite-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(178px,100%),1fr));gap:12px}
+.favorite-grid .favorite-tile {position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;
+  justify-items:start;align-content:center;min-height:88px;padding:14px 42px 14px 16px;
+  white-space:normal;overflow-wrap:anywhere;line-height:1.3;text-align:left;
+  background:var(--card);border-radius:20px;touch-action:manipulation}
+.favorite-tile strong {font-size:1.02rem;letter-spacing:-.01em}
+.favorite-tile small {font-size:.84rem;font-weight:450;color:var(--muted)}
+.favorite-grid .favorite-rule:not(:disabled) {background:#3d305f}
+.favorite-rule:not(:disabled) small {color:#dfceff}
+.favorite-grid .favorite-tile:disabled {opacity:1;color:var(--muted);cursor:default}
+.favorite-tile::after {position:absolute;content:"";right:18px;top:50%;transform:translateY(-50%);color:var(--accent)}
+.favorite-rule:not(:disabled)::after {border-block:7px solid transparent;border-left:11px solid currentColor}
+.favorite-sensor::after {width:8px;height:8px;border:solid var(--muted);border-width:2px 2px 0 0;transform:translateY(-50%) rotate(45deg)}
+.favorite-sensor strong {color:#d7caff;font-size:1.2rem}
+.house-presets {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0}
+#homeStudio .house-presets button {text-align:left;display:grid;grid-template-columns:42px minmax(0,1fr);grid-template-rows:auto auto;gap:6px 12px;min-height:96px;border-radius:20px;justify-content:start;padding:18px;background:#47372e;color:var(--text);white-space:normal;line-height:1.25}
+#homeStudio .house-presets button:nth-child(2) {background:#353655}
+#homeStudio .house-presets button:nth-child(3) {background:#41305c}
+.favorite-grid .favorite-tile:hover:not(:disabled),#homeStudio .house-presets button:hover {filter:brightness(1.14)}
+.house-presets img {width:36px;height:36px;grid-row:span 2;align-self:center}
+.house-presets small {font-size:.84rem;color:#e3dee8;font-weight:450}
+.house-presets strong {font-size:1rem}
+.house-rule,.house-step {background:#19191f;border-radius:18px;padding:14px;margin:10px 0}
+.house-rule-head strong {flex:1;min-width:0;font-size:1.02rem}
+.house-rule .house-on,#weekdays [aria-pressed=true] {background:var(--accent-soft);color:var(--accent)}
+#homeStudio .house-pin {flex:none;min-height:44px;width:44px;padding:0;background:transparent;
+  color:var(--muted);border-radius:50%}
+#homeStudio .house-pin:hover {background:var(--surface-2)}
+#homeStudio .house-pin[aria-pressed=true] {color:#ffcc71}
+.house-pin svg {width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round}
+.house-pin[aria-pressed=true] svg {fill:currentColor}
+.house-selector {display:flex;align-items:center;gap:6px}
+.house-selector #houseSensor {flex:1;min-width:0}
+.house-buttons,.house-toggle {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.house-toggle {min-height:52px;cursor:pointer;flex-wrap:nowrap;font-size:.95rem}
+.house-toggle input {flex:none;width:21px;height:21px;accent-color:var(--primary)}
+#ruleLog {padding-top:12px}
+#ruleLog summary {cursor:pointer;color:var(--accent);font-size:.94rem}
+#houseLog {font-size:.83rem;color:var(--muted);margin-top:12px}
+#houseError,#ruleError {color:#ffacbc;font-size:.92rem;margin:10px 0}
+#ruleError:empty,#houseError:empty {display:none}
+#miList>div {padding:10px 0;border-top:1px solid var(--border);margin-top:10px}
+#houseRange {width:auto;min-width:105px}
+#houseSensor {margin:14px 0;max-width:100%}
+#sensorName, #sensorValue {overflow-wrap:anywhere;min-width:0}
+#sensorValue {font-size:1.85rem;color:var(--accent);font-weight:650;letter-spacing:-.03em}
+#sensorBox .house-buttons {margin-top:16px}
+#houseChart {width:100%;margin-top:10px;background:#19191f;border-radius:14px}
+#houseChart text {fill:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+#houseChart path {stroke:var(--accent)}
+#houseChart line {stroke:var(--border)}
+#houseChart circle {fill:var(--accent)}
+#ruleDialog[open],#ruleForm,.rule-body {display:flex;flex-direction:column;min-height:0}
+#ruleDialog .row-between {flex:none}
+.rule-body {overflow:auto;overscroll-behavior:contain;padding:2px 4px 18px;display:block}
+#ruleForm label:not(.house-toggle) {display:block;color:#cad6e5;font-size:.9rem;margin:6px 0 12px}
+#ruleForm select,#ruleForm input:not([type=checkbox]) {display:block;min-width:0;width:100%;margin:7px 0;min-height:44px;font-size:1rem}
+#ruleForm input[type=time] {color-scheme:dark;background:#0a1424;color:white;border:1px solid #31425e;border-radius:12px;padding:10px}
+#ruleForm .house-buttons>*:not(button) {flex:1}
+#ruleSave {flex:none;margin-top:12px}
+#ruleForm h3 {margin-bottom:4px}
+#weekdays {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
+#weekdays button {padding:0;font-size:.87rem}
+@media(max-width:1100px){
+  .house-columns {grid-template-columns:minmax(0,1fr)}
+  #homeStudio .house-presets button {grid-template-columns:minmax(0,1fr);padding:14px}
+}
+@media(max-width:600px){
+  #houseFavorites h2 {font-size:1.12rem}
+  .favorite-grid {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .favorite-grid .favorite-tile {padding:13px 26px 13px 12px;border-radius:17px}
+  .favorite-grid .favorite-tile:only-child {grid-column:span 2}
+  .favorite-tile strong {font-size:.96rem}
+  .favorite-tile small {font-size:.8rem}
+  .favorite-tile::after {right:11px}
+  .favorite-rule:not(:disabled)::after {border-block-width:5px;border-left-width:8px}
+  .favorite-sensor::after {width:6px;height:6px}
+  .house-presets {gap:6px}
+  #homeStudio .house-presets button {padding:11px 8px;align-content:space-between;border-radius:14px;min-height:113px}
+  .house-presets img {width:25px;height:25px}
+  .house-presets strong {font-size:.8rem;letter-spacing:-.02em}
+  .house-presets small {font-size:.77rem}
+  #homeStudio .house-block {padding:14px}
+  #homeStudio h2 {font-size:1.04rem}
+  #homeStudio .house-buttons button {font-size:.78rem;padding:9px}
+  .house-step {padding:10px}
+}
+@media(max-width:370px){
+  #homeStudio .house-presets {grid-template-columns:1fr}
+  #homeStudio .house-presets button {grid-template-columns:30px minmax(0,1fr);min-height:64px}
+}
+@media(max-height:420px){
+  #ruleDialog[open],#ruleForm {display:block}
+  .rule-body {overflow:visible}
+}

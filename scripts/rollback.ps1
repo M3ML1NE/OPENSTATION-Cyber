@@ -223,6 +223,9 @@ elif [ -f /vendor/bin/rc_local.sh ] && grep -q "OPENSTATION DAEMON START" /vendo
     while IFS= read -r line || [ -n "$line" ]; do
         line_clean=$(printf '%s' "$line" | tr -d '\r')
         case "$line_clean" in
+            *"# --- OPENSTATION JTAG FIX ---"*)
+                continue
+                ;;
             *"# --- OPENSTATION DAEMON START ---"*)
                 skip=1
                 continue
@@ -255,13 +258,15 @@ if [ -f /data/local/openstation/backup/disabled_apks.list ]; then
     done < /data/local/openstation/backup/disabled_apks.list
 fi
 
-if [ -f /data/local/openstation/backup/hardvol_sy.xml ]; then
-    cp -f /data/local/openstation/backup/hardvol_sy.xml /vendor/etc/hardvol_sy.xml
-    chown 0:0 /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-    chmod 644 /vendor/etc/hardvol_sy.xml
-    chcon u:object_r:vendor_configs_file:s0 /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-    restorecon /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-fi
+for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
+    if [ -f "/data/local/openstation/backup/$hv" ]; then
+        cp -f "/data/local/openstation/backup/$hv" "/vendor/etc/$hv"
+        chown 0:0 "/vendor/etc/$hv" 2>/dev/null || true
+        chmod 644 "/vendor/etc/$hv"
+        chcon u:object_r:vendor_configs_file:s0 "/vendor/etc/$hv" 2>/dev/null || true
+        restorecon "/vendor/etc/$hv" 2>/dev/null || true
+    fi
+done
 
 if [ -f /data/local/openstation/backup/bootanimation.zip.stock ]; then
     mkdir -p /system/media

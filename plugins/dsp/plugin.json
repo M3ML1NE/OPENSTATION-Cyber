@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 2,
+  "id": "dsp",
+  "name": "DSP Audio Studio",
+  "version": "2.0.0",
+  "author": "OpenStation",
+  "category": "Аудио",
+  "icon": "/sprites/dsp.svg",
+  "uiMode": "dsp",
+  "builtin": true,
+  "description": "Многоступенчатый аудиопроцессор: глобальный DynamicsProcessing (3-полосный компрессор, тонкомпенсация, пост-EQ, брикволл-лимитер) + аппаратный IIR-тракт SY6045S (сабсоник, 120 Гц режекция, фаза, воздух ВЧ).",
+  "assistantHint": "Когда пользователь просит настроить DSP, компрессор, ночной/клубный/студийный профиль, сабсоник-фильтр, бас или лимитер динамиков — вызывай plugin_dsp.",
+  "settingsSchema": [
+    {
+      "key": "preset",
+      "label": "Профиль DSP",
+      "type": "select",
+      "default": "studio",
+      "options": ["music", "cinema", "speech", "studio", "bass_punch", "club", "vocal_clarity", "night", "stock", "custom"]
+    },
+    { "key": "preGainDb", "label": "Входной уровень (дБ)", "type": "number", "default": 0.0 },
+    { "key": "subsonicHz", "label": "Сабсоник ФВЧ (Гц)", "type": "number", "default": 45 },
+    { "key": "subBassDb", "label": "Глубина баса (дБ)", "type": "number", "default": 0.0 },
+    { "key": "warmthDb", "label": "Теплота 110-320 Гц (дБ)", "type": "number", "default": 0.0 },
+    { "key": "presenceDb", "label": "Разборчивость 1.8 кГц (дБ)", "type": "number", "default": 0.5 },
+    { "key": "trebleAirDb", "label": "Воздух ВЧ 13.5 кГц (дБ)", "type": "number", "default": 2.5 },
+    { "key": "loudnessPct", "label": "Тонкомпенсация (%)", "type": "number", "default": 20 },
+    { "key": "compAmountPct", "label": "Компрессор (%)", "type": "number", "default": 25 },
+    { "key": "limiterCeilingDb", "label": "Порог лимитера (дБ)", "type": "number", "default": -0.5 },
+    { "key": "notch120", "label": "Режекция 120 Гц", "type": "bool", "default": true },
+    { "key": "phaseApf", "label": "Фазовая коррекция 260 Гц", "type": "bool", "default": true },
+    { "key": "autoBass", "label": "Бас на малой громкости", "type": "bool", "default": true },
+    { "key": "normalizeMix", "label": "Выравнивание громкости приложений", "type": "bool", "default": false },
+    { "key": "roomLowDb", "label": "Коррекция до 110 Гц", "type": "number", "default": 0 },
+    { "key": "roomMidDb", "label": "Коррекция до 320 Гц", "type": "number", "default": 0 },
+    { "key": "hwDsp", "label": "Аппаратный SY6045S Biquad DSP", "type": "bool", "default": true },
+    { "key": "hwEqSwitch", "label": "Аппаратный EQ усилителей", "type": "bool", "default": true },
+    { "key": "hwLimiter", "label": "Защитный лимитер DRC", "type": "bool", "default": true }
+  ],
+  "tools": [
+    {
+      "name": "plugin_dsp",
+      "description": "Управление встроенным DSP-процессором звука (профили music/cinema/speech/studio/bass_punch/club/vocal_clarity/night/stock, бас, воздух ВЧ, компрессор, сабсоник и аппаратный SY6045S).",
+      "parameters": {
+        "preset": { "type": "STRING", "description": "music, cinema, speech, studio, bass_punch, club, vocal_clarity, night, stock или custom" },
+        "sub_bass_db": { "type": "NUMBER", "description": "Бас в дБ (-6..+8)" },
+        "treble_air_db": { "type": "NUMBER", "description": "Воздух ВЧ в дБ (-6..+6)" },
+        "comp_amount_pct": { "type": "INTEGER", "description": "Уровень многополосной компрессии 0..100%" },
+        "loudness_pct": { "type": "INTEGER", "description": "Тонкомпенсация 0..100%" },
+        "hw_dsp": { "type": "BOOLEAN", "description": "Включить/выключить аппаратный DSP усилителей SY6045S" }
+      },
+      "runner": { "type": "native" }
+    }
+  ],
+  "actions": [
+    { "id": "set_preset", "label": "Применить профиль DSP", "runner": { "type": "native" } },
+    { "id": "reset_studio", "label": "Сбросить в Studio Hi-Fi", "runner": { "type": "native" } },
+    { "id": "verify_hw", "label": "Проверить регистры SY6045S", "runner": { "type": "native" } }
+  ]
+}

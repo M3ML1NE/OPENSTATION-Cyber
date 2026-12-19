@@ -1,4 +1,6 @@
 #include "config.hpp"
+#include "assistant/cloud_chat.hpp"
+#include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -49,6 +51,18 @@ bool is_one_of(const std::string& val, std::initializer_list<const char*> choice
         if (val == c) return true;
     }
     return false;
+}
+
+bool ascii_ieq(const std::string& a, const char* b) {
+    size_t blen = std::strlen(b);
+    if (a.size() != blen) return false;
+    for (size_t i = 0; i < blen; ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
 }
 
 std::string sanitize_hostname(const std::string& raw) {
@@ -142,6 +156,29 @@ std::string sanitize_git_branch(const std::string& raw) {
 
 } // namespace
 
+bool DaemonConfig::change_listener(const std::string& action, const std::string& name) {
+    if (name.empty() || name.size() > 64 || name.front() == ' ' || name.back() == ' ' ||
+        std::any_of(name.begin(),name.end(),[](unsigned char c){ return c < 32; })) return false;
+    auto it = saved_listeners.find(name);
+    if (action == "delete") {
+        if (it == saved_listeners.end() || name == "Общий") return false;
+        saved_listeners.erase(it);
+        return true;
+    }
+    if (name == assistant.listener) return false;
+    if (action == "create") {
+        if (it != saved_listeners.end() || saved_listeners.size() >= 5) return false;
+    } else if (action != "select" || it == saved_listeners.end()) return false;
+    const auto incoming = it == saved_listeners.end() ? ListenerPreferences{} : it->second;
+    saved_listeners[assistant.listener] = {assistant.voice_name,assistant.memory_notes};
+    saved_listeners.erase(name);
+    assistant.listener = name;
+    assistant.voice_name = incoming.voice;
+    assistant.memory_notes = incoming.notes;
+    sanitize_and_validate();
+    return true;
+}
+
 void DaemonConfig::sanitize_and_validate() {
     web_port = (web_port >= 1 && web_port <= 65535) ? web_port : 8080;
     device_hostname = sanitize_hostname(device_hostname);
@@ -163,16 +200,25 @@ void DaemonConfig::sanitize_and_validate() {
     led_ring.speed = std::clamp(led_ring.speed, 1, 100);
     led_ring.ring_offset = std::clamp(led_ring.ring_offset, 0, 23);
 
-    if (!is_one_of(led_screen.mode, {"off", "clock", "text", "spectrum", "snake"})) {
+    if (!is_one_of(led_screen.mode, {"off", "clock", "face", "text", "spectrum", "snake"})) {
         led_screen.mode = "clock";
     }
     if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"})) {
         led_screen.clock_style = "classic";
     }
+    night.start=std::clamp(night.start,0,1439);
+    night.end=std::clamp(night.end,0,1439);
+    night.volume=std::clamp(night.volume,1,100);
+    night.light=std::clamp(night.light,0,100);
+    if(led_screen.pixel_frames.size()!=3200||led_screen.pixel_frames.find_first_not_of("0123")!=std::string::npos)
+        led_screen.pixel_frames.clear();
+    if(led_screen.face_style=="pixels"&&led_screen.pixel_frames.empty())led_screen.face_style="auto";
+    if (led_screen.face_style != "auto" && led_screen.face_style!="pixels" && !is_known_face_style(led_screen.face_style))
+        led_screen.face_style = "auto";
     if (!is_one_of(led_screen.visualizer_style, {"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"})) {
         led_screen.visualizer_style = "pulse_bars";
     }
-    if (led_screen.text.size() > 256) led_screen.text.resize(256);
+    utf8_truncate(led_screen.text, 256);
     if (led_screen.color.empty()) led_screen.color = "#ffffff";
     led_screen.brightness = std::clamp(led_screen.brightness, 0, 100);
     led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
@@ -195,17 +241,24 @@ void DaemonConfig::sanitize_and_validate() {
     }
     audio.bass_boost = std::clamp(audio.bass_boost, 0, 100);
 
-    if (location.city.size() > 128) location.city.resize(128);
-    if (location.resolved_city.size() > 128) location.resolved_city.resize(128);
-    if (location.resolved_country.size() > 128) location.resolved_country.resize(128);
+    utf8_truncate(location.city, 128);
+    utf8_truncate(location.resolved_city, 128);
+    utf8_truncate(location.resolved_country, 128);
     if (!std::isfinite(location.lat)) location.lat = 0.0;
     if (!std::isfinite(location.lon)) location.lon = 0.0;
     location.lat = std::clamp(location.lat, -90.0, 90.0);
     location.lon = std::clamp(location.lon, -180.0, 180.0);
-    audio.pdm_gain = std::clamp(audio.pdm_gain, 0, 8);
+    audio.pdm_gain = std::clamp(audio.pdm_gain, 0, 6);
     audio.pdm_filter = std::clamp(audio.pdm_filter, 0, 4);
     audio.mic_sensitivity = std::clamp(audio.mic_sensitivity, 10, 100);
-    if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch"})) {
+    audio.startup_volume = std::clamp(audio.startup_volume, 0, 100);
+    audio.startup_max_volume = std::clamp(audio.startup_max_volume, 1, 100);
+    if (audio.capture_mode == "alsa" || audio.capture_mode == "alsa16") {
+        audio.capture_mode = "alsa_16ch";
+    } else if (audio.capture_mode == "pcm1" || audio.capture_mode == "d1c") {
+        audio.capture_mode = "alsa_pcm1";
+    }
+    if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch", "alsa_pcm1"})) {
         audio.capture_mode = "aaudio";
     }
     audio.primary_mic_channel = std::clamp(audio.primary_mic_channel, -1, 15);
@@ -233,11 +286,22 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
-    if (!is_one_of(assistant.mode, {"gemini", "wyoming", "omniroute", "off"})) {
-        assistant.mode = !assistant.omniroute_api_key.empty() ? "omniroute" : "gemini";
+    if (!is_one_of(assistant.routing, {"live", "pc", "cloud"})) assistant.routing = "live";
+    utf8_truncate(assistant.pc_address, 40);
+    utf8_truncate(assistant.pc_model, 128);
+    utf8_truncate(assistant.cloud_model, 128);
+    if (!is_one_of(assistant.cloud_provider, {"deepseek","glm","qwen","openai"}))
+        assistant.cloud_provider.clear();
+    if (assistant.cloud_provider != "qwen" || assistant.cloud_workspace.size() > 96)
+        assistant.cloud_workspace.clear();
+    if (cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace).empty() ||
+        !cloud_chat::valid_key(assistant.cloud_api_key)) assistant.cloud_api_key.clear();
+    if (!is_one_of(assistant.mode, {"gemini", "openai", "wyoming", "off"})) {
+        assistant.mode = "gemini";
     }
-    if (assistant.mode == "gemini" && assistant.gemini_api_key.empty() && !assistant.omniroute_api_key.empty()) {
-        assistant.mode = "omniroute";
+    if (assistant.mode == "gemini" && assistant.openai_api_key.empty() == false &&
+        assistant.gemini_api_key.empty()) {
+        LOGW("Config", "mode=gemini but only an OpenAI key is set: the config was probably switched by an older launcher");
     }
     {
         auto& nm = assistant.name;
@@ -249,25 +313,16 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(assistant.wake_phrase, {"alisa", "yandex"})) {
         assistant.wake_phrase = "alisa";
     }
-    auto clean_api_key = [](std::string& key) {
-        if (key.size() > 256) key.resize(256);
-        while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) {
-            key.pop_back();
-        }
-    };
-    clean_api_key(assistant.gemini_api_key);
-    clean_api_key(assistant.omniroute_api_key);
-    while (!assistant.omniroute_url.empty() && assistant.omniroute_url.back() == '/') {
-        assistant.omniroute_url.pop_back();
+    if (assistant.gemini_api_key.size() > 256) assistant.gemini_api_key.resize(256);
+    while (!assistant.gemini_api_key.empty() &&
+           (assistant.gemini_api_key.back() == '\n' || assistant.gemini_api_key.back() == '\r' || assistant.gemini_api_key.back() == ' ')) {
+        assistant.gemini_api_key.pop_back();
     }
-    if (assistant.omniroute_url.empty()) assistant.omniroute_url = "http://127.0.0.1:4040/v1";
-    if (assistant.omniroute_model.empty()) assistant.omniroute_model = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
-    assistant.omniroute_max_tokens = std::clamp(assistant.omniroute_max_tokens, 32, 4096);
-    if (assistant.tts_host.empty()) assistant.tts_host = "127.0.0.1";
-    assistant.tts_port = std::clamp(assistant.tts_port, 1, 65535);
-    if (assistant.tts_voice.empty()) assistant.tts_voice = "alena_piper_ep119";
-    // gemini-3.8-live is the only supported Live model for station audio pipeline stability.
-    assistant.gemini_model = "gemini-3.8-live";
+    // Default to gemini-3.8-live if unset, while preserving explicit overrides.
+    if (assistant.gemini_model.empty()) {
+        assistant.gemini_model = "gemini-3.8-live";
+    }
+    utf8_truncate(assistant.gemini_model, 96);
     {
         std::string clean_proxy;
         clean_proxy.reserve(assistant.gemini_proxy_host.size());
@@ -280,6 +335,73 @@ void DaemonConfig::sanitize_and_validate() {
     }
     if (assistant.voice_name.empty() || assistant.voice_name.size() > 32) {
         assistant.voice_name = "Aoede";
+    }
+    {
+        // Gemini rejects the setup for an unknown voice name, so an id of another
+        // provider (written by a UI that picked the wrong field) must never get through.
+        static const char* const kGeminiVoices[] = {"Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"};
+        std::string canonical;
+        for (const char* v : kGeminiVoices) {
+            if (ascii_ieq(assistant.voice_name, v)) { canonical = v; break; }
+        }
+        if (canonical.empty()) {
+            LOGW("Config", "Unknown Gemini voice '%s', falling back to Aoede", assistant.voice_name.c_str());
+            assistant.voice_name = "Aoede";
+        } else {
+            assistant.voice_name = canonical;
+        }
+    }
+    {
+        // OpenAI key travels in an HTTP header: nothing outside printable ASCII is
+        // ever valid there (CR/LF anywhere would be a header injection).
+        std::string key = assistant.openai_api_key;
+        static const char kBearer[] = "bearer";
+        // "Bearer" followed by any run of whitespace (tab, several spaces) is a pasted prefix.
+        if (key.size() > 6) {
+            bool bearer = true;
+            for (size_t i = 0; i < 6; ++i) {
+                char a = key[i];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (a != kBearer[i]) { bearer = false; break; }
+            }
+            if (bearer) {
+                size_t cut = 6;
+                while (cut < key.size() && std::isspace(static_cast<unsigned char>(key[cut]))) ++cut;
+                key.erase(0, cut);
+            }
+        }
+        std::string clean;
+        clean.reserve(key.size());
+        for (unsigned char uc : key) {
+            if (uc < 0x21 || uc > 0x7E) continue;
+            clean.push_back(static_cast<char>(uc));
+            if (clean.size() >= 256) break;
+        }
+        assistant.openai_api_key = std::move(clean);
+        if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
+            assistant.voice_barge_in_mode = "commands";
+        }
+        if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1"})) {
+            LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
+            assistant.openai_model = "gpt-realtime-2.1-mini";
+        }
+        if (!is_one_of(assistant.openai_voice, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+            assistant.openai_voice = "marin";
+        }
+        if (assistant.openai_proxy_host == "smart-auto") {
+            // Smart DNS only resolves the Gemini endpoint; it is not a route for api.openai.com.
+            LOGW("Config", "openaiProxyHost 'smart-auto' is Gemini-only; ignoring it for OpenAI");
+            assistant.openai_proxy_host.clear();
+        }
+        std::string clean_oa_proxy;
+        clean_oa_proxy.reserve(assistant.openai_proxy_host.size());
+        for (unsigned char uc : assistant.openai_proxy_host) {
+            if (uc <= 0x20 || uc >= 0x7F) continue;
+            clean_oa_proxy.push_back(static_cast<char>(uc));
+            if (clean_oa_proxy.size() >= 128) break;
+        }
+        assistant.openai_proxy_host = std::move(clean_oa_proxy);
+        if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
     }
     if (assistant.system_prompt.empty()) {
         assistant.system_prompt = DaemonConfig().assistant.system_prompt;
@@ -304,7 +426,7 @@ void DaemonConfig::sanitize_and_validate() {
             while (!n.empty() && (n.front() == ' ' || n.front() == '\t' || n.front() == '\r' || n.front() == '\n')) n.erase(n.begin());
             while (!n.empty() && (n.back() == ' ' || n.back() == '\t' || n.back() == '\r' || n.back() == '\n')) n.pop_back();
             if (n.empty()) continue;
-            if (n.size() > 240) n.resize(240);
+            utf8_truncate(n, 240);  // notes go into every Gemini setup: never split a letter
             if (std::find(clean_notes.begin(), clean_notes.end(), n) == clean_notes.end()) {
                 clean_notes.push_back(std::move(n));
                 if (clean_notes.size() >= 25) break;
@@ -345,7 +467,15 @@ void DaemonConfig::sanitize_and_validate() {
             snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
             a.time = buf;
             utf8_truncate(a.label, 64);
-            if (!is_one_of(a.sound, {"wave", "calm", "chime"})) a.sound = "chime";
+            while (!a.music_query.empty() && std::isspace(static_cast<unsigned char>(a.music_query.front()))) {
+                a.music_query.erase(a.music_query.begin());
+            }
+            while (!a.music_query.empty() && std::isspace(static_cast<unsigned char>(a.music_query.back()))) {
+                a.music_query.pop_back();
+            }
+            utf8_truncate(a.music_query, 160);
+            if (!is_one_of(a.sound, {"wave", "calm", "chime", "music"})) a.sound = "chime";
+            if (!a.music_query.empty() && a.sound == "chime") a.sound = "music";
             bool dup = std::any_of(clean.begin(), clean.end(), [&](const AlarmEntry& c) { return c.id == a.id; });
             if (a.id <= 0 || dup) a.id = ++max_id;
             clean.push_back(std::move(a));
@@ -370,25 +500,8 @@ void DaemonConfig::sanitize_and_validate() {
         home_assistant.token = strip_ascii(home_assistant.token, 2048);
     }
 
-    {
-        auto norm_hhmm = [](const std::string& raw, const char* fallback) -> std::string {
-            int h = -1, m = -1;
-            if (::sscanf(raw.c_str(), "%d:%d", &h, &m) == 2 && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-                char buf[8];
-                ::snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
-                return buf;
-            }
-            return fallback;
-        };
-        night_mode.start_time = norm_hhmm(night_mode.start_time, "23:00");
-        night_mode.end_time = norm_hhmm(night_mode.end_time, "07:00");
-        if (!std::isfinite(night_mode.lux_threshold)) night_mode.lux_threshold = 2.0;
-        night_mode.lux_threshold = std::clamp(night_mode.lux_threshold, 0.0, 50.0);
-        night_mode.screen_brightness = std::clamp(night_mode.screen_brightness, 1, 100);
-        night_mode.max_assistant_volume = std::clamp(night_mode.max_assistant_volume, 10, 100);
-        night_mode.sunrise_minutes = std::clamp(night_mode.sunrise_minutes, 0, 15);
-        night_mode.alarm_ramp_sec = std::clamp(night_mode.alarm_ramp_sec, 0, 60);
-    }
+    zigbee.channel = std::clamp(zigbee.channel, 11, 26);
+    zigbee.tx_power_dbm = std::clamp(zigbee.tx_power_dbm, -20, 20);
 }
 
 json::Value DaemonConfig::to_json() const {
@@ -416,7 +529,15 @@ json::Value DaemonConfig::to_json() const {
     ls["mode"] = Value::make_str(led_screen.mode);
     ls["clockStyle"] = Value::make_str(led_screen.clock_style);
     ls["visualizerStyle"] = Value::make_str(led_screen.visualizer_style);
+    if(!led_screen.pixel_frames.empty())ls["pixelFrames"]=Value::make_str(led_screen.pixel_frames);
+    ls["faceStyle"] = Value::make_str(led_screen.face_style);
+    ls["faceBackground"] = Value::make_bool(led_screen.face_background);
+    ls["faceGlitches"] = Value::make_bool(led_screen.face_glitches);
+    ls["faceEmotions"] = Value::make_bool(led_screen.face_emotions);
+    ls["faceEffects"] = Value::make_bool(led_screen.face_effects);
     ls["autoMusicVisualizer"] = Value::make_bool(led_screen.auto_music_visualizer);
+    ls["sleepShowClock"] = Value::make_bool(led_screen.sleep_show_clock);
+    ls["timerCountdown"] = Value::make_bool(led_screen.timer_countdown);
     ls["text"] = Value::make_str(led_screen.text);
     ls["color"] = Value::make_str(led_screen.color);
     ls["brightness"] = Value::make_int(led_screen.brightness);
@@ -449,6 +570,8 @@ json::Value DaemonConfig::to_json() const {
     au["aecEnable"] = Value::make_bool(audio.aec_enable);
     au["nsEnable"] = Value::make_bool(audio.ns_enable);
     au["micSensitivity"] = Value::make_int(audio.mic_sensitivity);
+    au["startupVolume"] = Value::make_int(audio.startup_volume);
+    au["startupMaxVolume"] = Value::make_int(audio.startup_max_volume);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
     au["primaryMicChannel"] = Value::make_int(audio.primary_mic_channel);
@@ -482,23 +605,29 @@ json::Value DaemonConfig::to_json() const {
     Value ast = Value::make_obj();
     ast["enabled"] = Value::make_bool(assistant.enabled);
     ast["mode"] = Value::make_str(assistant.mode);
+    ast["routing"] = Value::make_str(assistant.routing);
+    ast["pcAddress"] = Value::make_str(assistant.pc_address);
+    ast["pcModel"] = Value::make_str(assistant.pc_model);
+    ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
+    ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
+    ast["cloudModel"] = Value::make_str(assistant.cloud_model);
+    ast["cloudApiKey"] = Value::make_str(assistant.cloud_api_key);
+    ast["listener"] = Value::make_str(assistant.listener);
+    auto names=Value::make_arr();
+    names.push(Value::make_str(assistant.listener));
+    for (const auto& entry : saved_listeners) names.push(Value::make_str(entry.first));
+    ast["listeners"] = std::move(names);
     ast["name"] = Value::make_str(assistant.name);
     ast["wakePhrase"] = Value::make_str(assistant.wake_phrase);
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
-    ast["omnirouteUrl"] = Value::make_str(assistant.omniroute_url);
-    ast["omnirouteApiKey"] = Value::make_str(assistant.omniroute_api_key);
-    ast["omnirouteModel"] = Value::make_str(assistant.omniroute_model);
-    ast["omniroutePrompt"] = Value::make_str(assistant.omniroute_prompt);
-    ast["omnirouteMaxTokens"] = Value::make_int(assistant.omniroute_max_tokens);
-    ast["ttsHost"] = Value::make_str(assistant.tts_host);
-    ast["ttsPort"] = Value::make_int(assistant.tts_port);
-    ast["ttsVoice"] = Value::make_str(assistant.tts_voice);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
+    ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
     ast["voiceName"] = Value::make_str(assistant.voice_name);
     ast["systemPrompt"] = Value::make_str(assistant.system_prompt);
     ast["wakeWordEnabled"] = Value::make_bool(assistant.wake_word_enabled);
+    ast["kwsIdleGuard"] = Value::make_bool(assistant.kws_idle_guard);
     ast["kwsKeywords"] = Value::make_str(assistant.kws_keywords);
     ast["kwsThreshold"] = Value::make_num(assistant.kws_threshold);
     ast["kwsScore"] = Value::make_num(assistant.kws_score);
@@ -507,11 +636,21 @@ json::Value DaemonConfig::to_json() const {
     ast["googleSearch"] = Value::make_bool(assistant.google_search);
     ast["agentMode"] = Value::make_bool(assistant.agent_mode);
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
+    ast["voiceBargeInMode"] = Value::make_str(assistant.voice_barge_in_mode);
+    ast["voiceBargeIn"] = Value::make_bool(assistant.voice_commands_enabled()); // legacy clients
+    ast["freeBargeIn"] = Value::make_bool(assistant.full_voice_barge_in()); // upstream compatibility view
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
+    ast["speakerRecognition"] = Value::make_bool(assistant.speaker_recognition);
     ast["preRollMs"] = Value::make_int(assistant.pre_roll_ms);
     ast["followUpSec"] = Value::make_int(assistant.follow_up_sec);
     ast["maxSessionSec"] = Value::make_int(assistant.max_session_sec);
     ast["vadSilenceMs"] = Value::make_int(assistant.vad_silence_ms);
+    ast["openaiApiKey"] = Value::make_str(assistant.openai_api_key);
+    ast["openaiModel"] = Value::make_str(assistant.openai_model);
+    ast["openaiVoice"] = Value::make_str(assistant.openai_voice);
+    ast["openaiProxyHost"] = Value::make_str(assistant.openai_proxy_host);
+    ast["openaiTurnMode"] = Value::make_str(assistant.openai_turn_mode);
+    ast["openaiTranscription"] = Value::make_bool(assistant.openai_transcription);
     {
         Value mn = Value::make_arr();
         for (const auto& s : assistant.memory_notes) mn.push(Value::make_str(s));
@@ -536,6 +675,8 @@ json::Value DaemonConfig::to_json() const {
     mq["password"] = Value::make_str(mqtt.password);
     mq["baseTopic"] = Value::make_str(mqtt.base_topic);
     mq["discovery"] = Value::make_bool(mqtt.discovery);
+    mq["zigbeeMirror"] = Value::make_bool(mqtt.zigbee_mirror);
+    mq["zigbeePairing"] = Value::make_bool(mqtt.zigbee_pairing);
     root["mqtt"] = std::move(mq);
 
     Value ot = Value::make_obj();
@@ -549,6 +690,7 @@ json::Value DaemonConfig::to_json() const {
     nw["wifiAdbEnabled"] = Value::make_bool(network.wifi_adb_enabled);
     nw["wifiAdbPort"] = Value::make_int(network.wifi_adb_port);
     nw["wifiPowerSaveOff"] = Value::make_bool(network.wifi_power_save_off);
+    nw["autoDns"] = Value::make_bool(network.auto_dns);
     root["network"] = std::move(nw);
 
     Value al = Value::make_arr();
@@ -562,27 +704,29 @@ json::Value DaemonConfig::to_json() const {
         o["label"] = Value::make_str(a.label);
         o["enabled"] = Value::make_bool(a.enabled);
         o["sound"] = Value::make_str(a.sound);
+        if (!a.music_query.empty()) o["musicQuery"] = Value::make_str(a.music_query);
+        o["morning"]=Value::make_bool(a.morning);
         al.push(std::move(o));
     }
     root["alarms"] = std::move(al);
+    Value n=Value::make_obj();
+    n["enabled"]=Value::make_bool(night.enabled);
+    n["start"]=Value::make_int(night.start);
+    n["end"]=Value::make_int(night.end);
+    n["volume"]=Value::make_int(night.volume);
+    n["light"]=Value::make_int(night.light);
+    root["night"]=std::move(n);
 
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
     root["homeAssistant"] = std::move(ha);
 
-    Value nm = Value::make_obj();
-    nm["enabled"] = Value::make_bool(night_mode.enabled);
-    nm["startTime"] = Value::make_str(night_mode.start_time);
-    nm["endTime"] = Value::make_str(night_mode.end_time);
-    nm["useLux"] = Value::make_bool(night_mode.use_lux);
-    nm["luxThreshold"] = Value::make_num(night_mode.lux_threshold);
-    nm["disableRing"] = Value::make_bool(night_mode.disable_ring);
-    nm["screenBrightness"] = Value::make_int(night_mode.screen_brightness);
-    nm["maxAssistantVolume"] = Value::make_int(night_mode.max_assistant_volume);
-    nm["sunriseMinutes"] = Value::make_int(night_mode.sunrise_minutes);
-    nm["alarmRampSec"] = Value::make_int(night_mode.alarm_ramp_sec);
-    root["nightMode"] = std::move(nm);
+    Value zb = Value::make_obj();
+    zb["enabled"] = Value::make_bool(zigbee.enabled);
+    zb["channel"] = Value::make_int(zigbee.channel);
+    zb["txPowerDbm"] = Value::make_int(zigbee.tx_power_dbm);
+    root["zigbee"] = std::move(zb);
 
     return root;
 }
@@ -611,7 +755,15 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("mode"); x && x->is_str()) led_screen.mode = x->as_str();
         if (auto* x = ls->get("clockStyle"); x && x->is_str()) led_screen.clock_style = x->as_str();
         if (auto* x = ls->get("visualizerStyle"); x && x->is_str()) led_screen.visualizer_style = x->as_str();
+        if(auto* x=ls->get("pixelFrames");x&&x->is_str())led_screen.pixel_frames=x->as_str();
+        if (auto* x = ls->get("faceStyle"); x && x->is_str()) led_screen.face_style = x->as_str();
+        if (auto* x = ls->get("faceBackground"); x && x->is_bool()) led_screen.face_background = x->as_bool();
+        if (auto* x = ls->get("faceGlitches"); x && x->is_bool()) led_screen.face_glitches = x->as_bool();
+        if (auto* x = ls->get("faceEmotions"); x && x->is_bool()) led_screen.face_emotions = x->as_bool();
+        if (auto* x = ls->get("faceEffects"); x && x->is_bool()) led_screen.face_effects = x->as_bool();
         if (auto* x = ls->get("autoMusicVisualizer"); x && x->is_bool()) led_screen.auto_music_visualizer = x->as_bool();
+        if (auto* x = ls->get("sleepShowClock"); x && x->is_bool()) led_screen.sleep_show_clock = x->as_bool();
+        if (auto* x = ls->get("timerCountdown"); x && x->is_bool()) led_screen.timer_countdown = x->as_bool();
         if (auto* x = ls->get("text"); x && x->is_str()) led_screen.text = x->as_str();
         if (auto* x = ls->get("color"); x && x->is_str()) led_screen.color = x->as_str();
         if (auto* x = ls->get("brightness"); x && x->is_num()) led_screen.brightness = x->as_int();
@@ -665,6 +817,8 @@ void DaemonConfig::from_json(const json::Value& v) {
             audio.mic_sensitivity = x->as_int();
             has_mic_sens = true;
         }
+        if (auto* x = au->get("startupVolume"); x && x->is_num()) audio.startup_volume = x->as_int();
+        if (auto* x = au->get("startupMaxVolume"); x && x->is_num()) audio.startup_max_volume = x->as_int();
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();
         if (auto* x = au->get("primaryMicChannel"); x && x->is_num()) {
@@ -703,44 +857,31 @@ void DaemonConfig::from_json(const json::Value& v) {
 
     if (auto* ast = v.get("assistant"); ast && ast->is_obj()) {
         if (auto* x = ast->get("enabled"); x && x->is_bool()) assistant.enabled = x->as_bool();
-        if (auto* x = ast->get("mode"); x && x->is_str() && !x->as_str().empty()) assistant.mode = x->as_str();
+        if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
+        if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
+        if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
+        const auto old_endpoint = cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace);
+        if (auto* x = ast->get("cloudProvider"); x && x->is_str()) assistant.cloud_provider = x->as_str();
+        if (auto* x = ast->get("cloudWorkspace"); x && x->is_str()) assistant.cloud_workspace = x->as_str();
+        if (auto* x = ast->get("cloudModel"); x && x->is_str()) assistant.cloud_model = x->as_str();
+        if (old_endpoint != cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace))
+            assistant.cloud_api_key.clear();
+        if (auto* x = ast->get("cloudApiKey"); x && x->is_str() && !x->as_str().empty())
+            assistant.cloud_api_key = x->as_str();
+        if (auto* x = ast->get("clearCloudKey"); x && x->as_bool()) assistant.cloud_api_key.clear();
+        if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
+        if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
         // Empty = preserve stored secret because status JSON masks secrets.
         if (auto* x = ast->get("geminiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_api_key = x->as_str();
-        // Locked to gemini-3.8-live regardless of stale client configs.
-        assistant.gemini_model = "gemini-3.8-live";
-        auto read_str_any = [&](std::initializer_list<const char*> keys, std::string& dst, bool non_empty_only = false) {
-            for (const char* k : keys) {
-                if (auto* x = ast->get(k); x && x->is_str()) {
-                    if (!non_empty_only || !x->as_str().empty()) dst = x->as_str();
-                    return;
-                }
-            }
-        };
-        read_str_any({"omnirouteUrl", "omniroute_url", "omni_base"}, assistant.omniroute_url);
-        read_str_any({"omnirouteApiKey", "omniroute_api_key", "omni_api_key"}, assistant.omniroute_api_key, true);
-        read_str_any({"omnirouteModel", "omniroute_model", "omni_model"}, assistant.omniroute_model);
-        read_str_any({"omniroutePrompt", "omniroute_prompt", "omni_prompt"}, assistant.omniroute_prompt);
-        read_str_any({"ttsHost", "tts_host"}, assistant.tts_host);
-        read_str_any({"ttsVoice", "tts_voice"}, assistant.tts_voice);
-        for (const char* k : {"omnirouteMaxTokens", "omniroute_max_tokens", "omni_max_tokens", "max_tokens"}) {
-            if (auto* x = ast->get(k); x && x->is_num()) {
-                assistant.omniroute_max_tokens = x->as_int();
-                break;
-            }
-        }
-        for (const char* k : {"ttsPort", "tts_port"}) {
-            if (auto* x = ast->get(k); x && x->is_num()) {
-                assistant.tts_port = x->as_int();
-                break;
-            }
-        }
+        if (auto* x = ast->get("geminiModel"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_model = x->as_str();
         if (auto* x = ast->get("geminiProxyHost"); x && x->is_str()) assistant.gemini_proxy_host = x->as_str();
         if (auto* x = ast->get("voiceName"); x && x->is_str()) assistant.voice_name = x->as_str();
         if (auto* x = ast->get("systemPrompt"); x && x->is_str()) assistant.system_prompt = x->as_str();
         if (auto* x = ast->get("wakeWordEnabled"); x && x->is_bool()) assistant.wake_word_enabled = x->as_bool();
+        if (auto* x = ast->get("kwsIdleGuard"); x && x->is_bool()) assistant.kws_idle_guard = x->as_bool();
         if (auto* x = ast->get("kwsKeywords"); x && x->is_str()) assistant.kws_keywords = x->as_str();
         if (auto* x = ast->get("kwsThreshold"); x && x->is_num()) assistant.kws_threshold = static_cast<float>(x->as_double());
         if (auto* x = ast->get("kwsScore"); x && x->is_num()) assistant.kws_score = static_cast<float>(x->as_double());
@@ -749,11 +890,31 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("googleSearch"); x && x->is_bool()) assistant.google_search = x->as_bool();
         if (auto* x = ast->get("agentMode"); x && x->is_bool()) assistant.agent_mode = x->as_bool();
         if (auto* x = ast->get("echoGuard"); x && x->is_bool()) assistant.echo_guard = x->as_bool();
+        // An explicit mode wins over the compatibility boolean in saved configs.
+        // Legacy "on" migrates to commands: never silently enable the risky full mode.
+        if (auto* x = ast->get("voiceBargeInMode"); x && x->is_str()) {
+            assistant.voice_barge_in_mode = x->as_str();
+        } else if (auto* legacy = ast->get("voiceBargeIn"); legacy && legacy->is_bool()) {
+            if (!legacy->as_bool()) assistant.voice_barge_in_mode = "off";
+            else if (!assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+        } else if (auto* legacy = ast->get("freeBargeIn"); legacy && legacy->is_bool()) {
+            // Legacy booleans never opt a saved configuration into full speech interruption.
+            if (!legacy->as_bool() && assistant.full_voice_barge_in()) assistant.voice_barge_in_mode = "commands";
+            else if (legacy->as_bool() && !assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+        }
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
+        if (auto* x = ast->get("speakerRecognition"); x && x->is_bool()) assistant.speaker_recognition = x->as_bool();
         if (auto* x = ast->get("preRollMs"); x && x->is_num()) assistant.pre_roll_ms = x->as_int();
         if (auto* x = ast->get("followUpSec"); x && x->is_num()) assistant.follow_up_sec = x->as_int();
         if (auto* x = ast->get("maxSessionSec"); x && x->is_num()) assistant.max_session_sec = x->as_int();
         if (auto* x = ast->get("vadSilenceMs"); x && x->is_num()) assistant.vad_silence_ms = x->as_int();
+        // Empty OpenAI values preserve the stored ones (secrets are masked in status JSON).
+        if (auto* x = ast->get("openaiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.openai_api_key = x->as_str();
+        if (auto* x = ast->get("openaiModel"); x && x->is_str() && !x->as_str().empty()) assistant.openai_model = x->as_str();
+        if (auto* x = ast->get("openaiVoice"); x && x->is_str() && !x->as_str().empty()) assistant.openai_voice = x->as_str();
+        if (auto* x = ast->get("openaiProxyHost"); x && x->is_str()) assistant.openai_proxy_host = x->as_str();
+        if (auto* x = ast->get("openaiTurnMode"); x && x->is_str() && !x->as_str().empty()) assistant.openai_turn_mode = x->as_str();
+        if (auto* x = ast->get("openaiTranscription"); x && x->is_bool()) assistant.openai_transcription = x->as_bool();
         if (auto* mn = ast->get("memoryNotes"); mn && mn->is_arr()) {
             assistant.memory_notes.clear();
             for (const auto& item : mn->arr_val) {
@@ -778,6 +939,8 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = mq->get("username"); x && x->is_str()) mqtt.username = x->as_str();
         if (auto* x = mq->get("password"); x && x->is_str() && !x->as_str().empty()) mqtt.password = x->as_str();
         if (auto* x = mq->get("baseTopic"); x && x->is_str()) mqtt.base_topic = x->as_str();
+        if (auto* x = mq->get("zigbeeMirror"); x && x->is_bool()) mqtt.zigbee_mirror = x->as_bool();
+        if (auto* x = mq->get("zigbeePairing"); x && x->is_bool()) mqtt.zigbee_pairing = x->as_bool();
         if (auto* x = mq->get("discovery"); x && x->is_bool()) mqtt.discovery = x->as_bool();
     }
 
@@ -791,12 +954,21 @@ void DaemonConfig::from_json(const json::Value& v) {
     if (auto* x = v.get("wifiAdbEnabled"); x && x->is_bool()) network.wifi_adb_enabled = x->as_bool();
     if (auto* x = v.get("wifiAdbPort"); x && x->is_num()) network.wifi_adb_port = x->as_int();
     if (auto* x = v.get("wifiPowerSaveOff"); x && x->is_bool()) network.wifi_power_save_off = x->as_bool();
+    if (auto* x = v.get("autoDns"); x && x->is_bool()) network.auto_dns = x->as_bool();
     if (auto* nw = v.get("network"); nw && nw->is_obj()) {
         if (auto* x = nw->get("wifiAdbEnabled"); x && x->is_bool()) network.wifi_adb_enabled = x->as_bool();
         if (auto* x = nw->get("wifiAdbPort"); x && x->is_num()) network.wifi_adb_port = x->as_int();
         if (auto* x = nw->get("wifiPowerSaveOff"); x && x->is_bool()) network.wifi_power_save_off = x->as_bool();
+        if (auto* x = nw->get("autoDns"); x && x->is_bool()) network.auto_dns = x->as_bool();
     }
 
+    if(auto* n=v.get("night");n&&n->is_obj()){
+        if(auto* x=n->get("enabled");x&&x->is_bool())night.enabled=x->as_bool();
+        if(auto* x=n->get("start");x&&x->is_num())night.start=x->as_int();
+        if(auto* x=n->get("end");x&&x->is_num())night.end=x->as_int();
+        if(auto* x=n->get("volume");x&&x->is_num())night.volume=x->as_int();
+        if(auto* x=n->get("light");x&&x->is_num())night.light=x->as_int();
+    }
     if (auto* al = v.get("alarms"); al && al->is_arr()) {
         alarms.clear();
         for (const auto& item : al->arr_val) {
@@ -810,7 +982,10 @@ void DaemonConfig::from_json(const json::Value& v) {
                 }
                 if (auto* x = item.get("label"); x && x->is_str()) a.label = x->as_str();
                 if (auto* x = item.get("enabled"); x && x->is_bool()) a.enabled = x->as_bool();
+                if(auto* x=item.get("morning");x&&x->is_bool())a.morning=x->as_bool();
                 if (auto* x = item.get("sound"); x && x->is_str()) a.sound = x->as_str();
+                if (auto* x = item.get("musicQuery"); x && x->is_str()) a.music_query = x->as_str();
+                else if (auto* x2 = item.get("music_query"); x2 && x2->is_str()) a.music_query = x2->as_str();
             }
             alarms.push_back(std::move(a));
         }
@@ -825,17 +1000,10 @@ void DaemonConfig::from_json(const json::Value& v) {
         }
     }
 
-    if (auto* nm = v.get("nightMode"); nm && nm->is_obj()) {
-        if (auto* x = nm->get("enabled"); x && x->is_bool()) night_mode.enabled = x->as_bool();
-        if (auto* x = nm->get("startTime"); x && x->is_str()) night_mode.start_time = x->as_str();
-        if (auto* x = nm->get("endTime"); x && x->is_str()) night_mode.end_time = x->as_str();
-        if (auto* x = nm->get("useLux"); x && x->is_bool()) night_mode.use_lux = x->as_bool();
-        if (auto* x = nm->get("luxThreshold"); x && x->is_num()) night_mode.lux_threshold = x->as_double();
-        if (auto* x = nm->get("disableRing"); x && x->is_bool()) night_mode.disable_ring = x->as_bool();
-        if (auto* x = nm->get("screenBrightness"); x && x->is_num()) night_mode.screen_brightness = x->as_int();
-        if (auto* x = nm->get("maxAssistantVolume"); x && x->is_num()) night_mode.max_assistant_volume = x->as_int();
-        if (auto* x = nm->get("sunriseMinutes"); x && x->is_num()) night_mode.sunrise_minutes = x->as_int();
-        if (auto* x = nm->get("alarmRampSec"); x && x->is_num()) night_mode.alarm_ramp_sec = x->as_int();
+    if (auto* zb = v.get("zigbee"); zb && zb->is_obj()) {
+        if (auto* x = zb->get("enabled"); x && x->is_bool()) zigbee.enabled = x->as_bool();
+        if (auto* x = zb->get("channel"); x && x->is_num()) zigbee.channel = x->as_int();
+        if (auto* x = zb->get("txPowerDbm"); x && x->is_num()) zigbee.tx_power_dbm = x->as_int();
     }
 
     sanitize_and_validate();
@@ -859,6 +1027,27 @@ bool DaemonConfig::load() {
         return false;
     }
     from_json(v);
+    saved_listeners.clear();
+    assistant.listener = "Общий";
+    if (auto* a = v.get("assistant"); a && a->get("listener")) {
+        const auto name = a->get("listener")->as_str();
+        if (!name.empty() && name.size() <= 64) assistant.listener = name;
+    }
+    if (auto* profiles = v.get("savedListeners"); profiles && profiles->is_obj()) {
+        for (const auto& [name, data] : profiles->obj_val) {
+            if (name.empty() || name.size()>64 || name==assistant.listener || !data.is_obj()) continue;
+            ListenerPreferences prefs;
+            if (auto* voice=data.get("voice")) prefs.voice=voice->as_str("Aoede");
+            if (auto* notes=data.get("notes"); notes && notes->is_arr()) {
+                for (const auto& n : notes->arr_val) {
+                    if (n.is_str() && n.as_str().size() <= 240) prefs.notes.push_back(n.as_str());
+                    if (prefs.notes.size()>=25) break;
+                }
+            }
+            saved_listeners[name]=std::move(prefs);
+            if (saved_listeners.size()>=5) break;
+        }
+    }
     LOGI("Config", "Loaded config from %s", path.c_str());
     return true;
 }
@@ -875,12 +1064,20 @@ bool DaemonConfig::save() const {
         LOGE("Config", "Failed to open %s for writing: %s", tmp.c_str(), strerror(errno));
         return false;
     }
-    std::string body = to_json().dump(2) + "\n";
+    auto persisted = to_json();
+    for (const auto& [name,prefs] : saved_listeners) {
+        auto& p = persisted["savedListeners"][name];
+        p["voice"] = json::Value::make_str(prefs.voice);
+        auto notes=json::Value::make_arr();
+        for (const auto& note : prefs.notes) notes.push(json::Value::make_str(note));
+        p["notes"] = std::move(notes);
+    }
+    std::string body = persisted.dump(2) + "\n";
     size_t written = fwrite(body.data(), 1, body.size(), fp);
     // Buffered write errors (e.g. ENOSPC) only surface at fflush/fclose; never rename a truncated file over the good config.
     bool ok = (written == body.size());
     if (fflush(fp) != 0) ok = false;
-    fsync(fileno(fp));
+    if (fsync(fileno(fp)) != 0) ok = false;
     if (fclose(fp) != 0) ok = false;
     if (!ok) {
         LOGE("Config", "Failed to write %s: %s", tmp.c_str(), strerror(errno));

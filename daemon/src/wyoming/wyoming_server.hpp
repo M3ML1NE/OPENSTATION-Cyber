@@ -5,8 +5,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -41,11 +44,24 @@ public:
     json::Value get_status_json() const;
 
 private:
+    struct ClientConn {
+        int fd = -1;
+        std::mutex send_mu;
+        std::atomic<bool> closed{false};
+        ~ClientConn();
+    };
+
     void accept_loop();
-    void handle_client(int cfd);
-    bool send_event(int fd, const std::string& type, const json::Value& data,
-                    const uint8_t* payload = nullptr, size_t payload_len = 0);
-    bool send_raw(int fd, const void* buf, size_t len);
+    void handle_client(const std::shared_ptr<ClientConn>& conn);
+    static void shutdown_conn(const std::shared_ptr<ClientConn>& conn);
+    static bool send_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
+                           const json::Value& data, const uint8_t* payload = nullptr,
+                           size_t payload_len = 0);
+    static bool send_raw(int fd, const void* buf, size_t len);
+    void enqueue_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
+                       const json::Value& data, const uint8_t* payload = nullptr,
+                       size_t payload_len = 0);
+    void tx_loop();
 
     WyomingConfig cfg_;
     mutable std::mutex cfg_mu_;
@@ -54,7 +70,7 @@ private:
     StateCallback state_cb_;
 
     int listen_fd_ = -1;
-    int client_fd_ = -1;
+    std::shared_ptr<ClientConn> client_conn_;
     mutable std::mutex client_mu_;
 
     std::atomic<bool> running_{false};
@@ -64,12 +80,22 @@ private:
     std::string peer_addr_;
     std::string last_stt_text_;
 
+    std::chrono::steady_clock::time_point stream_started_tp_{};
     std::chrono::steady_clock::time_point stream_until_{};
     std::chrono::steady_clock::time_point last_voice_tp_{};
     bool audio_start_sent_ = false;
     int tts_rate_ = 22050;
     int tts_channels_ = 1;
 
+    struct QueuedFrame {
+        std::shared_ptr<ClientConn> conn;
+        std::vector<uint8_t> bytes;
+        bool droppable = false;
+    };
+    std::mutex tx_mu_;
+    std::condition_variable tx_cv_;
+    std::deque<QueuedFrame> tx_q_;
+    std::thread tx_thread_;
     std::thread accept_thread_;
 };
 

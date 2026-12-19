@@ -36,6 +36,8 @@ class YandexMusicApi(private val context: Context) {
         private const val DOWNLOAD_INFO_SALT = "XGRlBW9FXlekgbPrRHuSiA"
         private const val VIBE_FROM = "web-home-rup_main-radio-personal"
         const val OAUTH_CLIENT_ID = "97fe03033fa34407ac9bcf91d5afed5b"
+        const val OAUTH_DEVICE_CLIENT_ID = "23cabbbdc6cd418abb4b39c32c41195d"
+        const val OAUTH_DEVICE_CLIENT_SECRET = "53bc75238f0c4d08a118e51fe9203300"
         const val OAUTH_REDIRECT_PREFIX = "music-application://desktop/oauth"
         const val OAUTH_AUTHORIZE_URL =
             "https://oauth.yandex.ru/authorize?response_type=token&display=popup" +
@@ -65,7 +67,13 @@ class YandexMusicApi(private val context: Context) {
             return QUALITY_NORMAL
         }
 
-        private val coverCache = object : LruCache<String, Bitmap>(32) {}
+        private val coverCache = object : LruCache<String, Bitmap>(8 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+
+        fun clearCoverCache() {
+            coverCache.evictAll()
+        }
 
         fun normalizeOAuthToken(raw: String?): String {
             var s = (raw ?: "").trim().trim('"', '\'')
@@ -80,6 +88,127 @@ class YandexMusicApi(private val context: Context) {
                 s = s.substring(7).trim()
             }
             return s
+        }
+
+        private fun extractFlatJsonString(raw: String, key: String): String {
+            val pat = Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+            val m = pat.find(raw) ?: return ""
+            return m.groupValues[1]
+                .replace("\\/", "/")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+                .trim()
+        }
+
+        private fun extractFlatJsonInt(raw: String, key: String, def: Int): Int {
+            val pat = Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*(-?\\d+)")
+            return pat.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: def
+        }
+
+        internal fun parseDeviceCodeJson(raw: String): DeviceCodeSession? {
+            if (raw.isBlank() || !raw.trimStart().startsWith("{")) return null
+            val dev = extractFlatJsonString(raw, "device_code")
+            val user = extractFlatJsonString(raw, "user_code")
+            val url = extractFlatJsonString(raw, "verification_url").ifEmpty { "https://ya.ru/device" }
+            if (dev.isEmpty() || user.isEmpty()) return null
+            val interval = extractFlatJsonInt(raw, "interval", 5).coerceIn(2, 30)
+            val expires = extractFlatJsonInt(raw, "expires_in", 300).coerceIn(30, 1800)
+            return DeviceCodeSession(dev, user, url, interval, expires)
+        }
+
+        internal fun classifyDeviceTokenResponse(httpCode: Int, rawBody: String): DevicePollResult {
+            val tok = normalizeOAuthToken(extractFlatJsonString(rawBody, "access_token"))
+            if (httpCode in 200..299 && tok.isNotEmpty()) {
+                return DevicePollResult.Authorized(tok)
+            }
+            val err = extractFlatJsonString(rawBody, "error").lowercase(Locale.US)
+            val desc = extractFlatJsonString(rawBody, "error_description")
+            return when (err) {
+                "authorization_pending" -> DevicePollResult.Pending
+                "slow_down" -> DevicePollResult.SlowDown
+                "expired_token" -> DevicePollResult.Expired("Срок действия кода истёк")
+                "access_denied" -> DevicePollResult.Error("Вход отклонён пользователем")
+                "invalid_request", "invalid_client" -> DevicePollResult.Error(desc.ifEmpty { "Ошибка OAuth ($err)" })
+                else -> {
+                    if (httpCode in 200..299) DevicePollResult.Pending
+                    else DevicePollResult.Error(desc.ifEmpty { "HTTP $httpCode${if (err.isNotEmpty()) " ($err)" else ""}" })
+                }
+            }
+        }
+    }
+
+    data class DeviceCodeSession(
+        val deviceCode: String,
+        val userCode: String,
+        val verificationUrl: String,
+        val intervalSec: Int,
+        val expiresInSec: Int
+    )
+
+    sealed class DevicePollResult {
+        object Pending : DevicePollResult()
+        object SlowDown : DevicePollResult()
+        data class Expired(val message: String) : DevicePollResult()
+        data class Error(val message: String) : DevicePollResult()
+        data class Authorized(val accessToken: String) : DevicePollResult()
+    }
+
+    fun requestDeviceCode(): Result<DeviceCodeSession> {
+        return try {
+            val body = "client_id=" + URLEncoder.encode(OAUTH_DEVICE_CLIENT_ID, "UTF-8") +
+                "&scope=" + URLEncoder.encode("music:content music:read music:write", "UTF-8")
+            val conn = (URL("https://oauth.yandex.ru/device/code").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 12_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code < 400) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val parsed = parseDeviceCodeJson(raw)
+                if (code in 200..299 && parsed != null) {
+                    Result.success(parsed)
+                } else {
+                    Result.failure(IOException("HTTP $code: $raw"))
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun pollDeviceToken(deviceCode: String): DevicePollResult {
+        return try {
+            val body = "grant_type=device_code" +
+                "&code=" + URLEncoder.encode(deviceCode, "UTF-8") +
+                "&client_id=" + URLEncoder.encode(OAUTH_DEVICE_CLIENT_ID, "UTF-8") +
+                "&client_secret=" + URLEncoder.encode(OAUTH_DEVICE_CLIENT_SECRET, "UTF-8")
+            val conn = (URL("https://oauth.yandex.ru/token").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code < 400) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                classifyDeviceTokenResponse(code, raw)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (t: Throwable) {
+            DevicePollResult.Error(t.message ?: "Ошибка сети")
         }
     }
 
@@ -101,10 +230,12 @@ class YandexMusicApi(private val context: Context) {
             return
         }
 
-        // Scan Chromium LevelDB once if user had previously signed into the old WebView UI
-        try {
-            val ldbDir = File(context.applicationInfo.dataDir, "app_webview/Local Storage/leveldb")
-            if (ldbDir.isDirectory) {
+        // Scan Chromium LevelDB off the main thread once if user had previously signed into the old WebView UI
+        val ldbDir = File(context.applicationInfo.dataDir, "app_webview/Local Storage/leveldb")
+        if (!ldbDir.isDirectory) return
+        Thread({
+            try {
+                if (getToken().isNotEmpty()) return@Thread
                 val files = ldbDir.listFiles { _, name -> name.endsWith(".log") || name.endsWith(".ldb") }
                 val tokRegex = Regex("""y0_[A-Za-z0-9_-]{18,}""")
                 if (files != null) {
@@ -119,15 +250,15 @@ class YandexMusicApi(private val context: Context) {
                             if (m != null) {
                                 saveToken(m.value)
                                 Log.i(TAG, "Imported OAuth token from Chromium LevelDB")
-                                return
+                                return@Thread
                             }
                         }
                     }
                 }
+            } catch (t: Throwable) {
+                Log.w(TAG, "LevelDB OAuth scan skipped: ${t.message}")
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "LevelDB OAuth scan skipped: ${t.message}")
-        }
+        }, "ym-legacy-token-scan").apply { isDaemon = true }.start()
     }
 
     fun getToken(): String = normalizeOAuthToken(prefs.getString(KEY_OAUTH_TOKEN, ""))
@@ -403,23 +534,261 @@ class YandexMusicApi(private val context: Context) {
         }
     }
 
-    fun searchTracks(query: String, limit: Int = 30): List<YmTrack> {
-        val cleanQ = query.trim()
-        if (cleanQ.isEmpty()) return emptyList()
+    private fun fetchAlbumTracks(albumId: String, addTrack: (JSONObject?) -> Unit) {
+        if (albumId.isBlank()) return
+        try {
+            val r = request("/albums/$albumId/with-tracks", "GET")
+            if (r.code !in 200..299) return
+            val obj = unwrapObject(r.body) ?: return
+            val volumes = obj.optJSONArray("volumes") ?: return
+            for (v in 0 until volumes.length()) {
+                val disc = volumes.optJSONArray(v) ?: continue
+                for (t in 0 until disc.length()) {
+                    addTrack(disc.optJSONObject(t))
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "fetchAlbumTracks($albumId) failed: ${t.message}")
+        }
+    }
+
+    private fun fetchPlaylistTracks(uid: String, kind: String, addTrack: (JSONObject?) -> Unit) {
+        if (uid.isBlank() || kind.isBlank()) return
+        try {
+            val r = request("/users/$uid/playlists/$kind", "GET")
+            if (r.code !in 200..299) return
+            val obj = unwrapObject(r.body) ?: return
+            val arr = obj.optJSONArray("tracks") ?: return
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                addTrack(item.optJSONObject("track") ?: item)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "fetchPlaylistTracks($uid/$kind) failed: ${t.message}")
+        }
+    }
+
+    private fun fetchArtistTracks(artistId: String, limit: Int, addTrack: (JSONObject?) -> Unit) {
+        if (artistId.isBlank()) return
+        try {
+            val r = request("/artists/$artistId/tracks?page=0&pageSize=$limit", "GET")
+            if (r.code !in 200..299) return
+            val obj = unwrapObject(r.body) ?: return
+            val arr = obj.optJSONArray("tracks") ?: return
+            for (i in 0 until arr.length()) {
+                addTrack(arr.optJSONObject(i))
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "fetchArtistTracks($artistId) failed: ${t.message}")
+        }
+    }
+
+    /** Select one children's collection; never append unrelated tracks from mixed search. */
+    fun kidsPlaylist(): Pair<String, List<YmTrack>> {
+        val query = URLEncoder.encode("детская музыка", "UTF-8")
+        val response = request("/search?text=$query&type=playlist&page=0&pageSize=20", "GET")
+        if (response.code == 401 || response.code == 403)
+            throw AuthException(response.code, "Требуется вход в Яндекс Музыку")
+        if (response.code !in 200..299) throw Exception("Яндекс Музыка ответила HTTP " + response.code)
+        val results = unwrapObject(response.body)?.optJSONObject("playlists")?.optJSONArray("results")
+            ?: throw Exception("Яндекс Музыка не вернула детские подборки")
+        val candidates = (0 until results.length()).mapNotNull { i ->
+            val playlist = results.optJSONObject(i) ?: return@mapNotNull null
+            val owner = playlist.optJSONObject("owner")
+            val uid = owner?.optLong("uid", 0L)?.takeIf { it > 0 } ?: playlist.optLong("uid", 0L)
+            val kind = playlist.optLong("kind", 0L)
+            if (uid <= 0 || kind <= 0 || playlist.optBoolean("explicit")) return@mapNotNull null
+            val title = playlist.optString("title").trim()
+            val score = YandexMusicSearchPolicy.kidsPlaylistScore(title, owner?.optString("login") == "yamusic")
+            if (score == 0) null else score to YmPlaylistInfo(uid.toString(), kind.toString(), title, 0)
+        }.sortedByDescending { it.first }
+        for ((_, playlist) in candidates.take(2)) {
+            val tracks = linkedMapOf<String, YmTrack>()
+            fetchPlaylistTracks(playlist.uid, playlist.kind) { item ->
+                if (item == null || item.optBoolean("explicit") ||
+                    item.optString("contentWarning").equals("explicit", ignoreCase = true)) return@fetchPlaylistTracks
+                val track = YmTrack.fromApiJson(item) ?: return@fetchPlaylistTracks
+                if (track.available) tracks.putIfAbsent(track.id, track)
+            }
+            if (tracks.isNotEmpty()) return playlist.title to tracks.values.toList()
+        }
+        throw Exception("Не удалось загрузить детскую подборку Яндекс Музыки")
+    }
+
+    fun searchTracks(
+        query: String,
+        limit: Int = 30,
+        trackTitle: String = "",
+        artist: String = ""
+    ): List<YmTrack> {
+        val rawQ = YandexMusicSearchPolicy.buildStructuredQuery(query, trackTitle, artist)
+        if (rawQ.isEmpty()) return emptyList()
+        val lowRaw = rawQ.lowercase()
+        val wantsAlbum = lowRaw.contains("альбом") || lowRaw.contains("album")
+        val wantsPlaylist = lowRaw.contains("плейлист") || lowRaw.contains("playlist") || lowRaw.contains("подборк")
+        // "включи подкаст Куджи": play the podcast itself (newest episode first), not songs about it.
+        // Whole words only: "выпускной" is a song, not an episode.
+        val wantsPodcast = lowRaw.split(Regex("""[^\p{L}\p{N}]+""")).any {
+            it.startsWith("подкаст") || it.startsWith("podcast") || it == "выпуск" || it == "выпуска" || it == "эпизод"
+        }
+        val wantsMyPlaylist = Regex("""\b(мой|моего|мою|мои|моих|свой|своего|свои)\s+плейлист""").containsMatchIn(lowRaw)
+        val explicitTrackHint = trackTitle.isNotBlank() ||
+            Regex("""\b(трек|песню|песня|песни|композицию|композиция|сингл)\b""").containsMatchIn(lowRaw)
+
+        val noiseWords = setOf(
+            "включи", "поставь", "запусти", "найди", "сыграй", "играй", "слушать",
+            "трек", "песню", "песня", "песни", "композицию", "композиция", "музыку", "музыка",
+            "альбом", "album", "плейлист", "playlist", "подборку", "подборка", "группу", "группы", "исполнителя",
+            "подкаст", "подкаста", "подкасты", "podcast", "выпуск", "выпуска", "эпизод"
+        )
+        val myPlaylistNoise = setOf("мой", "моего", "мою", "мои", "моих", "свой", "своего", "свои",
+            "плейлиста", "плейлисты", "плейлистов")
+        val podcastNoise = setOf("последний", "последнего", "свежий", "свежего", "новый", "нового")
+        val cleanedTokens = rawQ
+            .replace(Regex("""[«»"'.,!?()\[\]]"""), " ")
+            .split(Regex("""\s+"""))
+            .filter {
+                it.isNotBlank() && it.lowercase() !in noiseWords &&
+                    !(wantsPodcast && it.lowercase() in podcastNoise) &&
+                    !(wantsMyPlaylist && it.lowercase() in myPlaylistNoise)
+            }
+
+        val cleanQ = if (cleanedTokens.isNotEmpty()) cleanedTokens.joinToString(" ") else rawQ
         val encQ = URLEncoder.encode(cleanQ, "UTF-8")
 
         val out = ArrayList<YmTrack>()
+        val candidates = ArrayList<RankedTrackCandidate>()
+        val bestTracks = ArrayList<YmTrack>()
         val seenIds = HashSet<String>()
 
-        fun addTrack(tObj: JSONObject?) {
-            val tr = YmTrack.fromApiJson(tObj ?: return) ?: return
+        fun addTrack(tObj: JSONObject?, isBestTrack: Boolean = false, isUgc: Boolean = false) {
+            if (tObj == null) return
+            val tr = YmTrack.fromApiJson(tObj) ?: return
             if (!tr.available || tr.title.equals("Промокод Upgrade", ignoreCase = true)) return
-            if (seenIds.add(tr.id)) out.add(tr)
+            val likesCount = tObj.optInt("likesCount", 0)
+            if (isBestTrack && bestTracks.none { it.id == tr.id }) bestTracks.add(tr)
+            if (seenIds.add(tr.id)) {
+                out.add(tr)
+                candidates.add(
+                    RankedTrackCandidate(
+                        track = tr,
+                        isBestTrack = isBestTrack,
+                        isUgc = isUgc,
+                        likesCount = likesCount,
+                        originalIndex = candidates.size
+                    )
+                )
+            }
         }
 
-        // Primary: instant mixed search (desktop 5.86.0 endpoint)
+        fun extractId(obj: JSONObject?): String {
+            if (obj == null) return ""
+            val s = obj.optString("id", "")
+            if (s.isNotBlank()) return s
+            val l = obj.optLong("id", 0L)
+            return if (l > 0L) l.toString() else ""
+        }
+
+        var firstAlbumId = ""
+        var firstPlaylistUid = ""
+        var firstPlaylistKind = ""
+        var firstArtistId = ""
+        var firstArtistName = ""
+        var bestEntityType = ""
+        var firstPodcastId = ""
+
+        fun inspectItem(rawItem: JSONObject, isBest: Boolean) {
+            val rawTyp = rawItem.optString("type", "")
+            val container = if (rawTyp.startsWith("best_result_")) {
+                rawItem.optJSONObject(rawTyp) ?: rawItem
+            } else {
+                rawItem
+            }
+            val typ = rawTyp.removePrefix("best_result_")
+            if (isBest && bestEntityType.isEmpty() && typ.isNotEmpty() && typ != "wave") {
+                bestEntityType = typ
+            }
+            when (typ) {
+                "track" -> addTrack(container.optJSONObject("track") ?: container, isBestTrack = isBest, isUgc = false)
+                "ugc_track" -> addTrack(container.optJSONObject("track") ?: container, isBestTrack = isBest, isUgc = true)
+                "album" -> {
+                    val aObj = container.optJSONObject("album") ?: container
+                    val id = extractId(aObj)
+                    if (id.isNotEmpty() && (isBest || firstAlbumId.isEmpty())) firstAlbumId = id
+                }
+                "playlist" -> {
+                    val pObj = container.optJSONObject("playlist") ?: container
+                    val owner = pObj.optJSONObject("owner")
+                    val uid = owner?.optString("uid", "")?.ifBlank {
+                        owner.optLong("uid", 0L).let { if (it > 0L) it.toString() else "" }
+                    } ?: pObj.optString("uid", "")
+                    val kind = pObj.optString("kind", "").ifBlank {
+                        pObj.optLong("kind", 0L).let { if (it > 0L) it.toString() else "" }
+                    }
+                    if (uid.isNotEmpty() && kind.isNotEmpty() && (isBest || firstPlaylistUid.isEmpty())) {
+                        firstPlaylistUid = uid
+                        firstPlaylistKind = kind
+                    }
+                }
+                "podcast" -> {
+                    val aObj = container.optJSONObject("album") ?: container.optJSONObject("podcast") ?: container
+                    val id = extractId(aObj)
+                    if (id.isNotEmpty() && (isBest || firstPodcastId.isEmpty())) firstPodcastId = id
+                }
+                "podcast_episode" -> addTrack(container.optJSONObject("track") ?: container, isBestTrack = isBest)
+                "artist" -> {
+                    val arObj = container.optJSONObject("artist") ?: container
+                    val id = extractId(arObj)
+                    val name = arObj.optString("name", "").trim()
+                    if (id.isNotEmpty() && (isBest || firstArtistId.isEmpty())) {
+                        firstArtistId = id
+                        if (name.isNotEmpty()) firstArtistName = name
+                    }
+                }
+                else -> {
+                    if (container.has("track")) addTrack(container.optJSONObject("track"), isBestTrack = isBest)
+                }
+            }
+        }
+
+        // "Мой плейлист X": the account's own playlist whose title best matches the rest of the query.
+        if (wantsMyPlaylist && hasToken()) {
+            try {
+                var acct = getCachedAccount()
+                if (!acct.loggedIn) acct = refreshAccount()
+                val mine = getUserPlaylists(acct.uid)
+                val q = cleanedTokens.joinToString(" ").lowercase().trim()
+                val pick = when {
+                    mine.isEmpty() -> null
+                    q.isEmpty() -> mine.first()
+                    else -> mine.maxByOrNull { pl ->
+                        val t = pl.title.lowercase()
+                        when {
+                            t == q -> 1000
+                            t.contains(q) || q.contains(t) -> 500 + minOf(t.length, q.length)
+                            else -> q.split(" ").count { it.length >= 2 && t.contains(it) } * 10
+                        }
+                    }?.takeIf { pl ->
+                        val t = pl.title.lowercase()
+                        t == q || t.contains(q) || q.contains(t) || q.split(" ").any { it.length >= 2 && t.contains(it) }
+                    }
+                }
+                if (pick != null) {
+                    val tracks = getPlaylistTracks(pick.uid, pick.kind)
+                    if (tracks.isNotEmpty()) return tracks
+                }
+            } catch (ae: AuthException) {
+                throw ae
+            } catch (t: Throwable) {
+                Log.w(TAG, "my playlist lookup failed: ${t.message}")
+            }
+        }
+
+        // Primary: instant mixed search across tracks, albums, playlists and artists
+        // (podcasts and their episodes when the request asks for a podcast)
         try {
-            val url = "/search/instant/mixed?text=$encQ&type=track,ugc_track&filter=track" +
+            val types = if (wantsPodcast) "podcast,podcast_episode" else "track,ugc_track,album,playlist,artist"
+            val url = "/search/instant/mixed?text=$encQ&type=$types" +
                 "&withLikesCount=true&page=0&pageSize=$limit&withBestResults=true"
             val r = request(url, "GET")
             if (r.code in 200..299) {
@@ -428,21 +797,13 @@ class YandexMusicApi(private val context: Context) {
                     val best = obj.optJSONArray("bestResults")
                     if (best != null) {
                         for (i in 0 until best.length()) {
-                            val item = best.optJSONObject(i) ?: continue
-                            val typ = item.optString("type", "")
-                            if (typ == "track" || typ == "ugc_track") {
-                                addTrack(item.optJSONObject("track") ?: item)
-                            }
+                            best.optJSONObject(i)?.let { inspectItem(it, isBest = true) }
                         }
                     }
                     val res = obj.optJSONArray("results")
                     if (res != null) {
                         for (i in 0 until res.length()) {
-                            val item = res.optJSONObject(i) ?: continue
-                            val typ = item.optString("type", "")
-                            if (typ == "track" || typ == "ugc_track" || item.has("track")) {
-                                addTrack(item.optJSONObject("track") ?: item)
-                            }
+                            res.optJSONObject(i)?.let { inspectItem(it, isBest = false) }
                         }
                     }
                 }
@@ -451,24 +812,154 @@ class YandexMusicApi(private val context: Context) {
             Log.w(TAG, "search/instant/mixed failed: ${t.message}")
         }
 
-        // Fallback: classic /search?type=track
+        if (bestTracks.isNotEmpty()) {
+            val merged = ArrayList<YmTrack>(out.size)
+            val mergedIds = HashSet<String>()
+            for (tr in bestTracks) if (mergedIds.add(tr.id)) merged.add(tr)
+            for (tr in out) if (mergedIds.add(tr.id)) merged.add(tr)
+            out.clear()
+            out.addAll(merged)
+            seenIds.clear()
+            seenIds.addAll(mergedIds)
+        }
+
+        val normCleanQ = cleanQ.lowercase().replace(Regex("""\s+"""), " ").trim()
+        val normArtistName = firstArtistName.lowercase().replace(Regex("""\s+"""), " ").trim()
+        val isPureArtistQuery = !explicitTrackHint &&
+            normArtistName.isNotEmpty() &&
+            (normCleanQ == normArtistName || normArtistName.contains(normCleanQ) ||
+                (normCleanQ.contains(normArtistName) && normCleanQ.length <= normArtistName.length + 4))
+
+        // A podcast: its episodes, newest first (pubDate is ISO-8601, so it sorts as text).
+        if (wantsPodcast) {
+            if (firstPodcastId.isNotEmpty()) {
+                val episodes = ArrayList<Pair<YmTrack, String>>()
+                val epSeen = HashSet<String>()
+                fetchAlbumTracks(firstPodcastId) { tObj ->
+                    val raw = tObj ?: return@fetchAlbumTracks
+                    val tr = YmTrack.fromApiJson(raw) ?: return@fetchAlbumTracks
+                    if (tr.available && epSeen.add(tr.id)) episodes.add(tr to raw.optString("pubDate", ""))
+                }
+                if (episodes.isNotEmpty()) {
+                    val sorted = if (episodes.any { it.second.isNotEmpty() }) {
+                        episodes.sortedByDescending { it.second }
+                    } else {
+                        episodes
+                    }
+                    return sorted.map { it.first }
+                }
+            }
+            // Matching episodes from the search; with none, the classic /search fallback below runs.
+            if (out.isNotEmpty()) return out
+        }
+
+        // Expand best album / playlist / artist only when explicitly requested (or as fallback when no tracks matched)
+        val allowBestCollectionOverride = wantsAlbum || wantsPlaylist || out.isEmpty()
+        if ((wantsAlbum || (allowBestCollectionOverride && bestEntityType == "album")) && firstAlbumId.isNotEmpty() && !explicitTrackHint) {
+            val albumTracks = ArrayList<YmTrack>()
+            val albumSeen = HashSet<String>()
+            fetchAlbumTracks(firstAlbumId) { tObj ->
+                val tr = YmTrack.fromApiJson(tObj ?: return@fetchAlbumTracks) ?: return@fetchAlbumTracks
+                if (tr.available && albumSeen.add(tr.id)) albumTracks.add(tr)
+            }
+            if (albumTracks.isNotEmpty()) {
+                val merged = ArrayList<YmTrack>(albumTracks.size + out.size)
+                val mergedIds = HashSet<String>()
+                for (tr in albumTracks) if (mergedIds.add(tr.id)) merged.add(tr)
+                for (tr in out) if (mergedIds.add(tr.id)) merged.add(tr)
+                out.clear()
+                out.addAll(merged)
+                seenIds.clear()
+                seenIds.addAll(mergedIds)
+            }
+        } else if ((wantsPlaylist || (allowBestCollectionOverride && bestEntityType == "playlist")) && firstPlaylistUid.isNotEmpty() && !explicitTrackHint) {
+            val plTracks = ArrayList<YmTrack>()
+            val plSeen = HashSet<String>()
+            fetchPlaylistTracks(firstPlaylistUid, firstPlaylistKind) { tObj ->
+                val tr = YmTrack.fromApiJson(tObj ?: return@fetchPlaylistTracks) ?: return@fetchPlaylistTracks
+                if (tr.available && plSeen.add(tr.id)) plTracks.add(tr)
+            }
+            if (plTracks.isNotEmpty()) {
+                val merged = ArrayList<YmTrack>(plTracks.size + out.size)
+                val mergedIds = HashSet<String>()
+                for (tr in plTracks) if (mergedIds.add(tr.id)) merged.add(tr)
+                for (tr in out) if (mergedIds.add(tr.id)) merged.add(tr)
+                out.clear()
+                out.addAll(merged)
+                seenIds.clear()
+                seenIds.addAll(mergedIds)
+            }
+        } else if (firstArtistId.isNotEmpty() && !wantsAlbum && !wantsPlaylist &&
+            (isPureArtistQuery || (bestEntityType == "artist" && out.isEmpty()))
+        ) {
+            val artistTracks = ArrayList<YmTrack>()
+            val artistSeen = HashSet<String>()
+            fetchArtistTracks(firstArtistId, limit) { tObj ->
+                val tr = YmTrack.fromApiJson(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
+                if (tr.available && artistSeen.add(tr.id)) artistTracks.add(tr)
+            }
+            val sameArtistFromSearch = if (normArtistName.isNotEmpty()) {
+                out.filter { it.artists.lowercase().contains(normArtistName) }
+            } else {
+                emptyList()
+            }
+            if (artistTracks.isNotEmpty() || sameArtistFromSearch.isNotEmpty()) {
+                val merged = ArrayList<YmTrack>(artistTracks.size + sameArtistFromSearch.size)
+                val mergedIds = HashSet<String>()
+                for (tr in artistTracks) if (mergedIds.add(tr.id)) merged.add(tr)
+                for (tr in sameArtistFromSearch) if (mergedIds.add(tr.id)) merged.add(tr)
+                out.clear()
+                out.addAll(merged)
+                seenIds.clear()
+                seenIds.addAll(mergedIds)
+            }
+        }
+
+        // Fallback: classic /search?type=all if still empty
         if (out.isEmpty()) {
             try {
-                val url = "/search?text=$encQ&type=track&page=0&pageSize=$limit"
+                val url = "/search?text=$encQ&type=all&page=0&pageSize=$limit"
                 val r = request(url, "GET")
                 if (r.code in 200..299) {
                     val obj = unwrapObject(r.body)
-                    val tracksObj = obj?.optJSONObject("tracks")
-                    val results = tracksObj?.optJSONArray("results")
-                    if (results != null) {
-                        for (i in 0 until results.length()) {
-                            addTrack(results.optJSONObject(i))
+                    val albums = obj?.optJSONObject("albums")?.optJSONArray("results")
+                    val playlists = obj?.optJSONObject("playlists")?.optJSONArray("results")
+                    val tracks = obj?.optJSONObject("tracks")?.optJSONArray("results")
+
+                    if (wantsAlbum && albums != null && albums.length() > 0) {
+                        val aId = extractId(albums.optJSONObject(0))
+                        fetchAlbumTracks(aId) { addTrack(it) }
+                    } else if (wantsPlaylist && playlists != null && playlists.length() > 0) {
+                        val pObj = playlists.optJSONObject(0)
+                        val uid = pObj?.optJSONObject("owner")?.optString("uid", "") ?: ""
+                        val kind = pObj?.optString("kind", "") ?: ""
+                        fetchPlaylistTracks(uid, kind) { addTrack(it) }
+                    }
+                    if (tracks != null) {
+                        for (i in 0 until tracks.length()) {
+                            addTrack(tracks.optJSONObject(i))
                         }
                     }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "classic /search failed: ${t.message}")
             }
+        }
+
+        if (!wantsAlbum && !wantsPlaylist && !isPureArtistQuery && out.size > 1) {
+            val byId = candidates.associateBy { it.track.id }
+            val toRank = out.mapIndexed { idx, tr ->
+                byId[tr.id]?.copy(originalIndex = idx)
+                    ?: RankedTrackCandidate(track = tr, originalIndex = idx)
+            }
+            val ranked = YandexMusicSearchPolicy.rankCandidates(
+                toRank,
+                rawQuery = cleanQ,
+                hintTitle = trackTitle,
+                hintArtist = artist
+            )
+            out.clear()
+            out.addAll(ranked)
         }
 
         return out
@@ -493,6 +984,43 @@ class YandexMusicApi(private val context: Context) {
     }
 
     data class LikedCollection(val tracks: List<YmTrack>, val total: Int?)
+
+    data class YmPlaylistInfo(val uid: String, val kind: String, val title: String, val trackCount: Int)
+
+    /** The account's own playlists (newest first, as the service returns them). */
+    fun getUserPlaylists(uid: String): List<YmPlaylistInfo> {
+        if (uid.isBlank() || !hasToken()) return emptyList()
+        val r = request("/users/$uid/playlists/list", "GET")
+        if (r.code == 401 || r.code == 403) throw AuthException(r.code, "Требуется вход в Яндекс Музыку")
+        if (r.code !in 200..299) throw Exception("Яндекс Музыка ответила HTTP ${r.code}")
+        val arr = unwrapArray(r.body) ?: return emptyList()
+        val out = ArrayList<YmPlaylistInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            val owner = p.optJSONObject("owner")
+            val pUid = owner?.optString("uid", "")?.ifBlank {
+                owner.optLong("uid", 0L).let { if (it > 0L) it.toString() else "" }
+            }?.ifBlank { uid } ?: uid
+            val kind = p.optString("kind", "").ifBlank {
+                p.optLong("kind", 0L).let { if (it > 0L) it.toString() else "" }
+            }
+            val title = p.optString("title", "").trim()
+            if (kind.isNotEmpty() && title.isNotEmpty()) {
+                out.add(YmPlaylistInfo(pUid, kind, title, p.optInt("trackCount", 0)))
+            }
+        }
+        return out
+    }
+
+    fun getPlaylistTracks(uid: String, kind: String): List<YmTrack> {
+        val out = ArrayList<YmTrack>()
+        val seen = HashSet<String>()
+        fetchPlaylistTracks(uid, kind) { tObj ->
+            val tr = YmTrack.fromApiJson(tObj ?: return@fetchPlaylistTracks) ?: return@fetchPlaylistTracks
+            if (tr.available && seen.add(tr.id)) out.add(tr)
+        }
+        return out
+    }
 
     fun getLikedCollection(uid: String): LikedCollection {
         if (uid.isBlank() || !hasToken()) return LikedCollection(emptyList(), null)
@@ -789,15 +1317,27 @@ class YandexMusicApi(private val context: Context) {
             norm.replace("%%", "${sizePx}x${sizePx}")
         }
         if (full.isBlank() || !full.contains("/")) return null
-        coverCache.get(full)?.let { return it }
+        coverCache.get(full)?.takeIf { !it.isRecycled }?.let { return it }
         return try {
             val conn = (URL(full).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000
                 readTimeout = 8_000
                 setRequestProperty("User-Agent", "Mozilla/5.0")
             }
+            val maxDim = sizePx.coerceIn(128, 512)
             val bmp = try {
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                val rawBytes = conn.inputStream.use { it.readBytes() }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= maxDim && bounds.outHeight / (sample * 2) >= maxDim) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
             } finally {
                 conn.disconnect()
             }

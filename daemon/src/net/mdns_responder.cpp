@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -64,15 +65,21 @@ void append_txt_str(std::vector<uint8_t>& rdata, const std::string& kv) {
 }
 
 std::string sanitize_label(const std::string& s) {
+    // DNS host label: [a-z0-9-], no leading/trailing or doubled '-', at most 63 bytes.
+    // A Russian name ("Моя станция") used to collapse to "-", which is not a valid host
+    // and matched nearly every query.
     std::string out;
     for (char c : s) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-') {
+        if (std::isalnum(static_cast<unsigned char>(c))) {
             out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        } else if (c == ' ' || c == '_') {
+        } else if ((c == '-' || c == ' ' || c == '_') && !out.empty() && out.back() != '-') {
             out.push_back('-');
         }
     }
-    return out.empty() ? "station-max" : out;
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    if (out.size() > 63) out.resize(63);
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return (out.size() < 2) ? "station-max" : out;
 }
 
 } // namespace
@@ -226,11 +233,13 @@ void MdnsResponder::ensure_multicast_membership(const std::string& ip_str) {
     setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ina, sizeof(ina));
 
+    std::string host_copy;
     {
         std::lock_guard<std::mutex> lk(mu_);
         joined_ip_ = ip_str;
+        host_copy = hostname_;
     }
-    LOGI("mDNS", "Multicast bound to IPv4 %s (%s.local)", ip_str.c_str(), hostname_.c_str());
+    LOGI("mDNS", "Multicast bound to IPv4 %s (%s.local)", ip_str.c_str(), host_copy.c_str());
 }
 
 void MdnsResponder::send_adb_goodbye() {
@@ -408,6 +417,7 @@ void MdnsResponder::send_announcement(uint32_t ttl_sec) {
 void MdnsResponder::worker_loop() {
     send_announcement(120);
     int ticks = 0;
+    auto last_reply = std::chrono::steady_clock::time_point{};
     uint8_t rx[1500];
     int fd = -1;
     {
@@ -439,17 +449,28 @@ void MdnsResponder::worker_loop() {
                     raw.find("_http") != std::string::npos ||
                     raw.find("_services") != std::string::npos ||
                     (adb_port > 0 && raw.find("_adb") != std::string::npos)) {
-                    send_announcement(120);
+                    // RFC 6762 6: answer the same records at most once per second; a LAN full
+                    // of browsing phones must not turn every query into a multicast burst.
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last_reply >= std::chrono::seconds(1)) {
+                        last_reply = now;
+                        send_announcement(120);
+                    }
                 }
             }
         } else {
+            const int err = (n < 0) ? errno : 0;
+            if (n < 0 && err != EAGAIN && err != EWOULDBLOCK && err != EINTR) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (!running_.load()) break;
+            }
             std::string cur_ip = detect_local_ipv4();
             bool ip_changed = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ip_changed = (!cur_ip.empty() && cur_ip != joined_ip_);
             }
-            if (ip_changed || ++ticks >= 25) {
+            if (ip_changed || (n < 0 && (err == EAGAIN || err == EWOULDBLOCK) && ++ticks >= 25)) {
                 ticks = 0;
                 send_announcement(120);
             }

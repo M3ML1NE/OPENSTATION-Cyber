@@ -5,111 +5,399 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Static MbedTLS 3.6.7 for TLS/WSS Gemini Live client
+if(ANDROID)
+    set(_default_build_tests OFF)
+else()
+    set(_default_build_tests ON)
+endif()
+option(OPENSTATION_BUILD_TESTS "Build daemon unit tests and register with CTest" ${_default_build_tests})
+option(OPENSTATION_ENABLE_SANITIZERS "Enable ASan + UBSan on unit tests" OFF)
+
+# Static MbedTLS 3.6.7 for TLS/WSS voice clients (Gemini Live, OpenAI Realtime) and HTTP
 set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
 set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls" EXCLUDE_FROM_ALL)
 
-# Generate embedded Web UI C++ header from daemon/web_ui/
-set(WEB_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web_ui")
-set(WEB_ASSETS_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.hpp")
-file(GLOB_RECURSE WEB_UI_ASSETS CONFIGURE_DEPENDS "${WEB_UI_DIR}/*")
+# Abseil + WebRTC Audio Processing v1.3 (AEC3 + NS2 + HPF) for microphone capture
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
+set(ABSL_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/abseil-cpp" "${CMAKE_CURRENT_BINARY_DIR}/abseil-cpp" EXCLUDE_FROM_ALL)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc_apm" "${CMAKE_CURRENT_BINARY_DIR}/webrtc_apm" EXCLUDE_FROM_ALL)
 
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-add_custom_command(
-    OUTPUT "${WEB_ASSETS_HDR}"
-    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_web.py"
-            "${WEB_UI_DIR}" "${WEB_ASSETS_HDR}"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_web.py"
-        ${WEB_UI_ASSETS}
-    COMMENT "Embedding Web UI assets into web_assets.hpp"
-    VERBATIM
-)
+# Allocate AEC3 with the exact compile flags of the bundled library, even
+# for regression tests that explicitly enable assertions in their callers.
+target_sources(webrtc_apm PRIVATE src/hw/station_echo_control.cpp)
 
-add_executable(openstationd
-    src/main.cpp
-    src/config.cpp
-    src/hw/alsa_mixer.cpp
-    src/hw/framebuffer_hw.cpp
-    src/hw/uinput_keys.cpp
-    src/hw/input_monitor.cpp
-    src/hw/audio_engine.cpp
-    src/assistant/tls_ws_client.cpp
-    src/assistant/proxy_selector.cpp
-    src/assistant/wake_word.cpp
-    src/assistant/offline_asr.cpp
-    src/assistant/timer_manager.cpp
-    src/assistant/assistant_manager.cpp
-    src/assistant/omniroute_client.cpp
-    src/wyoming/wyoming_server.cpp
-    src/net/adb_manager.cpp
-    src/net/mdns_responder.cpp
-    src/net/mqtt_client.cpp
-    src/net/http_client.cpp
-    src/net/spotify_music.cpp
-    src/net/web_tools.cpp
-    src/ota/ota_manager.cpp
-    src/plugins/plugin_manager.cpp
-    src/web/http_ws_server.cpp
-    "${WEB_ASSETS_HDR}"
-)
+if(ANDROID)
+    # Generate embedded Web UI C++ header from daemon/web_ui/
+    set(WEB_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web_ui")
+    set(WEB_ASSETS_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.hpp")
+    file(GLOB_RECURSE WEB_UI_ASSETS CONFIGURE_DEPENDS "${WEB_UI_DIR}/*")
 
-target_include_directories(openstationd PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated"
-)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_custom_command(
+        OUTPUT "${WEB_ASSETS_HDR}"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_web.py"
+                "${WEB_UI_DIR}" "${WEB_ASSETS_HDR}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_web.py"
+            ${WEB_UI_ASSETS}
+        COMMENT "Embedding Web UI assets into web_assets.hpp"
+        VERBATIM
+    )
 
-target_compile_options(openstationd PRIVATE
-    -O2
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-    -ffunction-sections
-    -fdata-sections
-)
+    add_executable(openstationd
+        src/main.cpp
+        src/config.cpp
+        src/system/station_helpers.cpp
+        src/system/smart_home.cpp
+        src/hw/alsa_mixer.cpp
+        src/hw/framebuffer_hw.cpp
+        src/hw/hardvol_policy.cpp
+        src/hw/uinput_keys.cpp
+        src/hw/input_monitor.cpp
+        src/hw/webrtc_apm_filter.cpp
+        src/hw/audio_engine.cpp
+        src/assistant/tls_ws_client.cpp
+        src/assistant/proxy_selector.cpp
+        src/assistant/assistant_catalog.cpp
+        src/assistant/gemini_live_parser.cpp
+        src/assistant/openai_realtime.cpp
+        src/assistant/wake_word.cpp
+        src/assistant/dictation_manager.cpp
+        src/assistant/timer_manager.cpp
+        src/assistant/assistant_manager.cpp
+        src/wyoming/wyoming_server.cpp
+        src/net/adb_manager.cpp
+        src/net/mdns_responder.cpp
+        src/net/local_home_assistant.cpp
+        src/net/media_receivers.cpp
+        src/net/mqtt_client.cpp
+        src/net/http_client.cpp
+        src/net/internet_radio.cpp
+        src/net/spotify_music.cpp
+        src/net/soundcloud_music.cpp
+        src/net/web_tools.cpp
+        src/net/grounded_search.cpp
+        src/zigbee/zigbee_manager.cpp
+        src/ota/ota_manager.cpp
+        src/plugins/plugin_manager.cpp
+        src/plugins/dsp_plugin.cpp
+        src/plugins/volume_curve_plugin.cpp
+        src/plugins/live_personas_plugin.cpp
+        src/plugins/alerts_plugin.cpp
+        src/web/http_ws_server.cpp
+        "${WEB_ASSETS_HDR}"
+    )
 
-target_link_options(openstationd PRIVATE
-    -Wl,--gc-sections
-)
+    # The 2.x OTA client only updates the daemon, not lib/*.so. Bind
+    # the KWS runtime to the daemon so rollback restores the pair too.
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(KWS_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/../assets/alice/lib/arm64-v8a/libsherpa-onnx-c-api.so")
+        set_source_files_properties(src/assistant/wake_word.cpp PROPERTIES
+            OBJECT_DEPENDS "${KWS_RUNTIME}"
+            COMPILE_DEFINITIONS "OPENSTATION_KWS_RUNTIME=\"${KWS_RUNTIME}\"")
+    endif()
 
-target_link_libraries(openstationd PRIVATE
-    mbedtls
-    mbedx509
-    mbedcrypto
-    dl
-    m
-)
+    target_include_directories(openstationd PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    )
 
-add_executable(openstation_bootlogod
-    bootlogod/bootlogod.cpp
-)
+    target_compile_options(openstationd PRIVATE
+        -O2
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -ffunction-sections
+        -fdata-sections
+    )
 
-set_target_properties(openstation_bootlogod PROPERTIES
-    OUTPUT_NAME "bootlogod"
-)
+    target_link_options(openstationd PRIVATE
+        -Wl,--gc-sections
+    )
 
-target_compile_options(openstation_bootlogod PRIVATE
-    -O2
-    -Wall
-    -Wextra
-    -ffunction-sections
-    -fdata-sections
-)
+    target_link_libraries(openstationd PRIVATE
+        mbedtls
+        mbedx509
+        mbedcrypto
+        webrtc_apm
+        dl
+        m
+    )
 
-target_link_options(openstation_bootlogod PRIVATE
-    -static
-    -Wl,--gc-sections
-)
+    add_executable(openstation_bootlogod
+        bootlogod/bootlogod.cpp
+    )
 
-target_link_libraries(openstation_bootlogod PRIVATE
-    m
-)
+    set_target_properties(openstation_bootlogod PROPERTIES
+        OUTPUT_NAME "bootlogod"
+    )
 
-add_executable(zb_bridge
-    src/zb_bridge.c
-)
+    target_compile_options(openstation_bootlogod PRIVATE
+        -O2
+        -Wall
+        -Wextra
+        -ffunction-sections
+        -fdata-sections
+    )
+
+    target_link_options(openstation_bootlogod PRIVATE
+        -static
+        -Wl,--gc-sections
+    )
+
+    target_link_libraries(openstation_bootlogod PRIVATE
+        m
+    )
+endif()
+
+if(OPENSTATION_BUILD_TESTS)
+    include(CTest)
+    enable_testing()
+
+    function(openstation_add_test name)
+        add_executable(${name} ${ARGN})
+        target_include_directories(${name} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
+        )
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /UNDEBUG /W4)
+        else()
+            target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
+        endif()
+        if(OPENSTATION_ENABLE_SANITIZERS)
+            target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+            target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+        endif()
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+
+    set(OPENSTATION_HEADER_ONLY_TESTS
+        log_export_test
+        volume_command_test
+        conversation_context_test
+        wake_interrupt_policy_test
+        wake_recovery_test
+        music_speech_gate_test
+        music_router_test
+        music_reply_policy_test
+        ws_extra_headers_test
+        resampler_16_24_test
+        assistant_voices_test
+        barge_onset_buffer_test
+        audio_engine_policy_test
+        daemon_instance_lock_test
+        aec_filter_test
+        alsa_card_discovery_test
+        alarm_schedule_test
+        alsa_mixer_policy_test
+        apk_path_test
+        app_permission_policy_test
+        apps_catalog_policy_test
+        assistant_intents_test
+        audio_recovery_policy_test
+        dictation_policy_test
+        framebuffer_pixel_test
+        ha_client_test
+        hardvol_policy_test
+        hdmi_route_worker_test
+        http_origin_policy_test
+        hwcomposer_patch_test
+        json_min_test
+        led_ring_policy_test
+        listening_deadline_test
+        live_turn_policy_test
+        live_personas_test
+        utf8_text_test
+        face_styles_test
+        alerts_logic_test
+        local_address_test
+        misc_universal_test
+        loopback_channels_test
+        ota_health_test
+        playback_gap_policy_test
+        quick_media_commands_test
+        remote_keys_test
+        rtw_sdio_heal_test
+        safe_mode_keys_test
+        screen_animation_policy_test
+        smart_dns_test
+        soundcloud_music_test
+        speaker_classifier_test
+        spotify_runtime_patch_test
+        spotify_track_match_test
+        startup_volume_policy_test
+        sntp_packet_test
+        timezone_db_test
+        tiny_jpeg_test
+        voice_gain_policy_test
+        wake_word_policy_test
+        wake_word_tokens_test
+        zigbee_mqtt_test
+        zigbee_probe_policy_test
+    )
+    foreach(t IN LISTS OPENSTATION_HEADER_ONLY_TESTS)
+        openstation_add_test(${t} tests/${t}.cpp)
+    endforeach()
+
+    openstation_add_test(grounded_search_test tests/grounded_search_test.cpp src/net/grounded_search.cpp)
+    openstation_add_test(short_music_command_test tests/short_music_command_test.cpp
+        src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
+    openstation_add_test(live_event_gemini_parser_test tests/live_event_gemini_parser_test.cpp
+        src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
+    openstation_add_test(openai_realtime_test tests/openai_realtime_test.cpp src/assistant/openai_realtime.cpp)
+    openstation_add_test(golden_setup tests/tools/dump_legacy_setup.cpp src/assistant/assistant_catalog.cpp)
+    set_tests_properties(golden_setup PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    find_program(OPENSTATION_NODE_EXECUTABLE NAMES node nodejs)
+    if(OPENSTATION_NODE_EXECUTABLE)
+        add_test(NAME web_search_sources_test
+            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/web_search_sources_test.cjs")
+        set_tests_properties(web_search_sources_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        add_test(NAME plugin_install_ui_test
+            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/plugin_install_ui_test.cjs")
+        set_tests_properties(plugin_install_ui_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    endif()
+
+    openstation_add_test(room_measurement_test tests/room_measurement_test.cpp)
+    openstation_add_test(stability_test
+        tests/stability_test.cpp
+        src/config.cpp
+    )
+    target_link_libraries(stability_test PRIVATE mbedcrypto m)
+
+    openstation_add_test(connect_test tests/connect_test.cpp src/config.cpp)
+    openstation_add_test(smart_home_test tests/smart_home_test.cpp src/system/smart_home.cpp)
+    openstation_add_test(local_commands_test tests/local_commands_test.cpp src/config.cpp)
+    openstation_add_test(assistant_personality_config_test
+        tests/assistant_personality_config_test.cpp
+        src/config.cpp
+    )
+
+    openstation_add_test(volume_curve_test
+        tests/volume_curve_test.cpp
+        src/plugins/volume_curve_plugin.cpp
+    )
+
+    openstation_add_test(zigbee_protocol_test
+        tests/zigbee_protocol_test.cpp
+    )
+    if(MSVC)
+        target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto)
+    else()
+        target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
+    endif()
+
+    if(UNIX AND NOT APPLE)
+        openstation_add_test(zigbee_button_test tests/zigbee_button_test.cpp src/zigbee/zigbee_manager.cpp)
+        target_link_libraries(zigbee_button_test PRIVATE mbedcrypto m)
+        openstation_add_test(mqtt_bridge_test
+            tests/mqtt_bridge_test.cpp
+            src/net/mqtt_client.cpp
+        )
+        openstation_add_test(framebuffer_scroll_test
+            tests/framebuffer_scroll_test.cpp
+            src/hw/framebuffer_hw.cpp
+        )
+        target_link_libraries(framebuffer_scroll_test PRIVATE m)
+
+        openstation_add_test(misc_repair_test
+            tests/misc_repair_test.cpp
+        )
+
+        openstation_add_test(webrtc_apm_filter_test
+            tests/webrtc_apm_filter_test.cpp
+            src/hw/webrtc_apm_filter.cpp
+        )
+        target_link_libraries(webrtc_apm_filter_test PRIVATE webrtc_apm m)
+
+        if(ANDROID)
+            openstation_add_test(audio_capture_test
+                tests/audio_capture_test.cpp
+                src/hw/audio_engine.cpp
+                src/hw/webrtc_apm_filter.cpp
+            )
+            target_link_libraries(audio_capture_test PRIVATE webrtc_apm dl m)
+
+            # Manual, audible test. Never run as part of ctest.
+            add_executable(audio_acoustic_probe EXCLUDE_FROM_ALL
+                tests/audio_acoustic_probe.cpp
+                src/hw/audio_engine.cpp
+                src/hw/webrtc_apm_filter.cpp
+            )
+            target_include_directories(audio_acoustic_probe PRIVATE src third_party)
+            target_link_libraries(audio_acoustic_probe PRIVATE webrtc_apm dl m)
+        endif()
+
+        openstation_add_test(timer_manager_test
+            tests/timer_manager_test.cpp
+            src/assistant/timer_manager.cpp
+        )
+        find_package(Threads REQUIRED)
+        target_link_libraries(timer_manager_test PRIVATE Threads::Threads)
+
+        openstation_add_test(wyoming_handshake_test
+            tests/wyoming_handshake_test.cpp
+            src/wyoming/wyoming_server.cpp
+        )
+        target_link_libraries(wyoming_handshake_test PRIVATE Threads::Threads)
+
+        openstation_add_test(plugin_manager_test
+            tests/plugin_manager_test.cpp
+            src/plugins/plugin_manager.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(plugin_manager_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(plugin_install_regression_test
+            tests/plugin_install_regression_test.cpp
+            src/plugins/plugin_manager.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(plugin_install_regression_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(plugin_host_test
+            tests/plugin_host_test.cpp
+            src/plugins/plugin_manager.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(plugin_host_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(plugins_integration_test
+            tests/plugins_integration_test.cpp
+            src/plugins/plugin_manager.cpp
+            src/plugins/live_personas_plugin.cpp
+            src/plugins/alerts_plugin.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(plugins_integration_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(dsp_plugin_test
+            tests/dsp_plugin_test.cpp
+            src/plugins/dsp_plugin.cpp
+            src/plugins/plugin_manager.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(dsp_plugin_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(internet_radio_test
+            tests/internet_radio_test.cpp
+            src/net/internet_radio.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(internet_radio_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(hdmi_max_route_test
+            ../extras/hdmi-max/route_test.cpp
+        )
+        target_link_libraries(hdmi_max_route_test PRIVATE Threads::Threads)
+    endif()
+endif()

@@ -28,4 +28,10 @@ int main() {
     reply[1] = 2; reply[24] ^= 1;
     assert(!openstation::parse_sntp_reply(reply, sizeof(reply), request_stamp, earliest, latest, t));
     assert(!openstation::parse_sntp_reply(reply, 47, request_stamp, earliest, latest, t));
+
+    int64_t hsec = 0;
+    assert(openstation::parse_http_date_rfc1123("Fri, 18 Dec 2026 03:00:00 GMT", earliest, latest, hsec));
+    assert(hsec == 1797562800LL);
+    assert(openstation::parse_http_date_rfc1123("18 Dec 2026 03:00:00 GMT", earliest, latest, hsec));
+    assert(!openstation::parse_http_date_rfc1123("invalid date", earliest, latest, hsec));
 }

@@ -12,7 +12,21 @@ PLUGINS_DIR = os.path.join(ROOT, "plugins")
 INDEX_PATH = os.path.join(PLUGINS_DIR, "index.json")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 TOOL_RE = re.compile(r"^[a-z][a-z0-9_]{2,47}$")
-ALLOWED_RUNNERS = {"http", "wol", "mqtt", "station", "shell"}
+ALLOWED_RUNNERS = {"native", "station", "http", "wol", "mqtt", "shell"}
+KNOWN_PERMISSIONS = {
+    "assistant.announce",
+    "assistant.profile",
+    "assistant.preview",
+    "led.animation",
+    "led.indicator",
+    "storage.kv",
+    "net.outbound",
+    "net.local",
+    "http.route",
+    "system.shell",
+}
+JSON_PLUGIN_PERMISSIONS = {"storage.kv", "net.outbound"}
+ALLOWED_UI_MODES = {"generic", "dsp", "personas", "alerts", "schema"}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -61,6 +75,23 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
         if not isinstance(runner, dict) or runner.get("type") not in ALLOWED_RUNNERS:
             raise ValueError(f"{mf_path}: action '{a.get('id')}' has invalid runner")
 
+    api_version = mf.get("apiVersion")
+    if api_version is not None and (not isinstance(api_version, int) or api_version < 2):
+        raise ValueError(f"{mf_path}: apiVersion must be an integer >= 2")
+
+    ui_mode = mf.get("uiMode", "generic")
+    if not isinstance(ui_mode, str) or ui_mode not in ALLOWED_UI_MODES:
+        raise ValueError(f"{mf_path}: unsupported uiMode '{ui_mode}'")
+
+    permissions = mf.get("permissions", [])
+    if not isinstance(permissions, list):
+        raise ValueError(f"{mf_path}: permissions must be a list")
+    for perm in permissions:
+        if perm not in KNOWN_PERMISSIONS:
+            raise ValueError(f"{mf_path}: unknown permission '{perm}'")
+        if not mf.get("builtin", False) and perm not in JSON_PLUGIN_PERMISSIONS:
+            raise ValueError(f"{mf_path}: permission '{perm}' requires a built-in plugin")
+
     files_meta = mf.get("files", [])
     if files_meta:
         plugin_dir = os.path.dirname(mf_path)
@@ -80,31 +111,73 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
         "id": pid,
         "name": mf["name"],
         "version": mf["version"],
-        "author": mf.get("author", "Community"),
-        "category": mf.get("category", "Утилиты"),
-        "icon": mf.get("icon", "🧩"),
+        "author": mf.get("author", "OpenStation"),
+        "category": mf.get("category", "Система"),
+        "icon": mf.get("icon", "/sprites/plugin.svg"),
+        "uiMode": mf.get("uiMode", "generic"),
+        "builtin": bool(mf.get("builtin", False)),
+        "apiVersion": api_version if api_version is not None else 2,
+        "permissions": permissions,
         "description": mf["description"],
-        "homepage": mf.get("homepage", f"https://github.com/Olegu621/OPENSTATION/tree/main/plugins/{pid}"),
-        "manifestUrl": f"https://raw.githubusercontent.com/Olegu621/OPENSTATION/main/plugins/{pid}/plugin.json",
         "manifestSha256": sha256_bytes(raw),
         "tools": tool_names,
         "hasSettings": bool(mf.get("settingsSchema")),
         "actionsCount": len(actions),
-        "hasVoiceCommands": bool(mf.get("voiceCommands")),
-        "hasSchedule": bool(mf.get("schedule")),
     }
+
+
+def local_unreleased() -> dict:
+    """Read source-only exclusions; never silently turn them into release entries."""
+    path = os.path.join(PLUGINS_DIR, "local-unreleased.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as source:
+        data = json.load(source)
+    if not isinstance(data, dict) or set(data) - {"description", "plugins"}:
+        raise ValueError(f"{path}: invalid local-unreleased document")
+    rows = data.get("plugins")
+    if not isinstance(rows, list):
+        raise ValueError(f"{path}: plugins must be a list")
+    excluded = {}
+    allowed = {"id", "version", "status", "manifestPath", "reason"}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - allowed:
+            raise ValueError(f"{path}: local entries cannot contain release URLs/hashes or unknown fields")
+        pid = row.get("id")
+        if not isinstance(pid, str) or not ID_RE.fullmatch(pid) or pid in excluded:
+            raise ValueError(f"{path}: invalid or duplicate local plugin id")
+        if row.get("status") != "unreleased" or row.get("manifestPath") != f"{pid}/plugin.json":
+            raise ValueError(f"{path}: local plugin must reference its own unreleased manifest")
+        if not isinstance(row.get("version"), str) or not row["version"].strip():
+            raise ValueError(f"{path}: local plugin version is required")
+        if "reason" in row and not isinstance(row["reason"], str):
+            raise ValueError(f"{path}: local plugin reason must be text")
+        excluded[pid] = row
+    return excluded
 
 
 def build_index() -> dict:
     entries = []
+    excluded = local_unreleased()
+    found = set()
     if os.path.isdir(PLUGINS_DIR):
         for name in sorted(os.listdir(PLUGINS_DIR)):
             pdir = os.path.join(PLUGINS_DIR, name)
             mf_path = os.path.join(pdir, "plugin.json")
             if os.path.isdir(pdir) and os.path.isfile(mf_path):
-                entries.append(validate_plugin(name, mf_path))
+                # Local sources still get full manifest and payload-hash validation.
+                entry = validate_plugin(name, mf_path)
+                found.add(name)
+                if name in excluded:
+                    if entry["builtin"] or entry["version"] != excluded[name]["version"]:
+                        raise ValueError(f"{mf_path}: local version mismatch or built-in release exclusion")
+                    continue
+                entries.append(entry)
+    missing = set(excluded) - found
+    if missing:
+        raise ValueError("Local unreleased manifests not found: " + ", ".join(sorted(missing)))
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "plugins": entries,
     }
 

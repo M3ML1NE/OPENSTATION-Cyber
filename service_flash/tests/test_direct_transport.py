@@ -202,18 +202,15 @@ class TransportTests(unittest.TestCase):
         with patch.object(f.time, "sleep"), self.assertRaisesRegex(IOError, "last USB read: 8 bytes"):
             soc._read_burn_status(3000)
 
-    def test_misc_failure_runs_after_ubt_and_reports_failure(self):
+    def test_run_flash_never_writes_misc_even_for_legacy_revision_arg(self):
         with tempfile.TemporaryDirectory() as folder:
             for name in ('vbmeta.img', 'vendor.img', 'system.img'):
                 open(os.path.join(folder, name), 'wb').close()
             calls = []
-            def flash(name, *args):
-                calls.append(name)
-                if name == 'misc': raise RuntimeError('misc failed')
-            with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=flash), patch.object(f, 'run_after_ubt', side_effect=lambda: calls.append('after_ubt')):
-                with self.assertRaisesRegex(RuntimeError, 'misc failed'):
-                    f.run_flash(argparse.Namespace(rom_dir=folder, revision='0008'))
-            self.assertEqual(calls, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'misc', 'after_ubt'])
+            with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=lambda name, *args: calls.append(name)), patch.object(f, 'run_after_ubt', side_effect=lambda: calls.append('after_ubt')):
+                f.run_flash(argparse.Namespace(rom_dir=folder, revision='0008'))
+            self.assertEqual(calls, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'after_ubt'])
+            self.assertNotIn('misc', calls)
 
     def test_after_ubt_runs_only_after_all_partitions_succeed(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -223,13 +220,19 @@ class TransportTests(unittest.TestCase):
             calls = []
             with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=lambda name, *args: calls.append(name)), patch.object(f, 'run_after_ubt', side_effect=lambda: calls.append('after_ubt')):
                 f.run_flash(args_explicit)
-            self.assertEqual(calls, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'misc', 'after_ubt'])
+            self.assertEqual(calls, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'after_ubt'])
 
             calls_auto = []
             args_auto = argparse.Namespace(rom_dir=folder, revision='auto')
             with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=lambda name, *args: calls_auto.append(name)), patch.object(f, 'run_after_ubt', side_effect=lambda: calls_auto.append('after_ubt')):
                 f.run_flash(args_auto)
             self.assertEqual(calls_auto, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'after_ubt'])
+
+            calls_skip = []
+            args_skip = argparse.Namespace(rom_dir=folder, revision='skip')
+            with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=lambda name, *args: calls_skip.append(name)), patch.object(f, 'run_after_ubt', side_effect=lambda: calls_skip.append('after_ubt')):
+                f.run_flash(args_skip)
+            self.assertEqual(calls_skip, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'after_ubt'])
 
             with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=RuntimeError('failed')), patch.object(f, 'run_after_ubt') as finish:
                 with self.assertRaises(RuntimeError): f.run_flash(args_explicit)
@@ -294,17 +297,13 @@ class TransportTests(unittest.TestCase):
             self.assertTrue(any('--usb-boot-step' in c for c in calls))
             self.assertTrue(any(len(c) >= 2 and c[1] == 'bl2_boot' for c in calls))
 
-    def test_resolve_misc_image_selects_revision_specific_image(self):
-        p_0008 = f.resolve_misc_image('0008')
-        p_00052 = f.resolve_misc_image('00052')
-        p_00053 = f.resolve_misc_image('00053')
-        p_auto = f.resolve_misc_image('auto')
-        p_skip = f.resolve_misc_image('skip')
-        self.assertEqual(os.path.basename(p_0008), 'misc.img')
-        self.assertEqual(os.path.basename(p_00052), 'misc.img')
-        self.assertEqual(os.path.basename(p_00053), 'misc_00053.img')
-        self.assertIsNone(p_auto)
-        self.assertIsNone(p_skip)
+    def test_flash_service_has_no_misc_partition_writer(self):
+        import pathlib
+        source = pathlib.Path(f.__file__).read_text(encoding='utf-8')
+        self.assertFalse(hasattr(f, 'resolve_misc_image'))
+        self.assertFalse(hasattr(f, 'MISC_SHA256'))
+        self.assertNotIn('flash_partition("misc"', source)
+        self.assertNotIn('store", "misc"', source)
 
     def test_bootrom_password_required_aborts_before_bl2_write(self):
         from pyamlboot_local import proto

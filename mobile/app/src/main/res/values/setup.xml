@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hint_host" translatable="false">192.168.0.72</string>
+
+    <dimen name="error_outer_padding">8dp</dimen>
+    <dimen name="error_card_padding">10dp</dimen>
+    <dimen name="error_icon_size">26dp</dimen>
+    <dimen name="error_action_margin">8dp</dimen>
+</resources>

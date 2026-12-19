@@ -1,10 +1,12 @@
 package com.openstation.launcher
 
+import android.annotation.TargetApi
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
@@ -14,14 +16,13 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.provider.Settings
 import android.media.AudioAttributes
-import android.media.AudioFormat
+import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.AudioTrack
-import android.media.MediaPlayer
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.media.audiofx.Visualizer
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -29,6 +30,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.widget.Toast
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -39,15 +41,10 @@ import java.net.InetSocketAddress
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Random
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
-import kotlin.math.PI
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 class StationAudioService : Service() {
@@ -59,8 +56,6 @@ class StationAudioService : Service() {
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
-        private const val ACTION_AVRCP_VOLUME_EVENT = "android.bluetooth.avrcp-controller.profile.action.VOLUME_EVENT"
-        private const val EXTRA_AVRCP_VOLUME = "android.bluetooth.avrcp-controller.profile.extra.VOLUME"
         const val ACTION_SET_EQ = "com.openstation.launcher.SET_EQ"
         const val EXTRA_PRESET = "preset"
         const val ACTION_MUSIC_CMD = "com.openstation.launcher.SERVICE_MUSIC_CMD"
@@ -85,9 +80,17 @@ class StationAudioService : Service() {
         var isLauncherForeground: Boolean = false
             private set
 
+        @Volatile
+        private var wizardVisible = false
+
+        fun setWizardVisible(visible: Boolean) {
+            wizardVisible = visible
+            instance?.overlayManager?.setLauncherForeground(isLauncherForeground || wizardVisible)
+        }
+
         fun setLauncherForegroundState(fg: Boolean) {
             isLauncherForeground = fg
-            instance?.overlayManager?.setLauncherForeground(fg)
+            instance?.overlayManager?.setLauncherForeground(fg || wizardVisible)
         }
 
         fun ensureStarted(context: Context) {
@@ -107,14 +110,22 @@ class StationAudioService : Service() {
     @Volatile
     private var initialMusicPushed = false
     private lateinit var audioManager: AudioManager
+    private val panel by lazy { PanelBridge(this) }
+    private val localSpeech by lazy { LocalSpeech(this) }
     lateinit var musicPlayer: YandexMusicPlayer
+        private set
+    lateinit var radioPlayer: RadioPlayer
+        private set
+    lateinit var soundCloudPlayer: SoundCloudPlayer
         private set
     private var udpSocket: DatagramSocket? = null
     private var specUdpSocket: DatagramSocket? = null
-    private var dynProc: DynamicsProcessing? = null
+    private var dynProc: Any? = null
+    private var dynHasFullDsp: Boolean = false
     private var legacyEq: Equalizer? = null
     private var legacyBass: BassBoost? = null
     private var visualizer: Visualizer? = null
+    private val visualizerLock = Any()
     private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var overlayManager: AliceOverlayManager? = null
@@ -131,49 +142,164 @@ class StationAudioService : Service() {
     @Volatile
     private var pendingBtDiscoverableUntilMs = 0L
     @Volatile
+    private var a2dpSinkProxy: BluetoothProfile? = null
+    @Volatile
+    private var a2dpSinkRequested = false
+    @Volatile
+    private var a2dpModeEnabled = false
+    @Volatile
+    private var a2dpDeviceName = ""
+    @Volatile
     private var zeroSpectrumSent = false
+    @Volatile
+    private var lastStationVolChangeMs = 0L
+    @Volatile
+    private var lastStationVolIdx = -1
     private val volPushLock = Any()
     private var volPushThread: HandlerThread? = null
     private var volPushHandler: Handler? = null
+
+    // There is only one volume. Replace a queued phone or Android callback when
+    // a newer command arrives instead of replaying the previous level after it.
     private val pendingVolPush = Runnable {
-        if (running) pushVolumeStateToDaemon(showOsd = true, force = false)
+        if (running) pushVolumeStateToDaemon(showOsd = true)
     }
-    private val pendingAvrcpVolPush = Runnable {
-        if (running) pushVolumeStateToDaemon(showOsd = true, force = true)
+
+    private var lastManualVolumeMs = -1L
+
+    private fun scheduleVolumePush() {
+        lastManualVolumeMs = SystemClock.elapsedRealtime()
+        val handler = volPushHandler ?: return
+        handler.removeCallbacks(pendingVolPush)
+        handler.postDelayed(pendingVolPush, 25L)
     }
-    private val radioLock = Any()
-    private val radioGen = AtomicInteger(0)
-    @Volatile
-    private var ambientThread: Thread? = null
-    @Volatile
-    private var radioPlayer: MediaPlayer? = null
-    private val sleepStopRunnable = Runnable {
-        stopAmbientRadio(showToast = true, toastText = "Таймер сна завершён")
+
+    // Serialize UDP volume writes with Android and AVRCP broadcasts.
+    private fun queueVolumeCommand(command: JSONObject, apply: () -> Unit) {
+        handler.post {
+            if (!running || BtVolumeSyncPolicy.ignoreRampStep(
+                    command.optBoolean("rampStep", false), lastManualVolumeMs, SystemClock.elapsedRealtime()
+                )) return@post
+            try {
+                apply()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to apply volume command", e)
+            }
+        }
     }
-    private val radioStations = mapOf(
-        "record" to ("Radio Record" to "https://radiorecord.hostingradio.ru/rr_main96.aacp"),
-        "europa_plus" to ("Европа Плюс" to "https://ep256.hostingradio.ru:8052/europaplus256.mp3"),
-        "relax_fm" to ("Relax FM" to "https://pub0101.101.ru:8000/stream/air/aac/64/200"),
-        "monte_carlo" to ("Monte Carlo" to "https://montecarlo.hostingradio.ru/montecarlo96.aacp"),
-        "jazz" to ("Radio Jazz" to "https://nashe1.hostingradio.ru/jazz-128.mp3"),
-        "lofi" to ("Record Lo-Fi" to "https://radiorecord.hostingradio.ru/lofi96.aacp")
-    )
+
+    private fun recordRemoteVolumeCommand(index: Int) {
+        volPushHandler?.removeCallbacks(pendingVolPush)
+        lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
+        recordStationVolumeChange(index)
+    }
+
+    private fun recordStationVolumeChange(idx: Int) {
+        lastStationVolIdx = idx
+        lastStationVolChangeMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun ensureSystemStreamMatchesMusic(musicIdx: Int, musicMax: Int, muted: Boolean) {
+        // On YAOSX, STREAM_SYSTEM (0..100) is aliased directly to STREAM_MUSIC (0..100).
+        // Calling setStreamVolume(STREAM_SYSTEM, 0, 0) while muted=true during an
+        // ADJUST_RAISE unmute broadcast immediately slams STREAM_MUSIC back to 0.
+        if (muted) return
+        try {
+            val sysMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+            val targetSys = BtVolumeSyncPolicy.scaleStreamIndex(musicIdx, musicMax, sysMax)
+            if (audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != targetSys) {
+                audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, targetSys, 0)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun syncCurrentMusicToSystemStream() {
+        try {
+            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+            ensureSystemStreamMatchesMusic(cur, maxV, muted)
+        } catch (_: Throwable) {}
+    }
+
+    private fun applyStreamVolumeUniform(targetIdx: Int, maxV: Int, flags: Int, unmuteIfPositive: Boolean = true) {
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, flags)
+        if (unmuteIfPositive && targetIdx > 0 && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+        }
+        val mutedNow = targetIdx <= 0 && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        if (!mutedNow) {
+            ensureSystemStreamMatchesMusic(targetIdx, maxV, muted = false)
+        } else {
+            try {
+                val sysMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+                if (sysMax != maxV && audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != 0) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private val btVolumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BtVolumeSyncPolicy.ACTION_AVRCP_VOLUME_EVENT) return
+            val rawVol = intent.getIntExtra(BtVolumeSyncPolicy.EXTRA_AVRCP_VOLUME, -1)
+            if (rawVol !in 0..BtVolumeSyncPolicy.AVRCP_MAX_VOLUME) return
+            try {
+                val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                val nowMs = SystemClock.elapsedRealtime()
+                val decision = BtVolumeSyncPolicy.resolveIncomingAvrcpVolume(
+                    rawVol = rawVol,
+                    currentIdx = cur,
+                    maxVol = maxV,
+                    muted = muted,
+                    nowMs = nowMs,
+                    lastStationChangeMs = lastStationVolChangeMs,
+                    lastStationIdx = lastStationVolIdx,
+                    systemMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+                ) ?: return
+
+                // Remember the byte mirrored to STREAM_SYSTEM as well as native
+                // station changes. The phone can echo the rounded value back.
+                recordStationVolumeChange(decision.streamIndex)
+                if (cur != decision.streamIndex || (decision.streamIndex > 0 && muted)) {
+                    applyStreamVolumeUniform(decision.streamIndex, maxV, 0, unmuteIfPositive = true)
+                } else {
+                    ensureSystemStreamMatchesMusic(decision.streamIndex, maxV, muted = false)
+                }
+                volumeOverlayManager?.showVolume(decision.percent, decision.percent <= 0)
+                scheduleVolumePush()
+                Log.d(TAG, "BT phone AVRCP vol=$rawVol/127 -> idx=${decision.streamIndex}/$maxV (${decision.percent}%)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "BT volume sync error: ${t.message}")
+            }
+        }
+    }
 
     private val bandFreqs = floatArrayOf(31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
 
     private val btEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (!checkBluetoothPermission()) return
             val action = intent?.action ?: return
             if (action == BluetoothAdapter.ACTION_STATE_CHANGED || action == BluetoothAdapter.ACTION_SCAN_MODE_CHANGED) {
                 if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                    if (state == BluetoothAdapter.STATE_ON &&
-                        pendingBtDiscoverableSec > 0 &&
-                        SystemClock.elapsedRealtime() < pendingBtDiscoverableUntilMs
-                    ) {
-                        val dur = pendingBtDiscoverableSec
-                        pendingBtDiscoverableSec = 0
-                        BluetoothAdapter.getDefaultAdapter()?.let { applyDiscoverableNow(it, dur) }
+                    if (state == BluetoothAdapter.STATE_ON) {
+                        val ad = BluetoothAdapter.getDefaultAdapter()
+                        if (ad != null) ensureA2dpSinkProxy(ad)
+                        if (pendingBtDiscoverableSec > 0 &&
+                            SystemClock.elapsedRealtime() < pendingBtDiscoverableUntilMs
+                        ) {
+                            val dur = pendingBtDiscoverableSec
+                            pendingBtDiscoverableSec = 0
+                            ad?.let {
+                                applyA2dpProfileEnabled(it, true)
+                                applyDiscoverableNow(it, dur)
+                            }
+                        }
                     }
                 }
                 thread(isDaemon = true) { syncBluetoothAdapterState() }
@@ -182,7 +308,11 @@ class StationAudioService : Service() {
             val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
             val devName = try { dev?.name ?: "Устройство" } catch (_: Throwable) { "Устройство" }
             val devType = try { dev?.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN } catch (_: Throwable) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
-            if (bleRemoteManager?.isYandexRemoteName(devName) == true || devType == BluetoothDevice.DEVICE_TYPE_LE) {
+            val devMajor = try { dev?.bluetoothClass?.majorDeviceClass ?: 0 } catch (_: Throwable) { 0 }
+            if (bleRemoteManager?.isYandexRemoteName(devName) == true ||
+                devType == BluetoothDevice.DEVICE_TYPE_LE ||
+                devMajor == BluetoothClass.Device.Major.PERIPHERAL
+            ) {
                 return
             }
 
@@ -191,8 +321,19 @@ class StationAudioService : Service() {
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> "disconnected"
                 "android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED" -> {
                     when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
-                        BluetoothProfile.STATE_CONNECTED -> "connected"
-                        BluetoothProfile.STATE_DISCONNECTED -> "disconnected"
+                        BluetoothProfile.STATE_CONNECTED -> {
+                            a2dpModeEnabled = true
+                            a2dpDeviceName = devName
+                            getSharedPreferences("openstation_bt", Context.MODE_PRIVATE)
+                                .edit().putBoolean("a2dp_enabled", true).apply()
+                            syncCurrentMusicToSystemStream()
+                            "connected"
+                        }
+                        BluetoothProfile.STATE_DISCONNECTED -> {
+                            a2dpDeviceName = ""
+                            thread(isDaemon = true) { syncBluetoothAdapterState() }
+                            "disconnected"
+                        }
                         else -> ""
                     }
                 }
@@ -215,61 +356,67 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun syncSystemVolumeForAvrcp() {
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val act = intent?.action ?: return
+            val awake = when (act) {
+                Intent.ACTION_SCREEN_ON -> true
+                Intent.ACTION_SCREEN_OFF -> false
+                else -> return
+            }
+            if (!awake) {
+                pauseMediaForSleep()
+            }
+            reportScreenStateToDaemon(awake)
+        }
+    }
+
+    private fun reportScreenStateToDaemon(awake: Boolean) {
+        thread(isDaemon = true) {
+            postJsonToDaemon("/api/system/screen_state", JSONObject().put("awake", awake))
+        }
+    }
+
+    private fun pauseMediaForSleep() {
+        radioPlayer.pause()
+        musicPlayer.pause()
+        soundCloudPlayer.pause()
         try {
-            val curM = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-            val maxM = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-            val maxS = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
-            val idxS = ((curM.toDouble() / maxM) * maxS).roundToInt().coerceIn(0, maxS)
-            if (audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != idxS) {
-                audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, idxS, 0)
+            if (audioManager.isMusicActive) {
+                val now = SystemClock.uptimeMillis()
+                audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener {}
+                    .build()
+                audioManager.requestAudioFocus(req)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try {
+                        audioManager.abandonAudioFocusRequest(req)
+                    } catch (_: Throwable) {}
+                }, 400L)
             }
         } catch (_: Throwable) {}
     }
 
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val action = intent?.action ?: ""
-            if (action == ACTION_AVRCP_VOLUME_EVENT) {
-                val avrcpVol = intent?.getIntExtra(EXTRA_AVRCP_VOLUME, -1) ?: -1
-                if (avrcpVol in 0..127) {
-                    val pct = ((avrcpVol * 100.0) / 127.0).roundToInt().coerceIn(0, 100)
-                    val maxM = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                    val idxM = ((pct / 100.0) * maxM).roundToInt().coerceIn(0, maxM)
-                    lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
-                    if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != idxM) {
-                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idxM, 0)
-                    }
-                    lastRemoteVolCmdMs = 0L
-                    showCurrentVolumeOverlay()
-                    val h = volPushHandler
-                    if (h != null) {
-                        h.removeCallbacks(pendingVolPush)
-                        h.removeCallbacks(pendingAvrcpVolPush)
-                        h.post(pendingAvrcpVolPush)
-                    } else {
-                        thread(isDaemon = true) {
-                            pushVolumeStateToDaemon(showOsd = true, force = true)
-                        }
-                    }
-                }
-                return
-            }
             val stream = intent?.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) ?: -1
             if (stream == AudioManager.STREAM_MUSIC || stream == -1) {
-                val fromDaemon = (SystemClock.elapsedRealtime() - lastRemoteVolCmdMs) < 900L
-                if (fromDaemon) return
-                syncSystemVolumeForAvrcp()
+                val nowMs = SystemClock.elapsedRealtime()
+                val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                if (BtVolumeSyncPolicy.acknowledgesChange(cur, muted, lastStationVolIdx, nowMs - lastStationVolChangeMs)) return
+                recordStationVolumeChange(if (muted) 0 else cur)
+                ensureSystemStreamMatchesMusic(cur, maxV, muted)
                 showCurrentVolumeOverlay()
-                val h = volPushHandler
-                if (h != null) {
-                    h.removeCallbacks(pendingVolPush)
-                    h.postDelayed(pendingVolPush, 25L)
-                } else {
-                    thread(isDaemon = true) {
-                        pushVolumeStateToDaemon(showOsd = true, force = false)
-                    }
-                }
+                scheduleVolumePush()
             }
         }
     }
@@ -281,14 +428,34 @@ class StationAudioService : Service() {
         instance = this
         audioManager = getSystemService(AudioManager::class.java)
         musicPlayer = YandexMusicPlayer(this)
+        radioPlayer = RadioPlayer(this) { act -> handleRadioTransport(act) }
+        soundCloudPlayer = SoundCloudPlayer(this)
+        musicPlayer.onActivationRequested = {
+            radioPlayer.stopSilently()
+            soundCloudPlayer.stopSilently()
+        }
+        radioPlayer.onActivationRequested = {
+            musicPlayer.yieldToOtherPlayer()
+            soundCloudPlayer.stopSilently()
+        }
+        soundCloudPlayer.onActivationRequested = {
+            musicPlayer.yieldToOtherPlayer()
+            radioPlayer.stopSilently()
+        }
         AliceOrbFrames.preloadAsync(this)
         overlayManager = AliceOverlayManager(this).apply {
-            setLauncherForeground(isLauncherForeground)
+            setLauncherForeground(isLauncherForeground || wizardVisible)
             start()
         }
         volumeOverlayManager = VolumeOverlayManager(this).apply { start() }
         bleRemoteManager = BleRemoteManager(this)
         remoteVoiceCapture = RemoteVoiceCapture(this) { bleRemoteManager?.findTargetDevice() }
+        a2dpModeEnabled = try {
+            getSharedPreferences("openstation_bt", Context.MODE_PRIVATE).getBoolean("a2dp_enabled", false)
+        } catch (_: Throwable) { false }
+        try {
+            BluetoothAdapter.getDefaultAdapter()?.let { ensureA2dpSinkProxy(it) }
+        } catch (_: Throwable) {}
         bleRemoteManager?.startReconnect()
         startForegroundNotification()
         running = true
@@ -299,9 +466,8 @@ class StationAudioService : Service() {
             val vf = IntentFilter().apply {
                 addAction(ACTION_VOLUME_CHANGED)
                 addAction(ACTION_STREAM_MUTE_CHANGED)
-                addAction(ACTION_AVRCP_VOLUME_EVENT)
             }
-            registerReceiver(volumeReceiver, vf)
+            registerReceiverCompat(volumeReceiver, vf, exported = true)
         } catch (t: Throwable) {
             Log.w(TAG, "register volumeReceiver failed: ${t.message}")
         }
@@ -313,16 +479,33 @@ class StationAudioService : Service() {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(BluetoothAdapter.ACTION_SCAN_MODE_CHANGED)
             }
-            registerReceiver(btEventReceiver, bf)
+            registerReceiverCompat(btEventReceiver, bf, exported = true)
         } catch (t: Throwable) {
             Log.w(TAG, "register btEventReceiver failed: ${t.message}")
+        }
+        try {
+            registerReceiverCompat(
+                btVolumeReceiver, IntentFilter(BtVolumeSyncPolicy.ACTION_AVRCP_VOLUME_EVENT), exported = false
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "register btVolumeReceiver failed: ${t.message}")
+        }
+        try {
+            val sf = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            registerReceiverCompat(screenStateReceiver, sf, exported = true)
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) reportScreenStateToDaemon(pm.isInteractive)
+        } catch (t: Throwable) {
+            Log.w(TAG, "register screenStateReceiver failed: ${t.message}")
         }
         initEqualizer()
         applyEqPreset(currentPreset)
         startUdpCommandLoop()
         startVisualizerLoop()
         startVolumeSyncLoop()
-        thread(isDaemon = true) { syncBluetoothAdapterState() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -353,6 +536,10 @@ class StationAudioService : Service() {
 
     override fun onDestroy() {
         running = false
+        panel.close()
+        localSpeech.close()
+        dspHandler.removeCallbacksAndMessages(null)
+        dspThread.quitSafely()
         bleRemoteManager?.stopReconnect()
         if (instance === this) instance = null
         try { overlayManager?.stop() } catch (_: Throwable) {}
@@ -365,6 +552,8 @@ class StationAudioService : Service() {
         bleRemoteManager = null
         try { unregisterReceiver(volumeReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(btEventReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(btVolumeReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(screenStateReceiver) } catch (_: Throwable) {}
         try { volPushHandler?.removeCallbacks(pendingVolPush) } catch (_: Throwable) {}
         try { volPushThread?.quitSafely() } catch (_: Throwable) {}
         volPushHandler = null
@@ -373,10 +562,20 @@ class StationAudioService : Service() {
         try { specUdpSocket?.close() } catch (_: Throwable) {}
         specUdpSocket = null
         try { musicPlayer.release() } catch (_: Throwable) {}
-        releaseEffects()
-        try { visualizer?.release() } catch (_: Throwable) {}
-        visualizerActive = false
-        stopAmbientRadio()
+        try { radioPlayer.release() } catch (_: Throwable) {}
+        try { soundCloudPlayer.release() } catch (_: Throwable) {}
+        try {
+            val p = a2dpSinkProxy
+            a2dpSinkProxy = null
+            a2dpSinkRequested = false
+            if (p != null) BluetoothAdapter.getDefaultAdapter()?.closeProfileProxy(11, p)
+        } catch (_: Throwable) {}
+        synchronized(dspGuard) { releaseEffects() }
+        synchronized(visualizerLock) {
+            try { visualizer?.release() } catch (_: Throwable) {}
+            visualizer = null
+            visualizerActive = false
+        }
         super.onDestroy()
     }
 
@@ -398,23 +597,8 @@ class StationAudioService : Service() {
     }
 
     private fun initEqualizer() {
-        try {
-            val cfg = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,
-                true, bandFreqs.size,
-                false, 0,
-                false, 0,
-                true
-            ).build()
-            val dp = DynamicsProcessing(0, 0, cfg)
-            dp.enabled = true
-            dynProc = dp
-            eqBackend = "DynamicsProcessing(API28)"
-            Log.i(TAG, "Initialized global DynamicsProcessing on session 0")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && initDynamicsProcessing()) {
             return
-        } catch (t: Throwable) {
-            Log.w(TAG, "DynamicsProcessing session 0 unavailable (${t.message}), trying Equalizer+BassBoost")
         }
 
         try {
@@ -432,8 +616,54 @@ class StationAudioService : Service() {
         }
     }
 
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun initDynamicsProcessing(): Boolean {
+        try {
+            val cfg = DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                2,
+                true, bandFreqs.size,
+                true, DspEffectMapper.DEFAULT_MBC_CUTOFFS.size,
+                true, DspEffectMapper.DEFAULT_POST_EQ_FREQS.size,
+                true
+            ).build()
+            val dp = DynamicsProcessing(0, 0, cfg)
+            dp.enabled = true
+            dynProc = dp
+            dynHasFullDsp = true
+            eqBackend = "DynamicsProcessing(API28+MBC)"
+            Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq+Limiter) on session 0")
+            return true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Full multi-stage DynamicsProcessing unavailable (${t.message}), trying PreEq+Limiter")
+        }
+
+        try {
+            val cfg = DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                2,
+                true, bandFreqs.size,
+                false, 0,
+                false, 0,
+                true
+            ).build()
+            val dp = DynamicsProcessing(0, 0, cfg)
+            dp.enabled = true
+            dynProc = dp
+            dynHasFullDsp = false
+            eqBackend = "DynamicsProcessing(API28)"
+            Log.i(TAG, "Initialized global DynamicsProcessing (PreEq+Limiter) on session 0")
+            return true
+        } catch (t: Throwable) {
+            Log.w(TAG, "DynamicsProcessing session 0 unavailable (${t.message}), trying Equalizer+BassBoost")
+        }
+        return false
+    }
+
     private fun releaseEffects() {
-        try { dynProc?.release() } catch (_: Throwable) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try { (dynProc as? DynamicsProcessing)?.release() } catch (_: Throwable) {}
+        }
         dynProc = null
         try { legacyEq?.release() } catch (_: Throwable) {}
         legacyEq = null
@@ -445,7 +675,22 @@ class StationAudioService : Service() {
         applyEq(preset, null, 20)
     }
 
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun applyPreEqToDynamicsProcessing(effectiveBands: FloatArray): Boolean {
+        val dp = dynProc as? DynamicsProcessing ?: return false
+        val eq = DynamicsProcessing.Eq(true, true, bandFreqs.size)
+        for (i in bandFreqs.indices) {
+            eq.setBand(i, DynamicsProcessing.EqBand(true, bandFreqs[i], effectiveBands[i]))
+        }
+        dp.setPreEqAllChannelsTo(eq)
+        return true
+    }
+
+    private fun isAnyMusicPlayingFast(): Boolean =
+        musicPlayer.isPlayingFast() || radioPlayer.isPlayingFast() || soundCloudPlayer.isPlayingFast()
+
     fun applyEq(preset: String, customBands: FloatArray? = null, bassBoostPct: Int = 20) {
+        synchronized(dspGuard) {
         currentPreset = preset
         val gainsDb = EqBandSelection.resolve(customBands) { when (preset) {
             "flat" -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
@@ -458,18 +703,13 @@ class StationAudioService : Service() {
             else -> floatArrayOf(1.0f, 1.5f, 1.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 1.5f) // "balanced"
         } }
 
-        try {
-            dynProc?.let { dp ->
-                val eq = DynamicsProcessing.Eq(true, true, bandFreqs.size)
-                for (i in bandFreqs.indices) {
-                    val g = if (i < gainsDb.size) gainsDb[i] else 0f
-                    eq.setBand(i, DynamicsProcessing.EqBand(true, bandFreqs[i], g))
-                }
-                dp.setPreEqAllChannelsTo(eq)
-                return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynProc != null) {
+            try {
+                val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, bassBoostPct)
+                if (applyPreEqToDynamicsProcessing(effectiveBands)) return@synchronized
+            } catch (t: Throwable) {
+                Log.w(TAG, "DynamicsProcessing apply error: ${t.message}")
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "DynamicsProcessing apply error: ${t.message}")
         }
 
         try {
@@ -492,6 +732,7 @@ class StationAudioService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "Legacy EQ apply error: ${t.message}")
         }
+        }
     }
 
     private fun startUdpCommandLoop() {
@@ -504,12 +745,12 @@ class StationAudioService : Service() {
                         bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 8086))
                     }
                     udpSocket = sock
-                    val buf = ByteArray(4096)
+                    val buf = ByteArray(32768)
                     while (running) {
                         val pkt = DatagramPacket(buf, buf.size)
                         sock.receive(pkt)
                         val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                        handleUdpJson(msg)
+                        handleUdpJson(msg,sock,pkt)
                     }
                 } catch (t: Throwable) {
                     if (running) {
@@ -524,10 +765,16 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun handleUdpJson(raw: String) {
+    private fun handleUdpJson(raw: String, socket: DatagramSocket, packet: DatagramPacket) {
         try {
             val obj = JSONObject(raw)
             when (obj.optString("cmd")) {
+                "panel" -> panel.request(obj,socket,packet.address,packet.port)
+                "local_library" -> musicPlayer.playLocalLibrary(obj.optString("query", ""))
+                "local_say" -> handler.post {
+                    if (running) localSpeech.say(obj.optLong("id"),obj.optString("text"),obj.optBoolean("pc"))
+                }
+                "local_silence" -> handler.post { if (running) localSpeech.stop() }
                 "remote_voice_start" -> remoteVoiceCapture?.start()
                 "remote_voice_stop" -> remoteVoiceCapture?.stop()
                 "eq" -> {
@@ -541,6 +788,9 @@ class StationAudioService : Service() {
                     applyEq(preset, customBands, bb)
                     Log.i(TAG, "Applied EQ via daemon -> $preset, bassBoost=$bb")
                 }
+                "dsp" -> {
+                    applyDspCommand(obj)
+                }
                 "style_sync" -> {
                     val clk = obj.optString("clockStyle", "")
                     val vis = obj.optString("visualizerStyle", "")
@@ -548,7 +798,8 @@ class StationAudioService : Service() {
                     LiveOrbState.updateStyles(clk, vis, autoVis)
                     val aName = obj.optString("assistantName", "")
                     val aVoice = obj.optString("voiceName", "")
-                    LiveOrbState.updateAssistantPersona(aName, aVoice)
+                    val aGender = if (obj.has("voiceGender")) obj.optString("voiceGender", "") else null
+                    LiveOrbState.updateAssistantPersona(aName, aVoice, aGender)
                     Log.i(TAG, "Synced styles: clock=$clk, vis=$vis, autoVis=$autoVis, name=$aName")
                 }
                 "weather_event" -> {
@@ -566,6 +817,9 @@ class StationAudioService : Service() {
                     val pkg = obj.optString("package")
                     if (pkg.isNotEmpty()) launchPackage(pkg)
                 }
+                "launch_market" -> {
+                    openMarketActivity()
+                }
                 "cec" -> {
                     val act = obj.optString("action")
                     Log.i(TAG, "CEC command notice: $act")
@@ -573,60 +827,46 @@ class StationAudioService : Service() {
                         wakeScreen()
                     }
                 }
-                "volume_step" -> {
+                "volume_step" -> queueVolumeCommand(obj) {
                     val dir = obj.optInt("dir", 1)
                     val steps = obj.optInt("steps", 1).coerceIn(1, 5)
                     val showUi = obj.optBoolean("showUi", false)
                     val showOsd = obj.optBoolean("showOsd", true)
-                    lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
-                    val direction = if (dir >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                    for (i in 0 until steps) {
-                        // Adjust STREAM_SYSTEM so AvrcpControllerStateMachine receives
-                        // VOLUME_CHANGED_ACTION (stream=1) and syncs volume to BT PC/phone;
-                        // on Yandex Station Max STREAM_SYSTEM is aliased to STREAM_MUSIC.
-                        audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, direction, flags)
+                    val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                    val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val targetIdx = if (obj.has("percent")) {
+                        BtVolumeSyncPolicy.percentToStreamIndex(obj.optInt("percent", 50), maxV)
+                    } else {
+                        val delta = if (dir >= 0) steps else -steps
+                        (cur + delta).coerceIn(0, maxV)
                     }
-                    val curS = audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM)
-                    val maxS = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
-                    val maxM = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                    val targetM = ((curS.toDouble() / maxS) * maxM).roundToInt().coerceIn(0, maxM)
-                    if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != targetM) {
-                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetM, flags)
-                    }
+                    recordRemoteVolumeCommand(targetIdx)
+                    applyStreamVolumeUniform(targetIdx, maxV, flags, unmuteIfPositive = targetIdx > 0)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) showCurrentVolumeOverlay()
                 }
                 "audio_route" -> {
                     val route = obj.optString("route", "auto")
-                    val params = when (route) {
-                        "hdmi" -> "Audio hdmi-out mute=0;speaker_mute=1"
-                        "headphones" -> "Audio hdmi-out mute=1;speaker_mute=1"
-                        else -> "Audio hdmi-out mute=1;speaker_mute=0"
-                    }
+                    val params = AudioRoutePolicy.halParameters(
+                        route, obj.optBoolean("hdmiActive", route == "hdmi"), obj.optInt("percent", 100)
+                    )
                     try {
                         audioManager.setParameters(params)
+                        Log.i(TAG, "Synced Android audio HAL route=$route, $params")
                     } catch (t: Throwable) {
                         Log.w(TAG, "Audio route parameters failed: ${t.message}")
                     }
-                    Log.i(TAG, "Synced Android audio HAL parameters for route=$route")
                 }
-                "volume_set" -> {
+                "volume_set" -> queueVolumeCommand(obj) {
                     val pct = obj.optInt("percent", 50).coerceIn(0, 100)
                     val showUi = obj.optBoolean("showUi", false)
                     val showOsd = obj.optBoolean("showOsd", true)
-                    lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
-                    val maxS = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
-                    val idxS = ((pct / 100.0) * maxS).roundToInt().coerceIn(0, maxS)
                     val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                    val idx = ((pct / 100.0) * maxV).roundToInt().coerceIn(0, maxV)
+                    val idx = BtVolumeSyncPolicy.percentToStreamIndex(pct, maxV)
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
-                    // Set STREAM_SYSTEM first so AudioService emits VOLUME_CHANGED_ACTION
-                    // for stream=1, which triggers AVRCP Absolute Volume update to BT PC/phone.
-                    audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, idxS, flags)
-                    if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != idx) {
-                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, flags)
-                    }
+                    recordRemoteVolumeCommand(idx)
+                    applyStreamVolumeUniform(idx, maxV, flags, unmuteIfPositive = pct > 0)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) {
                         val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
@@ -697,10 +937,54 @@ class StationAudioService : Service() {
                     handler.post { openYouTube(query, play) }
                 }
                 "launch_music" -> {
-                    openYandexMusicActivity(obj.optString("tab", ""), obj.optBoolean("openLogin", false))
+                    openYandexMusicActivity(
+                        tab = obj.optString("tab", ""),
+                        openLogin = obj.optBoolean("openLogin", false),
+                        provider = obj.optString("provider", "")
+                    )
+                }
+                "launch_sc_login" -> {
+                    openYandexMusicActivity(provider = "soundcloud", openScLogin = true)
+                }
+                "sc_play" -> {
+                    val trackObj = obj.optJSONObject("track")
+                    if (trackObj != null) {
+                        soundCloudPlayer.playTracks(
+                            trackObj,
+                            obj.optJSONArray("queue"),
+                            obj.optString("sourceLabel", "SoundCloud")
+                        )
+                    }
+                }
+                "sc_action" -> {
+                    val act = obj.optString("action", "")
+                    if (act.isNotEmpty()) soundCloudPlayer.handleAction(act, obj)
+                }
+                "launch_radio" -> {
+                    openRadioActivity()
+                }
+                "radio_play" -> {
+                    val st = RadioPlayer.Station(
+                        id = obj.optString("id", ""),
+                        name = obj.optString("name", "Интернет-радио"),
+                        genre = obj.optString("genre", "Эфир"),
+                        url = obj.optString("url", ""),
+                        codec = obj.optString("codec", "STREAM"),
+                        bitrate = obj.optInt("bitrate", 0),
+                        favorite = obj.optBoolean("favorite", false)
+                    )
+                    if (st.url.isNotBlank()) {
+                        radioPlayer.playStation(st)
+                    }
+                    if (obj.optBoolean("openUi", false)) {
+                        openRadioActivity()
+                    }
+                }
+                "radio_action" -> {
+                    val act = obj.optString("action", "")
+                    if (act.isNotEmpty()) handleRadioTransport(act)
                 }
                 "play_my_wave" -> {
-                    stopAmbientRadio()
                     val mood = obj.optString("mood", "any")
                     val seed = obj.optString("seed", "")
                     val openUi = obj.optBoolean("openUi", false)
@@ -708,21 +992,12 @@ class StationAudioService : Service() {
                     if (openUi) openYandexMusicActivity("wave")
                 }
                 "play_query" -> {
-                    stopAmbientRadio()
                     val q = obj.optString("query", "")
+                    val trackTitle = obj.optString("trackTitle", "")
+                    val artist = obj.optString("artist", "")
                     val openUi = obj.optBoolean("openUi", false)
-                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true)
+                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true, trackTitle = trackTitle, artist = artist)
                     if (openUi) openYandexMusicActivity("search")
-                }
-                "radio_play" -> {
-                    val mode = obj.optString("mode", "ambient")
-                    val preset = obj.optString("preset", "rain")
-                    val customUrl = obj.optString("url", "")
-                    val sleepMin = obj.optInt("sleepMinutes", 0).coerceIn(0, 480)
-                    startAmbientRadio(mode, preset, customUrl, sleepMin)
-                }
-                "radio_stop" -> {
-                    stopAmbientRadio(showToast = true, toastText = "Воспроизведение остановлено")
                 }
                 "music_oauth" -> {
                     val tok = obj.optString("token", "").trim()
@@ -734,14 +1009,28 @@ class StationAudioService : Service() {
                 "music_duck" -> {
                     val duck = obj.optBoolean("duck", false)
                     musicPlayer.setDuck(duck)
+                    radioPlayer.setDuck(duck)
+                    soundCloudPlayer.setDuck(duck)
                 }
                 "music_action" -> {
                     val act = obj.optString("action", "")
+                    val svc = obj.optString("service", "")
+                    val seekSc = svc.equals("soundcloud", ignoreCase = true) ||
+                        (!svc.equals("yandex", ignoreCase = true) && soundCloudPlayer.isActiveOwner())
                     if (act == "SEEK_BY") {
                         val seconds = obj.optInt("seconds", 0)
-                        if (seconds in -600..600 && seconds != 0) musicPlayer.seekBy(seconds * 1000L)
+                        if (seconds in -600..600 && seconds != 0) {
+                            if (seekSc) soundCloudPlayer.seekBy(seconds * 1000L)
+                            else musicPlayer.seekBy(seconds * 1000L)
+                        }
+                    } else if (act == "SEEK_TO") {
+                        val seconds = obj.optInt("seconds", -1)
+                        if (seconds in 0..36000) {
+                            if (seekSc) soundCloudPlayer.seekTo(seconds * 1000L)
+                            else musicPlayer.seekTo(seconds * 1000L)
+                        }
                     } else if (act.isNotEmpty()) {
-                        handleMusicAction(act)
+                        handleMusicAction(act, svc)
                     }
                 }
                 "assistant_event" -> {
@@ -758,6 +1047,12 @@ class StationAudioService : Service() {
                     val mic = obj.optDouble("micRms", 0.0).toFloat()
                     LiveOrbState.updateVoiceLevel(st, tts, mic)
                 }
+                "sleep_state" -> {
+                    val asleep = obj.optBoolean("asleep", false)
+                    if (asleep) {
+                        pauseMediaForSleep()
+                    }
+                }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Bad UDP command: ${t.message}")
@@ -765,6 +1060,7 @@ class StationAudioService : Service() {
     }
 
     private fun applyDiscoverableNow(adapter: BluetoothAdapter, durationSec: Int) {
+        if (!checkBluetoothPermission()) return
         try {
             if (adapter.name != "OpenStation Max") {
                 adapter.name = "OpenStation Max"
@@ -785,26 +1081,114 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun ensureA2dpSinkProxy(adapter: BluetoothAdapter?) {
+        if (adapter == null || !adapter.isEnabled || a2dpSinkProxy != null || a2dpSinkRequested) return
+        a2dpSinkRequested = true
+        try {
+            val ok = adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    if (!checkBluetoothPermission()) return
+                    a2dpSinkProxy = proxy
+                    val connected = try { proxy.connectedDevices ?: emptyList() } catch (_: Throwable) { emptyList() }
+                    val audioConnected = connected.firstOrNull { isAudioClassicDevice(it) }
+                    if (audioConnected != null) {
+                        a2dpModeEnabled = true
+                        a2dpDeviceName = try { audioConnected.name.orEmpty() } catch (_: Throwable) { "" }
+                        syncCurrentMusicToSystemStream()
+                    }
+                    thread(isDaemon = true) { syncBluetoothAdapterState() }
+                }
+
+                override fun onServiceDisconnected(profile: Int) {
+                    a2dpSinkProxy = null
+                    a2dpSinkRequested = false
+                }
+            }, 11 /* BluetoothProfile.A2DP_SINK */)
+            if (!ok) a2dpSinkRequested = false
+        } catch (t: Throwable) {
+            a2dpSinkRequested = false
+            Log.w(TAG, "getProfileProxy(A2DP_SINK) failed: ${t.message}")
+        }
+    }
+
+    private fun isAudioClassicDevice(dev: BluetoothDevice?): Boolean {
+        if (!checkBluetoothPermission()) return false
+        if (dev == null) return false
+        val devName = try { dev.name.orEmpty() } catch (_: Throwable) { "" }
+        if (bleRemoteManager?.isYandexRemoteName(devName) == true) return false
+        val devType = try { dev.type } catch (_: Throwable) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
+        if (devType == BluetoothDevice.DEVICE_TYPE_LE) return false
+        val major = try { dev.bluetoothClass?.majorDeviceClass ?: 0 } catch (_: Throwable) { 0 }
+        if (major == BluetoothClass.Device.Major.PERIPHERAL) return false
+        return true
+    }
+
+    private fun applyA2dpProfileEnabled(adapter: BluetoothAdapter, enableA2dp: Boolean) {
+        if (!checkBluetoothPermission()) return
+        ensureA2dpSinkProxy(adapter)
+        val proxy = a2dpSinkProxy
+        val prio = if (enableA2dp) 100 else 0 // BluetoothProfile.PRIORITY_ON / PRIORITY_OFF
+        val targets = LinkedHashMap<String, BluetoothDevice>()
+        try {
+            proxy?.connectedDevices?.forEach { if (isAudioClassicDevice(it)) targets[it.address] = it }
+        } catch (_: Throwable) {}
+        try {
+            adapter.bondedDevices?.forEach { if (isAudioClassicDevice(it)) targets[it.address] = it }
+        } catch (_: Throwable) {}
+
+        if (proxy != null && targets.isNotEmpty()) {
+            val setPrio = try {
+                proxy.javaClass.getMethod("setPriority", BluetoothDevice::class.java, Int::class.javaPrimitiveType)
+            } catch (_: Throwable) { null }
+            val disconnect = try {
+                proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java)
+            } catch (_: Throwable) { null }
+            for (dev in targets.values) {
+                try { setPrio?.invoke(proxy, dev, prio) } catch (t: Throwable) {
+                    Log.w(TAG, "A2DP setPriority(${dev.address}, $prio) failed: ${t.message}")
+                }
+                if (!enableA2dp) {
+                    try { disconnect?.invoke(proxy, dev) } catch (t: Throwable) {
+                        Log.w(TAG, "A2DP disconnect(${dev.address}) failed: ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleBluetoothCommand(action: String, durationSec: Int) {
+        if (!checkBluetoothPermission()) return
         try {
             val adapter = BluetoothAdapter.getDefaultAdapter()
             if (adapter == null) {
                 Log.w(TAG, "BluetoothAdapter is null on this device")
                 return
             }
+            val btPrefs = getSharedPreferences("openstation_bt", Context.MODE_PRIVATE)
 
             when (action.lowercase()) {
                 "enable", "discoverable", "on" -> {
                     val dur = durationSec.coerceIn(30, 3600)
+                    a2dpModeEnabled = true
+                    btPrefs.edit().putBoolean("a2dp_enabled", true).apply()
                     if (!adapter.isEnabled) {
                         pendingBtDiscoverableSec = dur
                         pendingBtDiscoverableUntilMs = SystemClock.elapsedRealtime() + 25000L
-                        adapter.enable()
-                        Log.i(TAG, "Bluetooth adapter enabling (queued DISCOVERABLE $dur sec)...")
+                        if (!adapter.enable()) {
+                            pendingBtDiscoverableSec = 0
+                            a2dpModeEnabled = false
+                            btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
+                            Log.w(TAG, "Bluetooth adapter rejected enable request")
+                            syncBluetoothAdapterState()
+                            return
+                        }
+                        Log.i(TAG, "Bluetooth adapter enabling (queued A2DP DISCOVERABLE $dur sec)...")
                     } else {
                         pendingBtDiscoverableSec = 0
+                        applyA2dpProfileEnabled(adapter, true)
                         applyDiscoverableNow(adapter, dur)
                     }
+                    thread(isDaemon = true) { syncBluetoothAdapterState() }
 
                     handler.post {
                         volumeOverlayManager?.showToastPill(
@@ -815,8 +1199,39 @@ class StationAudioService : Service() {
                         )
                     }
                 }
-                "disable", "off" -> {
+                "disable", "off", "a2dp_off" -> {
+                    // Disable ONLY A2DP Sink audio streaming + discoverability; keep BT/BLE adapter up so BLE remote never disconnects
                     pendingBtDiscoverableSec = 0
+                    a2dpModeEnabled = false
+                    a2dpDeviceName = ""
+                    btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
+                    if (adapter.isEnabled) {
+                        applyA2dpProfileEnabled(adapter, false)
+                        try {
+                            val setScanMode = adapter.javaClass.getMethod(
+                                "setScanMode",
+                                Int::class.javaPrimitiveType,
+                                Int::class.javaPrimitiveType
+                            )
+                            setScanMode.invoke(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE, 0)
+                        } catch (_: Throwable) {}
+                    }
+                    Log.i(TAG, "Bluetooth A2DP Sink disabled (BT/BLE adapter kept active for remote)")
+                    thread(isDaemon = true) { syncBluetoothAdapterState() }
+                    handler.post {
+                        volumeOverlayManager?.showToastPill(
+                            "BT-КОЛОНКА ОТКЛЮЧЕНА",
+                            "A2DP отключён · BLE-пульт активен",
+                            "#F87171",
+                            2600L
+                        )
+                    }
+                }
+                "disable_adapter" -> {
+                    pendingBtDiscoverableSec = 0
+                    a2dpModeEnabled = false
+                    a2dpDeviceName = ""
+                    btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
                     try {
                         val setScanMode = adapter.javaClass.getMethod(
                             "setScanMode",
@@ -826,15 +1241,8 @@ class StationAudioService : Service() {
                         setScanMode.invoke(adapter, BluetoothAdapter.SCAN_MODE_NONE, 0)
                     } catch (_: Throwable) {}
                     adapter.disable()
-                    Log.i(TAG, "Bluetooth adapter disabled")
-                    handler.post {
-                        volumeOverlayManager?.showToastPill(
-                            "BLUETOOTH ВЫКЛЮЧЕН",
-                            "Режим беспроводной колонки отключён",
-                            "#F87171",
-                            2600L
-                        )
-                    }
+                    Log.i(TAG, "Bluetooth adapter fully disabled on explicit request")
+                    thread(isDaemon = true) { syncBluetoothAdapterState() }
                 }
             }
         } catch (t: Throwable) {
@@ -842,16 +1250,49 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun openYandexMusicActivity(tab: String = "", openLogin: Boolean = false) {
+    private fun openMarketActivity() {
+        handler.post {
+            try {
+                val i = Intent(this, MarketActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Cannot launch MarketActivity: ${t.message}")
+            }
+        }
+    }
+
+    private fun openYandexMusicActivity(
+        tab: String = "",
+        openLogin: Boolean = false,
+        provider: String = "",
+        openScLogin: Boolean = false
+    ) {
         try {
             val i = Intent(this, YandexMusicActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 if (tab.isNotBlank()) putExtra("tab", tab)
                 if (openLogin) putExtra("open_login", true)
+                if (provider.isNotBlank()) putExtra("provider", provider)
+                if (openScLogin) putExtra("open_sc_login", true)
             }
             startActivity(i)
         } catch (t: Throwable) {
             Log.w(TAG, "Cannot launch YandexMusicActivity: ${t.message}")
+        }
+    }
+
+    private fun openRadioActivity() {
+        handler.post {
+            try {
+                val i = Intent(this, RadioActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Cannot launch RadioActivity: ${t.message}")
+            }
         }
     }
 
@@ -880,227 +1321,86 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun handleMusicAction(rawAction: String) {
-        when (rawAction.trim().uppercase()) {
-            "PLAY", "PLAY_PAUSE", "TOGGLE" -> {
-                stopAmbientRadio()
-                musicPlayer.togglePlayPause()
+    private fun handleRadioTransport(rawAction: String) {
+        val act = rawAction.trim().uppercase()
+        when (act) {
+            "PLAY", "PLAY_PAUSE", "TOGGLE" -> radioPlayer.togglePlayPause()
+            "RESUME", "PLAY_ONLY" -> radioPlayer.resume()
+            "PAUSE" -> radioPlayer.pause()
+            "STOP" -> radioPlayer.stop()
+            "MOVE_FORWARD", "NEXT" -> {
+                thread(name = "RadioNext", isDaemon = true) {
+                    postJsonToDaemon("/api/radio/command", JSONObject().put("action", "next"))
+                }
             }
-            "RESUME", "PLAY_ONLY" -> {
-                stopAmbientRadio()
-                musicPlayer.play()
+            "MOVE_BACKWARD", "PREV", "PREVIOUS" -> {
+                thread(name = "RadioPrev", isDaemon = true) {
+                    postJsonToDaemon("/api/radio/command", JSONObject().put("action", "prev"))
+                }
             }
+            "LIKE" -> {
+                val sid = radioPlayer.currentStationId()
+                if (sid.isNotBlank()) {
+                    val wasFav = radioPlayer.getSnapshot().currentTrack?.liked ?: false
+                    val nextFav = !wasFav
+                    radioPlayer.updateFavoriteState(sid, nextFav)
+                    thread(name = "RadioFav", isDaemon = true) {
+                        postJsonToDaemon(
+                            "/api/radio/stations",
+                            JSONObject().put("action", "favorite").put("id", sid).put("favorite", nextFav)
+                        )
+                    }
+                }
+            }
+            else -> Log.w(TAG, "Unknown radio_action: $rawAction")
+        }
+    }
+
+    fun activeMusicSnapshot(): YmPlayerSnapshot = when {
+        radioPlayer.isActiveOwner() -> radioPlayer.getSnapshot()
+        soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.getSnapshot()
+        else -> musicPlayer.getSnapshot()
+    }
+
+    fun dispatchMusicAction(rawAction: String) = handleMusicAction(rawAction)
+
+    private fun handleMusicAction(rawAction: String, service: String = "") {
+        val act = rawAction.trim().uppercase()
+        if (act == "PAUSE_ALL") {
+            musicPlayer.pause()
+            radioPlayer.pause()
+            soundCloudPlayer.pause()
+            return
+        }
+        if (MusicActionRouting.shouldForwardToRadio(act, service, radioPlayer.isActiveOwner())) {
+            handleRadioTransport(act)
+            return
+        }
+        if (MusicActionRouting.shouldForwardToSoundCloud(act, service, soundCloudPlayer.isActiveOwner())) {
+            soundCloudPlayer.handleAction(if (act == "LIKE") "TOGGLE_LIKE" else act)
+            return
+        }
+        when (act) {
+            "PLAY", "PLAY_PAUSE", "TOGGLE" -> musicPlayer.togglePlayPause()
+            "RESUME", "PLAY_ONLY" -> musicPlayer.play()
             "PAUSE" -> musicPlayer.pause()
-            "STOP" -> {
-                stopAmbientRadio()
-                musicPlayer.stop()
-            }
+            "STOP" -> musicPlayer.stop()
             "MOVE_FORWARD", "NEXT" -> musicPlayer.next()
             "MOVE_BACKWARD", "PREV", "PREVIOUS" -> musicPlayer.prev()
             "LIKE" -> musicPlayer.toggleLikeCurrent()
             "DISLIKE" -> musicPlayer.dislikeCurrent()
-            "PLAY_LIKED", "LIKED" -> {
-                stopAmbientRadio()
-                musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
-            }
-            "PLAY_CHART", "CHART" -> {
-                stopAmbientRadio()
-                musicPlayer.playChartTracks()
-            }
-            "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> {
-                stopAmbientRadio()
-                musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)
-            }
+            "SHUFFLE", "SHUFFLE_TOGGLE" -> musicPlayer.toggleShuffle()
+            "SHUFFLE_ON" -> musicPlayer.setShuffle(true)
+            "SHUFFLE_OFF" -> musicPlayer.setShuffle(false)
+            "PLAY_LIKED", "LIKED" -> musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
+            "PLAY_CHART", "CHART" -> musicPlayer.playChartTracks()
+            "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)
             else -> Log.w(TAG, "Unknown music_action: $rawAction")
         }
     }
 
-    private fun stopAmbientRadio(showToast: Boolean = false, toastText: String = "") {
-        radioGen.incrementAndGet()
-        handler.removeCallbacks(sleepStopRunnable)
-        synchronized(radioLock) {
-            ambientThread?.interrupt()
-            ambientThread = null
-            try { radioPlayer?.stop() } catch (_: Throwable) {}
-            try { radioPlayer?.release() } catch (_: Throwable) {}
-            radioPlayer = null
-        }
-        if (showToast && toastText.isNotEmpty()) {
-            volumeOverlayManager?.showToastPill("РАДИО / СОН", toastText, "#00D4FF", 2600L)
-        }
-    }
-
-    private fun startAmbientRadio(mode: String, rawPreset: String, customUrl: String, sleepMinutes: Int) {
-        val preset = rawPreset.trim().lowercase().ifEmpty { if (mode == "radio") "relax_fm" else "rain" }
-        stopAmbientRadio()
-        try {
-            if (musicPlayer.getSnapshot().playing) musicPlayer.pause()
-        } catch (_: Throwable) {}
-        val gen = radioGen.incrementAndGet()
-
-        val stationInfo = radioStations[preset]
-        val isRadio = (mode == "radio") || customUrl.isNotBlank() || stationInfo != null
-        val timerSuffix = if (sleepMinutes > 0) " · таймер $sleepMinutes мин" else ""
-
-        if (isRadio) {
-            val streamUrl = customUrl.trim().ifEmpty { stationInfo?.second ?: radioStations["relax_fm"]!!.second }
-            val stationTitle = if (customUrl.isNotBlank()) "Радио" else (stationInfo?.first ?: "Радио")
-            volumeOverlayManager?.showToastPill("ИНТЕРНЕТ-РАДИО", "$stationTitle$timerSuffix", "#00D4FF", 3200L)
-            synchronized(radioLock) {
-                if (radioGen.get() != gen) return
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    setOnPreparedListener { readyMp ->
-                        if (radioGen.get() == gen) {
-                            try { readyMp.start() } catch (t: Throwable) {
-                                Log.w(TAG, "MediaPlayer start failed: ${t.message}")
-                            }
-                        } else {
-                            try { readyMp.release() } catch (_: Throwable) {}
-                        }
-                    }
-                    setOnErrorListener { errMp, what, extra ->
-                        Log.w(TAG, "Radio stream error (preset=$preset what=$what extra=$extra)")
-                        if (radioGen.get() == gen) {
-                            volumeOverlayManager?.showToastPill("РАДИО", "Ошибка потока $stationTitle", "#F87171", 2800L)
-                        }
-                        try { errMp.release() } catch (_: Throwable) {}
-                        synchronized(radioLock) { if (radioPlayer === errMp) radioPlayer = null }
-                        true
-                    }
-                }
-                radioPlayer = mp
-                try {
-                    mp.setDataSource(streamUrl)
-                    mp.prepareAsync()
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Radio setDataSource failed: ${t.message}")
-                    try { mp.release() } catch (_: Throwable) {}
-                    if (radioPlayer === mp) radioPlayer = null
-                }
-            }
-        } else {
-            val label = when (preset) {
-                "white_noise" -> "Белый шум"
-                "pink_noise" -> "Розовый шум"
-                "brown_noise" -> "Коричневый шум"
-                "ocean" -> "Шум океана"
-                else -> "Шум дождя"
-            }
-            volumeOverlayManager?.showToastPill("ЗВУКИ ДЛЯ СНА", "$label$timerSuffix", "#7C3AED", 3200L)
-            val t = thread(name = "AmbientSynth-$gen", isDaemon = true) {
-                val sampleRate = 22050
-                val minBuf = AudioTrack.getMinBufferSize(
-                    sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
-                )
-                val bufSamples = max(2048, minBuf / 2)
-                val pcm = ShortArray(bufSamples)
-                var track: AudioTrack? = null
-                try {
-                    track = AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setSampleRate(sampleRate)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .build()
-                        )
-                        .setBufferSizeInBytes(bufSamples * 2)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .build()
-                    if (radioGen.get() != gen) return@thread
-                    track.play()
-
-                    val rng = Random()
-                    var b0 = 0.0; var b1 = 0.0; var b2 = 0.0; var b3 = 0.0; var b4 = 0.0; var b5 = 0.0; var b6 = 0.0
-                    var brown = 0.0
-                    var dropEnv = 0.0
-                    var lfoPhase = 0.0
-                    val lfoInc = 2.0 * PI * 0.11 / sampleRate
-                    var fadeSamples = 0L
-                    val fadeTotal = sampleRate * 2L
-
-                    while (running && radioGen.get() == gen && !Thread.currentThread().isInterrupted) {
-                        for (i in 0 until bufSamples) {
-                            val w = rng.nextGaussian().coerceIn(-3.5, 3.5) * 0.35
-                            val raw = when (preset) {
-                                "white_noise" -> {
-                                    brown = 0.65 * brown + 0.35 * w
-                                    brown * 0.55
-                                }
-                                "brown_noise" -> {
-                                    brown = (brown + w * 0.06) * 0.992
-                                    brown * 1.4
-                                }
-                                "pink_noise", "rain", "ocean" -> {
-                                    b0 = 0.99886 * b0 + w * 0.0555179
-                                    b1 = 0.99332 * b1 + w * 0.0750759
-                                    b2 = 0.96900 * b2 + w * 0.1538520
-                                    b3 = 0.86650 * b3 + w * 0.3104856
-                                    b4 = 0.55000 * b4 + w * 0.5329522
-                                    b5 = -0.7616 * b5 - w * 0.0168980
-                                    val pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.14
-                                    b6 = w * 0.115926
-                                    when (preset) {
-                                        "rain" -> {
-                                            if (rng.nextInt(900) == 0) dropEnv = 0.35 + rng.nextDouble() * 0.35
-                                            val drop = dropEnv * w
-                                            dropEnv *= 0.992
-                                            pink * 0.72 + drop * 0.55
-                                        }
-                                        "ocean" -> {
-                                            lfoPhase += lfoInc
-                                            if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
-                                            val swell = 0.42 + 0.58 * (0.5 + 0.5 * sin(lfoPhase))
-                                            pink * swell
-                                        }
-                                        else -> pink
-                                    }
-                                }
-                                else -> w * 0.4
-                            }
-                            val fade = if (fadeSamples < fadeTotal) {
-                                fadeSamples++
-                                fadeSamples.toDouble() / fadeTotal
-                            } else 1.0
-                            val sample = (raw * fade * 11500.0).coerceIn(-32767.0, 32767.0).toInt()
-                            pcm[i] = sample.toShort()
-                        }
-                        if (radioGen.get() != gen) break
-                        track.write(pcm, 0, bufSamples)
-                    }
-                } catch (_: InterruptedException) {
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Ambient audio error: ${t.message}")
-                } finally {
-                    try { track?.stop() } catch (_: Throwable) {}
-                    try { track?.release() } catch (_: Throwable) {}
-                }
-            }
-            synchronized(radioLock) {
-                if (radioGen.get() == gen) ambientThread = t
-                else t.interrupt()
-            }
-        }
-
-        if (sleepMinutes > 0) {
-            handler.postDelayed(sleepStopRunnable, sleepMinutes * 60_000L)
-        }
-    }
-
     fun setLauncherForeground(fg: Boolean) {
-        overlayManager?.setLauncherForeground(fg)
+        overlayManager?.setLauncherForeground(fg || wizardVisible)
     }
 
     private fun startVolumeSyncLoop() {
@@ -1110,7 +1410,11 @@ class StationAudioService : Service() {
                 if (ok) syncBluetoothAdapterState()
                 if (ok && !initialMusicPushed) {
                     initialMusicPushed = true
-                    musicPlayer.emitSnapshot(forceDaemon = true)
+                    when {
+                        radioPlayer.isActiveOwner() -> radioPlayer.emitSnapshot(forceDaemon = true)
+                        soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.emitSnapshot(forceDaemon = true)
+                        else -> musicPlayer.emitSnapshot(forceDaemon = true)
+                    }
                     syncInitialAssistantState()
                 }
                 try {
@@ -1125,7 +1429,7 @@ class StationAudioService : Service() {
             val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-            val pct = if (muted || cur <= 0) 0 else ((cur * 100.0) / maxV).roundToInt().coerceIn(1, 100)
+            val pct = BtVolumeSyncPolicy.streamIndexToPercent(cur, maxV, muted)
             volumeOverlayManager?.showVolume(pct, muted)
         } catch (_: Throwable) {}
     }
@@ -1165,24 +1469,31 @@ class StationAudioService : Service() {
     }
 
     private fun syncBluetoothAdapterState() {
+        if (!checkBluetoothPermission(scan = true)) return
         try {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
             val state = adapter.state
             if (state != BluetoothAdapter.STATE_ON && state != BluetoothAdapter.STATE_OFF) return
-            val enabled = state == BluetoothAdapter.STATE_ON
-            val discoverable = enabled && adapter.scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
-            try {
-                val udpPayload = JSONObject()
-                    .put("cmd", "bt_adapter_state")
-                    .put("enabled", enabled)
-                    .put("discoverable", discoverable)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
-                sock.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName("127.0.0.1"), 8087))
-            } catch (_: Throwable) {}
+            val adapterOn = state == BluetoothAdapter.STATE_ON
+            if (adapterOn) ensureA2dpSinkProxy(adapter)
+            val discoverable = adapterOn && adapter.scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+            val connectedAudio = if (adapterOn) {
+                try { a2dpSinkProxy?.connectedDevices?.firstOrNull { isAudioClassicDevice(it) } } catch (_: Throwable) { null }
+            } else null
+            val a2dpConn = connectedAudio != null
+            if (a2dpConn) {
+                a2dpModeEnabled = true
+                a2dpDeviceName = try { connectedAudio?.name.orEmpty() } catch (_: Throwable) { "" }
+            } else if (!discoverable) {
+                a2dpDeviceName = ""
+            }
+            val a2dpOn = adapterOn && (a2dpModeEnabled || discoverable || a2dpConn)
             postJsonToDaemon("/api/bluetooth/adapter_state", JSONObject()
-                .put("enabled", enabled).put("discoverable", discoverable))
+                .put("enabled", a2dpOn)
+                .put("adapterEnabled", adapterOn)
+                .put("discoverable", discoverable)
+                .put("a2dpConnected", a2dpConn)
+                .put("a2dpDevice", a2dpDeviceName))
         } catch (t: Throwable) {
             Log.w(TAG, "Unable to read Bluetooth adapter state: ${t.message}")
         }
@@ -1209,69 +1520,166 @@ class StationAudioService : Service() {
             }
             conn.disconnect()
         } catch (_: Throwable) {}
+
+        try {
+            val pConn = (URL("http://127.0.0.1:8080/api/plugins").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 600
+                readTimeout = 600
+            }
+            if (pConn.responseCode == 200) {
+                val pTxt = pConn.inputStream.bufferedReader().use { it.readText() }
+                val arr = JSONObject(pTxt).optJSONArray("plugins")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val pl = arr.optJSONObject(i) ?: continue
+                        if (pl.optString("id") == "dsp") {
+                            val payload = pl.optJSONObject("runtime")?.optJSONObject("androidPayload")
+                            if (payload != null) applyDspCommand(payload)
+                            break
+                        }
+                    }
+                }
+            }
+            pConn.disconnect()
+        } catch (_: Throwable) {}
     }
 
-    private fun pushVolumeStateToDaemon(showOsd: Boolean, force: Boolean = false): Boolean {
+    private val dspThread = HandlerThread("StationDSP").apply { start() }
+    private val dspHandler = Handler(dspThread.looper)
+    private val dspGuard = Any()
+    private val adaptive = AdaptiveDsp()
+    private var dspBase: DspCommand? = null
+    private var dspSent: DspCommand? = null
+    @Volatile private var meterReductionQuarterDb = -1
+    private var autoBass = false
+    private var normalizeMix = false
+    private var rampStart: DspCommand? = null
+    private var rampTarget: DspCommand? = null
+    private var rampStep = 0
+
+    private fun mediaRms(): Int? = try {
+        synchronized(visualizerLock) {
+            val v = visualizer
+            if (v == null || !v.enabled || v.measurementMode != Visualizer.MEASUREMENT_MODE_PEAK_RMS) null
+            else {
+                val m = Visualizer.MeasurementPeakRms()
+                if (v.getMeasurementPeakRms(m) == Visualizer.SUCCESS && m.mPeak >= m.mRms &&
+                    m.mRms < 0 && m.mPeak <= 0) m.mRms else null
+            }
+        }
+    } catch (_: Throwable) { null }
+
+    private val rampFrame = object : Runnable {
+        @TargetApi(Build.VERSION_CODES.P)
+        override fun run() {
+            if (!running || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+            val start = rampStart ?: return
+            val target = rampTarget ?: return
+            val next = adaptive.blend(start, target, ++rampStep / 10f)
+            try {
+                synchronized(dspGuard) {
+                    if (!running) return
+                    val dp = dynProc as? DynamicsProcessing ?: return
+                    DspEffectMapper.applyToDynamicsProcessing(dp, next, dynHasFullDsp)
+                    dspSent = next
+                }
+                if (rampStep < 10) dspHandler.postDelayed(this, 24)
+            } catch (e: Throwable) {
+                rampTarget = null
+                Log.w(TAG, "DSP transition: " + e.message)
+            }
+        }
+    }
+
+    private val refreshDsp = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val base = dspBase ?: return
+            val normalize = base.enabled && normalizeMix
+            val rms = if (normalize) mediaRms() else null
+            val level = adaptive.meter(SystemClock.elapsedRealtime(), rms, normalize)
+            meterReductionQuarterDb = if (rms != null) (level * 4f).toInt() else -1
+            val volume = try {
+                100 * audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) /
+                    max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            } catch (_: Throwable) { 100 }
+            val target = adaptive.target(base, volume, autoBass && dynHasFullDsp, level)
+            if (target != rampTarget) {
+                dspHandler.removeCallbacks(rampFrame)
+                rampStart = dspSent ?: target
+                rampTarget = target
+                rampStep = if (rampStart == target) 9 else 0
+                dspHandler.post(rampFrame)
+            }
+            if (base.enabled && (autoBass || normalizeMix)) dspHandler.postDelayed(this, 350)
+        }
+    }
+
+    private fun applyDspCommand(obj: JSONObject) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !running) return
+        val cmd = DspEffectMapper.parseDspCommand(obj)
+        val bass = obj.optBoolean("autoBass", false)
+        val normalize = obj.optBoolean("normalizeMix", false)
+        dspHandler.post {
+            if (cmd == dspBase && autoBass == bass && normalizeMix == normalize && rampTarget != null) return@post
+            dspBase = cmd
+            autoBass = bass
+            normalizeMix = normalize
+            dspHandler.removeCallbacks(refreshDsp)
+            refreshDsp.run()
+        }
+    }
+
+    private fun postVolumeStateLocked(pct: Int, maxVol: Int, showOsd: Boolean, source: String? = null): Boolean {
+        return try {
+            val bodyObj = JSONObject()
+                .put("percent", pct.coerceIn(0, 100))
+                .put("max", max(1, maxVol))
+                .put("showOsd", showOsd)
+            if (!source.isNullOrEmpty()) {
+                bodyObj.put("source", source)
+            }
+            val payload = bodyObj.toString().toByteArray(Charsets.UTF_8)
+            val url = URL("http://127.0.0.1:8080/api/audio/volume_state")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 1000
+                readTimeout = 1000
+                setRequestProperty("Content-Type", "application/json")
+            }
+            if (source == null) {
+                val now = SystemClock.elapsedRealtime()
+                if ((now - lastRemoteVolCmdMs) < 900L) {
+                    conn.disconnect()
+                    return true
+                }
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            conn.disconnect()
+            if (code != 200) {
+                Log.w(TAG, "POST /api/audio/volume_state failed: HTTP $code (pct=$pct, source=$source)")
+            }
+            code == 200
+        } catch (t: Throwable) {
+            Log.w(TAG, "POST /api/audio/volume_state error (pct=$pct, source=$source): ${t.message}")
+            false
+        }
+    }
+
+    private fun pushVolumeStateToDaemon(showOsd: Boolean): Boolean {
         synchronized(volPushLock) {
             return try {
                 val t0 = lastRemoteVolCmdMs
-                if (!force && (SystemClock.elapsedRealtime() - t0) < 900L) return true
+                if (!showOsd && SystemClock.elapsedRealtime() - t0 < 900L) return true
                 val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-                if (!force && (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L)) return true
-                val pct = if (muted || cur <= 0) 0 else ((cur * 100.0) / maxV).roundToInt().coerceIn(1, 100)
-
-                // Fast path: loopback UDP 8087 (same channel as spectrum & music_active)
-                var udpOk = false
-                try {
-                    val udpPayload = JSONObject()
-                        .put("cmd", "volume_state")
-                        .put("percent", pct)
-                        .put("max", maxV)
-                        .put("showOsd", showOsd)
-                        .put("force", force)
-                        .toString()
-                        .toByteArray(Charsets.UTF_8)
-                    val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
-                    val pkt = DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName("127.0.0.1"), 8087)
-                    sock.send(pkt)
-                    udpOk = true
-                } catch (t: Throwable) {
-                    Log.w(TAG, "UDP volume_state push failed: ${t.message}")
-                }
-
-                // HTTP path (also confirms daemon HTTP server readiness)
-                var httpOk = false
-                try {
-                    val payload = JSONObject()
-                        .put("percent", pct)
-                        .put("max", maxV)
-                        .put("showOsd", showOsd)
-                        .toString()
-                        .toByteArray(Charsets.UTF_8)
-                    val url = URL("http://127.0.0.1:8080/api/audio/volume_state")
-                    val conn = (url.openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 500
-                        readTimeout = 500
-                        setRequestProperty("Content-Type", "application/json")
-                    }
-                    if (!force && (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L)) {
-                        conn.disconnect()
-                        return true
-                    }
-                    conn.outputStream.use { it.write(payload) }
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    httpOk = (code == 200)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "HTTP volume_state push failed: ${t.message}")
-                }
-                udpOk || httpOk
-            } catch (t: Throwable) {
-                Log.w(TAG, "pushVolumeStateToDaemon failed: ${t.message}")
+                if (lastRemoteVolCmdMs != t0) return true
+                val pct = BtVolumeSyncPolicy.streamIndexToPercent(cur, maxV, muted)
+                postVolumeStateLocked(pct, maxV, showOsd, source = if (showOsd) "user_volume" else null)
+            } catch (_: Throwable) {
                 false
             }
         }
@@ -1290,6 +1698,18 @@ class StationAudioService : Service() {
     }
 
     private fun launchPackage(pkg: String) {
+        if (StationAppsPolicy.isMarketPackage(pkg)) {
+            openMarketActivity()
+            return
+        }
+        if (StationAppsPolicy.isRadioPackage(pkg)) {
+            openRadioActivity()
+            return
+        }
+        if (pkg == StationAppsPolicy.PKG_VIRTUAL_MUSIC_API || pkg == StationAppsPolicy.PKG_YANDEX_MUSIC) {
+            openYandexMusicActivity()
+            return
+        }
         try {
             val intent = packageManager.appLaunchIntent(pkg)
             if (intent != null) {
@@ -1317,15 +1737,18 @@ class StationAudioService : Service() {
             var visEnabled = false
             var fftBuf: ByteArray? = null
 
+            var lastMixReport = -1000L
             var lastReportedPlaying: Boolean? = null
-            fun sendUdpMusicState(playing: Boolean) {
-                if (lastReportedPlaying == playing) return
-                lastReportedPlaying = playing
+            var lastMusicReportMs = 0L
+            fun sendUdpMusicState(playing: Boolean, nowMs: Long) {
+                if (lastReportedPlaying == playing && nowMs - lastMusicReportMs < 1500L) return
                 try {
                     val payload = JSONObject().put("cmd", "music_active").put("playing", playing).toString().toByteArray(Charsets.UTF_8)
                     val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
                     val pkt = DatagramPacket(payload, payload.size, InetAddress.getByName("127.0.0.1"), 8087)
                     sock.send(pkt)
+                    lastReportedPlaying = playing
+                    lastMusicReportMs = nowMs
                 } catch (_: Throwable) {}
             }
 
@@ -1343,13 +1766,35 @@ class StationAudioService : Service() {
 
             try {
                 while (running) {
-                    if (visualizer == null) {
+                    // Report every app, including HDMI players and radio, even if FFT capture fails.
+                    val nowMs = SystemClock.elapsedRealtime()
+                    // Pausing and resuming must still reach the matrix if FFT fails
+                    // or the daemon has restarted since the last state change.
+                    val isPlaying = isAnyMusicPlayingFast()
+                    sendUdpMusicState(isPlaying, nowMs)
+                    if (nowMs - lastMixReport >= 500) {
+                        lastMixReport = nowMs
+                        try {
+                            val msg = JSONObject().put("cmd", "mix_active").put("say", true)
+                                .put("playing", audioManager.isMusicActive)
+                                .put("dp", if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
+                                .put("cut", meterReductionQuarterDb).toString().toByteArray(Charsets.UTF_8)
+                            val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
+                            sock.send(DatagramPacket(msg, msg.size, specAddr, 8087))
+                        } catch (_: Throwable) {}
+                    }
+                    var curVis: Visualizer? = synchronized(visualizerLock) { visualizer }
+                    if (curVis == null && running) {
+                        var createdVis: Visualizer? = null
                         try {
                             val v = Visualizer(0)
+                            createdVis = v
                             val cap = min(1024, Visualizer.getCaptureSizeRange()[1])
                             v.captureSize = cap
                             v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
-                            val startActive = musicPlayer.getSnapshot().playing ||
+                            // Optional on vendor ROMs. A missing meter must not disable the LED spectrum.
+                            try { v.measurementMode = Visualizer.MEASUREMENT_MODE_PEAK_RMS } catch (_: Throwable) {}
+                            val startActive = activeMusicSnapshot().playing ||
                                 audioManager.isMusicActive ||
                                 LiveOrbState.assistantState != "idle"
                             v.enabled = startActive
@@ -1365,35 +1810,55 @@ class StationAudioService : Service() {
                                 binEnds[b] = b1
                             }
 
-                            visualizer = v
-                            fftBuf = ByteArray(cap)
-                            visualizerActive = true
+                            var attached = false
+                            synchronized(visualizerLock) {
+                                if (running) {
+                                    visualizer = v
+                                    fftBuf = ByteArray(cap)
+                                    visualizerActive = true
+                                    curVis = v
+                                    attached = true
+                                } else {
+                                    try { v.release() } catch (_: Throwable) {}
+                                    visualizerActive = false
+                                }
+                            }
+                            if (!attached) break
                             Log.i(TAG, "Audio Visualizer attached to session 0 (cap=$cap, enabled=$startActive)")
                         } catch (t: Throwable) {
+                            try { createdVis?.release() } catch (_: Throwable) {}
                             visualizerActive = false
                             try { Thread.sleep(3000) } catch (_: InterruptedException) {}
                             continue
                         }
                     }
 
-                    val v = visualizer
+                    val v = curVis
                     val fft = fftBuf
-                    if (v != null && fft != null) {
-                        val audioLikelyActive = musicPlayer.getSnapshot().playing ||
+                    if (v != null && fft != null && running) {
+                        val audioLikelyActive = isPlaying ||
                             audioManager.isMusicActive ||
                             LiveOrbState.assistantState != "idle"
 
                         if (!visEnabled) {
                             if (audioLikelyActive) {
                                 try {
-                                    v.enabled = true
-                                    visEnabled = true
-                                    silentTicks = 0
+                                    synchronized(visualizerLock) {
+                                        if (visualizer === v) {
+                                            v.enabled = true
+                                            visEnabled = true
+                                            silentTicks = 0
+                                        }
+                                    }
                                 } catch (t: Throwable) {
                                     Log.w(TAG, "Visualizer resume error: ${t.message}")
-                                    try { v.release() } catch (_: Throwable) {}
-                                    visualizer = null
-                                    visualizerActive = false
+                                    synchronized(visualizerLock) {
+                                        if (visualizer === v) {
+                                            try { v.release() } catch (_: Throwable) {}
+                                            visualizer = null
+                                        }
+                                        visualizerActive = false
+                                    }
                                     visEnabled = false
                                 }
                             } else {
@@ -1403,7 +1868,9 @@ class StationAudioService : Service() {
                         }
 
                         try {
-                            val rc = v.getFft(fft)
+                            val rc = synchronized(visualizerLock) {
+                                if (visualizer === v && running) v.getFft(fft) else Visualizer.ERROR
+                            }
                             if (rc == Visualizer.SUCCESS) {
                                 var peak = 0f
                                 for (b in 0 until 24) {
@@ -1428,8 +1895,6 @@ class StationAudioService : Service() {
                                     if (sm > peak) peak = sm
                                 }
 
-                                val isPlaying = musicPlayer.getSnapshot().playing
-                                sendUdpMusicState(isPlaying)
                                 if (peak > 0.025f) {
                                     silentTicks = 0
                                     zeroSpectrumSent = false
@@ -1451,7 +1916,9 @@ class StationAudioService : Service() {
                                     }
                                     if (silentTicks >= 45 && !audioLikelyActive && visEnabled) {
                                         try {
-                                            v.enabled = false
+                                            synchronized(visualizerLock) {
+                                                if (visualizer === v) v.enabled = false
+                                            }
                                             visEnabled = false
                                         } catch (_: Throwable) {}
                                         try { Thread.sleep(250) } catch (_: InterruptedException) {}
@@ -1461,9 +1928,13 @@ class StationAudioService : Service() {
                             }
                         } catch (t: Throwable) {
                             Log.w(TAG, "Visualizer capture error: ${t.message}")
-                            try { v.release() } catch (_: Throwable) {}
-                            visualizer = null
-                            visualizerActive = false
+                            synchronized(visualizerLock) {
+                                if (visualizer === v) {
+                                    try { v.release() } catch (_: Throwable) {}
+                                    visualizer = null
+                                }
+                                visualizerActive = false
+                            }
                             visEnabled = false
                         }
                     }

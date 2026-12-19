@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenStation Connect</title><link rel="stylesheet" href="connect.css"></head>
+<body><main>
+<header><div class="brand"><i></i>OpenStation <b>Connect</b></div><a href="/" class="local">К панели станции ↗</a></header>
+<p id="alert" role="status" hidden></p>
+<section id="guest" hidden><h1>Гостевая очередь</h1><p>Выберите трек из подборки ведущего.</p><div id="choices"></div><button id="refresh">Обновить</button></section>
+<div id="host">
+<nav><button data-tab="mix" class="selected">Мультирум</button><button data-tab="station" class="local">Приём и ночь</button><button data-tab="editor" class="local">Персонажи</button></nav>
+<section id="mix">
+<div class="hero"><div><span class="over" id="source">МУЗЫКА В КОМНАТАХ</span><h1 id="now">Один трек на весь дом</h1>
+<p id="summary">Подключите комнаты и выберите источник звука.</p>
+<div class="line"><button class="accent" id="play">Воспроизвести</button><button id="stop">Стоп</button><button id="next">Следующий</button></div></div>
+<div class="art"><div class="disc"><div></div></div></div></div>
+<div class="grid"><div>
+<article><div class="line"><h2>Комнаты</h2><button id="newRoom">+ Добавить</button></div>
+<div id="rooms"></div>
+<form id="pair"><p>На каждой станции откройте «Музыка» → Connect → «Приём и ночь» и получите код.</p>
+<label>Комната<input id="name" maxlength="28" required placeholder="Гостиная"></label>
+<label>Адрес станции<input id="hostName" required spellcheck="false" placeholder="station-max.local:8080"></label>
+<div class="line"><input id="code" type="text" aria-label="Код" placeholder="8 цифр" pattern="[0-9]{8}" required inputmode="numeric" maxlength="8"><button class="accent" id="join">Подключить</button></div>
+</form>
+</article>
+<article><h2>Живой звук</h2><div class="line"><button id="mic">Интерком</button><button id="pc">Звук с ПК</button><button id="voiceClip">Голосовое</button><input id="voiceFile" type="file" accept="audio/*" capture="user" hidden></div>
+<p id="liveHint">Интерком передаёт микрофон этого устройства до минуты. Для звука с ПК выберите вкладку или экран со звуком. Видео не отправляется. Кнопка «Голосовое» позволяет выбрать или записать сообщение на телефоне.</p>
+</article></div>
+<div><article><div class="line"><h2>Очередь</h2><button id="choose">+ Файлы</button><input id="files" type="file" accept="audio/*" multiple hidden></div>
+<div id="queue"></div><div class="line"><button id="clear">Очистить</button><label class="check"><input type="checkbox" id="share">Гостевой доступ</label></div>
+<p id="guestLink">Гости смогут выбирать треки из ваших файлов на время подключения.</p>
+</article>
+<article><h2>Синхронизация</h2><label>Буфер передачи<select id="buffer"><option value="800">Обычный · 800 мс</option><option value="400">Быстрый · 400 мс</option><option value="1500">Для слабой сети · 1,5 с</option></select></label>
+<p>Если в одной комнате звук слышен раньше, увеличьте её задержку. Держите вкладку ведущего открытой. Используйте доверенную домашнюю сеть.</p></article>
+</div></div></section>
+<section id="station" hidden><div class="grid"><article><h2>Приём звука</h2>
+<p>Получите код и введите его у ведущего. Код действует две минуты, подключение — до четырёх часов. Новый код отключит текущую трансляцию.</p>
+<h1 id="pin"></h1><p id="receiver"></p><div class="line"><button class="accent" id="open">Получить код</button><button id="close">Отключить</button></div>
+<p>Адрес этой комнаты</p><strong id="address"></strong><p>Для местного воспроизведения выберите «Подключить здесь».</p>
+<button id="self">Подключить здесь</button></article>
+<article><h2>Ночной режим</h2><label class="check"><input type="checkbox" id="night">Каждый день</label>
+<div class="line"><label>С<input type="time" id="from"></label><label>До<input type="time" id="to"></label></div>
+<label>Предел громкости, %<input type="number" id="volume" min="1" max="100"></label>
+<label>Предел яркости, %<input type="number" id="light" min="0" max="100"></label>
+<p>По часам станции. 0% — полностью выключать часы и подсветку в эти часы (при активации Алисы и таймерах экран ненадолго включится). Усиление басов отключается, низкие частоты приглушаются. Утром громкость сама не повышается.</p><button class="accent" id="saveNight">Сохранить</button></article></div></section>
+<section id="editor" hidden><div class="grid"><article><h2>Редактор лица</h2>
+<div class="line"><select id="emotion" aria-label="Состояние"><option>Покой</option><option>Слушает</option><option>Думает</option><option>Говорит</option></select><button id="frame">Кадр 1 / 2</button></div>
+<canvas id="pixels" width="500" height="320" aria-label="Полотно матрицы"></canvas><div class="line" id="palette"></div>
+<div class="line"><button id="copy">Копировать во второй кадр</button><button id="erase">Очистить</button></div></article>
+<article><h2>На матрице</h2><canvas width="500" height="320" id="preview"></canvas>
+<p>Выберите состояние и нарисуйте два кадра. Они будут чередоваться на экране 25 × 16. Для возврата к обычному лицу выберите его в «Звуке и подсветке».</p>
+<button id="saveFace" class="accent">Применить лицо на станции</button></article></div></section>
+</div>
+</main><script src="connect.js"></script></body></html>

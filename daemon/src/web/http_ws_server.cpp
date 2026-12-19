@@ -1,16 +1,21 @@
 #include "web/http_ws_server.hpp"
+#include "web/http_origin_policy.hpp"
+#include "web/connect_room.hpp"
 #include "utils/logger.hpp"
 #include "web_assets.hpp"
 
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <fcntl.h>
-#include <sys/stat.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace openstation {
@@ -164,10 +169,12 @@ void HttpWsServer::stop() {
     running_.store(false);
     if (listen_fd_ >= 0) {
         shutdown(listen_fd_, SHUT_RDWR);
+    }
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    if (accept_thread_.joinable()) accept_thread_.join();
     {
         std::lock_guard<std::mutex> lk(ws_mu_);
         for (const auto& c : ws_clients_) {
@@ -286,14 +293,54 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
     }
     if (snap.empty()) return;
 
+    uint8_t hdr[10];
+    size_t hlen = 0;
+    hdr[0] = static_cast<uint8_t>(0x80 | (opcode & 0x0F));
+    if (len < 126) {
+        hdr[1] = static_cast<uint8_t>(len);
+        hlen = 2;
+    } else if (len <= 65535) {
+        hdr[1] = 126;
+        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
+        hdr[3] = static_cast<uint8_t>(len & 0xFF);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        for (int i = 0; i < 8; ++i) {
+            hdr[2 + i] = static_cast<uint8_t>((static_cast<uint64_t>(len) >> ((7 - i) * 8)) & 0xFF);
+        }
+        hlen = 10;
+    }
+    std::vector<uint8_t> pkt(hlen + len);
+    std::memcpy(pkt.data(), hdr, hlen);
+    if (len > 0) std::memcpy(pkt.data() + hlen, data, len);
+
     std::vector<int> failed_fds;
     for (const auto& c : snap) {
-        std::lock_guard<std::mutex> slk(c->send_mu);
-        if (c->dead) continue;
-        if (!send_ws_frame(c->fd, opcode, data, len)) {
+        std::unique_lock<std::mutex> slk(c->send_mu, std::try_to_lock);
+        if (!slk.owns_lock() || c->dead) continue;
+        // Non-blocking frame send so slow/stalled browser tabs never stall daemon loops or capture.
+        size_t off = 0;
+        while (off < pkt.size()) {
+            ssize_t w = ::send(c->fd, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w > 0) {
+                off += static_cast<size_t>(w);
+                continue;
+            }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (off == 0) {
+                    // Socket send buffer full before any header bytes went out: drop frame cleanly.
+                    break;
+                }
+                // Partial frame already on the wire: give up to 150 ms to finish so WS framing stays intact.
+                struct pollfd pfd {c->fd, POLLOUT, 0};
+                int pr = ::poll(&pfd, 1, 150);
+                if (pr > 0) continue;
+            }
             c->dead = true;
             shutdown(c->fd, SHUT_RDWR);
             failed_fds.push_back(c->fd);
+            break;
         }
     }
     if (!failed_fds.empty()) {
@@ -329,37 +376,61 @@ size_t HttpWsServer::ws_client_count() const {
 void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     int cfd = slot->fd;
     std::shared_ptr<WsClient> ws_client;
-    struct ConnGuard {
+    struct Guard {
         HttpWsServer* srv;
-        std::shared_ptr<ConnSlot> slot;
-        std::shared_ptr<WsClient>* ws_client;
-        int cfd;
-        ~ConnGuard() {
+        std::shared_ptr<ConnSlot> s;
+        std::shared_ptr<WsClient>* wc;
+        int fd;
+        std::string upload_tmp_file;
+        ~Guard() {
+            if (!upload_tmp_file.empty()) {
+                ::unlink(upload_tmp_file.c_str());
+            }
             std::unique_lock<std::mutex> ws_lock;
-            if (ws_client && *ws_client) {
-                ws_lock = std::unique_lock<std::mutex>((*ws_client)->send_mu);
-                (*ws_client)->dead = true;
+            if (wc && *wc) {
+                ws_lock = std::unique_lock<std::mutex>((*wc)->send_mu);
+                (*wc)->dead = true;
             }
             {
                 std::lock_guard<std::mutex> lk(srv->conn_mu_);
-                slot->fd = -1;
+                s->fd = -1;
             }
-            ::close(cfd);
-            slot->finished.store(true);
+            ::close(fd);
+            s->finished.store(true);
         }
-    } guard{this, slot, &ws_client, cfd};
+    } guard{this, slot, &ws_client, cfd, ""};
 
     struct timeval tv {10, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct timeval stv {2, 0};
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
+    auto recv_with_deadline = [&](void* dst, size_t cap, std::chrono::steady_clock::time_point dl) -> ssize_t {
+        while (running_.load()) {
+            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                dl - std::chrono::steady_clock::now()).count();
+            if (left <= 0) return -2; // timeout
+            struct pollfd pfd {cfd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(1000, left)));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (pr == 0) continue;
+            ssize_t r = ::recv(cfd, dst, cap, 0);
+            if (r < 0 && errno == EINTR) continue;
+            return r;
+        }
+        return -1;
+    };
+
+    const auto hdr_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     std::string raw;
     raw.reserve(2048);
     char tmp[2048];
     size_t hdr_end = std::string::npos;
     while (running_.load() && raw.size() < 32768) {
-        ssize_t n = recv(cfd, tmp, sizeof(tmp), 0);
+        ssize_t n = recv_with_deadline(tmp, sizeof(tmp), hdr_deadline);
         if (n <= 0) return;
         raw.append(tmp, static_cast<size_t>(n));
         hdr_end = raw.find("\r\n\r\n");
@@ -390,6 +461,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
 
     // Parse headers
     size_t content_length = 0;
+    bool is_chunked = false;
     bool is_ws = false;
     std::string ws_key;
     std::string ws_protocol;
@@ -406,12 +478,18 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
             while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
             if (k == "content-length") {
                 content_length = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+            } else if (k == "transfer-encoding") {
+                std::string lv = v;
+                for (char& c : lv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (lv.find("chunked") != std::string::npos) is_chunked = true;
             } else if (k == "host") {
                 req.host = v;
             } else if (k == "origin") {
                 req.origin = v;
             } else if (k == "content-type") {
                 req.content_type = v;
+            } else if (k == "if-none-match") {
+                req.if_none_match = v;
             } else if (k == "upgrade") {
                 for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 if (v.find("websocket") != std::string::npos) is_ws = true;
@@ -424,8 +502,35 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         pos = next + 2;
     }
 
+    auto write_http_response = [&](const HttpResponse& r) {
+        std::string hdr =
+            "HTTP/1.1 " + std::to_string(r.status) + " " + status_text(r.status) + "\r\n" +
+            "Content-Type: " + r.content_type + "\r\n" +
+            "Content-Length: " + std::to_string(r.body.size()) + "\r\n" +
+            "Cache-Control: " + (r.cache_control.empty() ? std::string("no-store") : r.cache_control) + "\r\n";
+        if (!r.attachment_name.empty()) {
+            hdr += "Content-Disposition: attachment; filename=\"" + r.attachment_name + "\"\r\n";
+            hdr += "X-Content-Type-Options: nosniff\r\n";
+        }
+        if (!r.etag.empty()) {
+            hdr += "ETag: " + r.etag + "\r\n";
+        }
+        hdr += "Connection: close\r\n\r\n";
+        send_all(cfd, hdr.data(), hdr.size());
+        if (!r.body.empty()) {
+            send_all(cfd, r.body.data(), r.body.size());
+        }
+    };
+
     // WebSocket upgrade path
-    if (is_ws && req.path == "/ws" && !ws_key.empty()) {
+    // An explicitly opened audio receiver accepts a paired controller on another
+    // station or a local PC. Never register its socket for normal WS traffic.
+    const bool room = req.path == "/connect-stream" && connect_room && connect_room->enabled();
+    if (is_ws && (req.path == "/ws" || room) && !ws_key.empty()) {
+        if (!room && !is_allowed_same_origin(req.origin, req.host)) {
+            write_http_response(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
+            return;
+        }
         static const char* kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
         uint8_t digest[20];
         sha1_digest(ws_key + kGuid, digest);
@@ -440,24 +545,60 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         }
         resp += "\r\n";
         if (!send_all(cfd, resp.data(), resp.size())) return;
-        // Clear strict timeout for long-lived WebSocket
         struct timeval notv {0, 0};
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &notv, sizeof(notv));
 
         ws_client = std::make_shared<WsClient>();
         ws_client->fd = cfd;
-        {
+        if (!room) {
             std::lock_guard<std::mutex> lk(ws_mu_);
             ws_clients_.push_back(ws_client);
             ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
         }
 
-        // Read client WS frames
-        auto recv_exact = [&](uint8_t* dst, size_t n) -> bool {
+        // Read client WS frames with idle heartbeat so half-open sockets are reaped cleanly
+        bool awaiting_pong = false;
+        bool paired = false;
+        size_t leftover_pos = 0;
+        auto recv_exact_ws = [&](uint8_t* dst, size_t n, bool allow_idle_ping) -> bool {
             size_t got = 0;
+            if (leftover_pos < leftover.size()) {
+                const size_t avail = leftover.size() - leftover_pos;
+                const size_t take = std::min(avail, n);
+                std::memcpy(dst, leftover.data() + leftover_pos, take);
+                leftover_pos += take;
+                got += take;
+                if (leftover_pos == leftover.size()) {
+                    leftover.clear();
+                    leftover_pos = 0;
+                }
+            }
             while (got < n && running_.load()) {
+                struct pollfd pfd {cfd, POLLIN, 0};
+                const int wait_ms = room ? (paired ? 12000 : 4000) : (allow_idle_ping && got == 0) ? (awaiting_pong ? 15000 : 45000) : 15000;
+                int pr = ::poll(&pfd, 1, wait_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (pr == 0) {
+                    if (!room && allow_idle_ping && got == 0 && !awaiting_pong) {
+                        std::lock_guard<std::mutex> slk(ws_client->send_mu);
+                        if (ws_client->dead || !send_ws_frame(cfd, 0x09, nullptr, 0)) {
+                            ws_client->dead = true;
+                            return false;
+                        }
+                        awaiting_pong = true;
+                        continue;
+                    }
+                    return false;
+                }
                 ssize_t r = recv(cfd, dst + got, n - got, 0);
-                if (r <= 0) return false;
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    return false;
+                }
+                awaiting_pong = false;
                 got += static_cast<size_t>(r);
             }
             return got == n;
@@ -465,26 +606,28 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
 
         while (running_.load()) {
             uint8_t b[2];
-            if (!recv_exact(b, 2)) break;
+            if (!recv_exact_ws(b, 2, true)) break;
             uint8_t opcode = b[0] & 0x0F;
             bool masked = (b[1] & 0x80) != 0;
             uint64_t plen = b[1] & 0x7F;
             if (plen == 126) {
                 uint8_t ext[2];
-                if (!recv_exact(ext, 2)) break;
+                if (!recv_exact_ws(ext, 2, false)) break;
                 plen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
             } else if (plen == 127) {
                 uint8_t ext[8];
-                if (!recv_exact(ext, 8)) break;
+                if (!recv_exact_ws(ext, 8, false)) break;
                 plen = 0;
                 for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
             }
             if (plen > 262144) break;
+            if (room && (!masked || !(b[0]&0x80) || (b[0]&0x70) || plen>15368 ||
+                         (!paired && (opcode!=1 || plen>128)))) break;
 
             uint8_t mask[4] = {0};
-            if (masked && !recv_exact(mask, 4)) break;
+            if (masked && !recv_exact_ws(mask, 4, false)) break;
             std::string pl(static_cast<size_t>(plen), '\0');
-            if (plen > 0 && !recv_exact(reinterpret_cast<uint8_t*>(&pl[0]), static_cast<size_t>(plen))) break;
+            if (plen > 0 && !recv_exact_ws(reinterpret_cast<uint8_t*>(&pl[0]), static_cast<size_t>(plen), false)) break;
             if (masked) {
                 for (size_t i = 0; i < pl.size(); ++i) pl[i] ^= static_cast<char>(mask[i % 4]);
             }
@@ -494,11 +637,19 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
             } else if (opcode == 0x09) { // ping -> pong
                 std::lock_guard<std::mutex> slk(ws_client->send_mu);
                 if (!ws_client->dead) {
-                    if (!send_ws_frame(cfd, 0x0A, reinterpret_cast<const uint8_t*>(pl.data()), pl.size())) {
+                    const size_t pong_len = std::min<size_t>(pl.size(), 125);
+                    if (!send_ws_frame(cfd, 0x0A, reinterpret_cast<const uint8_t*>(pl.data()), pong_len)) {
                         ws_client->dead = true;
                         break;
                     }
                 }
+            } else if (opcode == 0x0A) { // pong
+                awaiting_pong = false;
+            } else if (room) {
+                std::string answer;
+                if ((opcode!=1&&opcode!=2)||!connect_room->message(cfd,opcode==2,pl,answer,ConnectRoom::clock_ms()))break;
+                paired=true;
+                if(!answer.empty()&&!send_ws_frame(cfd,1,reinterpret_cast<const uint8_t*>(answer.data()),answer.size()))break;
             } else if (opcode == 0x01) {
                 if (pl.find("\"mic_audio\"") != std::string::npos) {
                     bool en = pl.find("true") != std::string::npos;
@@ -509,11 +660,17 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 }
             }
         }
-        remove_ws_client(cfd);
+        if(room)connect_room->disconnect(cfd);
+        else remove_ws_client(cfd);
         return;
     }
 
-    // Read remaining HTTP POST body
+    if (is_chunked) {
+        write_http_response(HttpResponse::json("{\"error\":\"chunked transfer-encoding not supported\"}", 501));
+        return;
+    }
+
+    // Read remaining HTTP POST body with bounded reserve / temp-file streaming
     const size_t max_body = (req.path == "/api/apps/install")
                                 ? (160ULL * 1024ULL * 1024ULL)
                                 : ((req.path == "/api/bootanim/upload")
@@ -522,73 +679,118 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     if (content_length > max_body) {
         char ebuf[96];
         snprintf(ebuf, sizeof(ebuf), "{\"error\":\"file too large (max %llu MB)\"}", max_body / (1024ULL * 1024ULL));
-        HttpResponse too_big = HttpResponse::json(ebuf, 413);
-        char hbuf[512];
-        int hlen = snprintf(hbuf, sizeof(hbuf),
-                            "HTTP/1.1 %d %s\r\n"
-                            "Content-Type: %s\r\n"
-                            "Content-Length: %zu\r\n"
-                            "Cache-Control: no-store\r\n"
-                            "Connection: close\r\n\r\n",
-                            too_big.status, status_text(too_big.status),
-                            too_big.content_type.c_str(), too_big.body.size());
-        send_all(cfd, hbuf, static_cast<size_t>(hlen));
-        send_all(cfd, too_big.body.data(), too_big.body.size());
+        write_http_response(HttpResponse::json(ebuf, 413));
         return;
     }
-    if (content_length > 262144) {
-        struct timeval long_tv {120, 0};
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &long_tv, sizeof(long_tv));
-    }
-    req.body = std::move(leftover);
-    if (content_length > req.body.size()) {
-        req.body.reserve(content_length);
-    }
-    if (content_length > 1048576) {
-        std::vector<char> big_tmp(32768);
-        while (req.body.size() < content_length && running_.load()) {
-            ssize_t n = recv(cfd, big_tmp.data(), std::min(big_tmp.size(), content_length - req.body.size()), 0);
-            if (n <= 0) break;
-            req.body.append(big_tmp.data(), static_cast<size_t>(n));
+
+    const auto body_deadline = std::chrono::steady_clock::now() +
+                               std::chrono::seconds(content_length > 262144 ? 120 : 15);
+    if (leftover.size() > content_length) leftover.resize(content_length);
+
+    if (req.path == "/api/apps/install" && content_length > 0) {
+        static std::atomic<uint64_t> upload_seq{0};
+        ::mkdir("/data/local/openstation/app_upload_tmp", 0755);
+        std::string ufile = "/data/local/openstation/app_upload_tmp/upload_" +
+                            std::to_string(upload_seq.fetch_add(1) + 1) + ".apk";
+        FILE* fp = ::fopen(ufile.c_str(), "wb");
+        if (!fp) {
+            write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"failed to open upload staging file\"}", 500));
+            return;
         }
+        guard.upload_tmp_file = ufile;
+        size_t written = 0;
+        if (!leftover.empty()) {
+            if (::fwrite(leftover.data(), 1, leftover.size(), fp) != leftover.size()) {
+                ::fclose(fp);
+                write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500));
+                return;
+            }
+            written += leftover.size();
+            leftover.clear();
+        }
+        std::vector<char> io_buf(65536);
+        bool io_err = false;
+        bool io_timeout = false;
+        while (written < content_length && running_.load()) {
+            size_t want = std::min(io_buf.size(), content_length - written);
+            ssize_t n = recv_with_deadline(io_buf.data(), want, body_deadline);
+            if (n == -2) { io_timeout = true; break; }
+            if (n <= 0) { io_err = true; break; }
+            if (::fwrite(io_buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
+                io_err = true;
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+        ::fflush(fp);
+        ::fsync(::fileno(fp));
+        ::fclose(fp);
+        if (io_timeout) {
+            write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"upload timeout\"}", 408));
+            return;
+        }
+        if (io_err || written != content_length) {
+            write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"incomplete request body\"}", 400));
+            return;
+        }
+        req.body_file = ufile;
     } else {
+        req.body = std::move(leftover);
+        if (content_length > req.body.size()) {
+            req.body.reserve(std::min<size_t>(content_length, 262144ULL));
+        }
+        std::vector<char> big_tmp(content_length > 262144 ? 32768 : 0);
+        bool io_timeout = false;
         while (req.body.size() < content_length && running_.load()) {
-            ssize_t n = recv(cfd, tmp, std::min(sizeof(tmp), content_length - req.body.size()), 0);
+            char* dst_ptr = big_tmp.empty() ? tmp : big_tmp.data();
+            size_t dst_cap = big_tmp.empty() ? sizeof(tmp) : big_tmp.size();
+            ssize_t n = recv_with_deadline(dst_ptr, std::min(dst_cap, content_length - req.body.size()), body_deadline);
+            if (n == -2) { io_timeout = true; break; }
             if (n <= 0) break;
-            req.body.append(tmp, static_cast<size_t>(n));
+            req.body.append(dst_ptr, static_cast<size_t>(n));
+        }
+        if (io_timeout) {
+            write_http_response(HttpResponse::json("{\"error\":\"request body timeout\"}", 408));
+            return;
+        }
+        if (req.body.size() != content_length) {
+            write_http_response(HttpResponse::json("{\"error\":\"incomplete request body\"}", 400));
+            return;
         }
     }
-    if (req.body.size() > content_length) req.body.resize(content_length);
 
     HttpResponse resp;
     if (req.method == "OPTIONS") {
         resp.status = 204;
     } else if (req.path.rfind("/api/", 0) == 0 && api_cb_) {
-        resp = api_cb_(req);
+        const bool is_mutating = (req.method != "GET" && req.method != "HEAD");
+        if (is_mutating && !is_allowed_same_origin(req.origin, req.host)) {
+            LOGW("HttpServer", "Rejected %s %s: origin='%s' host='%s'",
+                 req.method.c_str(), req.path.c_str(), req.origin.c_str(), req.host.c_str());
+            resp = HttpResponse::json("{\"error\":\"forbidden origin\"}", 403);
+        } else {
+            resp = api_cb_(req);
+        }
     } else {
         const auto* asset = web_assets::find(req.path);
         if (asset) {
-            resp.status = 200;
+            resp.etag = asset->etag ? asset->etag : "";
+            // Revalidate every load (a cheap 304 on the LAN): after an OTA the browser must not keep
+            // a 5-minute-old app.js next to a new index.html.
+            resp.cache_control = "no-cache";
             resp.content_type = asset->mime;
-            resp.body.assign(asset->data, asset->data + asset->size);
+            if (!req.if_none_match.empty() && !resp.etag.empty() && req.if_none_match == resp.etag) {
+                resp.status = 304;
+            } else {
+                resp.status = 200;
+                resp.body.assign(asset->data, asset->data + asset->size);
+            }
         } else {
             resp = HttpResponse::json("{\"error\":\"not found\"}", 404);
         }
     }
 
-    char hbuf[512];
-    int hlen = snprintf(hbuf, sizeof(hbuf),
-                        "HTTP/1.1 %d %s\r\n"
-                        "Content-Type: %s\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Cache-Control: no-store\r\n"
-                        "Connection: close\r\n\r\n",
-                        resp.status, status_text(resp.status),
-                        resp.content_type.c_str(), resp.body.size());
-    send_all(cfd, hbuf, static_cast<size_t>(hlen));
-    if (!resp.body.empty()) {
-        send_all(cfd, resp.body.data(), resp.body.size());
-    }
+    write_http_response(resp);
 }
 
 } // namespace openstation

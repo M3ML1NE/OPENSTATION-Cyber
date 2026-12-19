@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.nsz.hdmiboost">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="25"/>
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    <application android:label="HDMI Boost" android:allowBackup="false">
+        <service android:name=".BoostService" android:exported="true"
+                 android:permission="android.permission.DUMP"/>
+    </application>
+</manifest>

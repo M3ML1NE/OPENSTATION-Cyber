@@ -42,14 +42,23 @@ struct Value {
         if (type == Type::Number) return num_val != 0.0;
         return def;
     }
+    // Non-finite numbers (e.g. 1e999 parses to inf) fall back to `def`; out-of-range values are
+    // clamped. llround(inf) and narrowing a too-large long long are undefined behaviour, which
+    // let a single request like {"percent":1e999} set an arbitrary volume.
     double as_double(double def = 0.0) const {
-        return type == Type::Number ? num_val : def;
+        return (type == Type::Number && std::isfinite(num_val)) ? num_val : def;
     }
     int as_int(int def = 0) const {
-        return type == Type::Number ? static_cast<int>(std::llround(num_val)) : def;
+        if (type != Type::Number || !std::isfinite(num_val)) return def;
+        if (num_val >= 2147483647.0) return 2147483647;
+        if (num_val <= -2147483648.0) return -2147483647 - 1;
+        return static_cast<int>(std::llround(num_val));
     }
     int64_t as_i64(int64_t def = 0) const {
-        return type == Type::Number ? static_cast<int64_t>(std::llround(num_val)) : def;
+        if (type != Type::Number || !std::isfinite(num_val)) return def;
+        if (num_val >= 9.2e18) return INT64_MAX;
+        if (num_val <= -9.2e18) return INT64_MIN;
+        return static_cast<int64_t>(std::llround(num_val));
     }
     std::string as_str(const std::string& def = "") const {
         return type == Type::String ? str_val : def;

@@ -1,58 +1,46 @@
 {
-    "name":  "OpenStation Max Cyber",
-    "device":  "yandexstation_2",
-    "version":  "1.6.45-cyber.2",
-    "autonomous":  true,
-    "changelog":  "OpenStation Cyber v1.6.45-cyber.2: 3-РіРѕР»РѕРІС‹Р№ min-Р°РЅСЃР°РјР±Р»СЊ WakeWord + AdamW/Dropout/Focal Loss + VAD/SNR С„РёР»СЊС‚СЂ РѕС‚ С‰РµР»С‡РєРѕРІ Рё СѓСЃРёР»РµРЅРЅС‹Р№ РіРµР№С‚ Consecutive=3, Р°РїРїР°СЂР°С‚РЅС‹Р№ РїРµСЂРµРєР»СЋС‡Р°С‚РµР»СЊ Mute SW_MUTE_DEVICE (YNDX-0008/00052) СЃ РїРѕР»РЅРѕР№ Р±Р»РѕРєРёСЂРѕРІРєРѕР№ :9851 Рё С‚СЂРёРіРіРµСЂРѕРІ РїСЂРё Mute.",
-    "buildTimeUtc":  "2026-11-30T22:15:57Z",
-    "files":  {
-                  "daemon":  {
-                                 "fileName":  "openstationd",
-                                 "size":  3946080,
-                                 "sha256":  "0270bbc85adcc57786d3dd28b502ec8e94b2858ae36ace272d6a976731d1f98f",
-                                 "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/openstationd"
-                             },
-                  "bootlogod":  {
-                                    "fileName":  "bootlogod",
-                                    "size":  657728,
-                                    "sha256":  "a79b0aa3be9d9c902d05b9fa71a2931678f7f97a34e8eb9fd94431f2f4fd4e14",
-                                    "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/bootlogod"
-                                },
-                  "launcher":  {
-                                   "fileName":  "OpenStationLauncher.apk",
-                                   "size":  29418465,
-                                   "sha256":  "7a72e060fa4ab0d791646c0da0f84653e57e3e8a625b6ff776b203961e7fabca",
-                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/OpenStationLauncher.apk"
-                               },
-                  "ime":  {
-                              "fileName":  "OpenStationIME.apk",
-                              "size":  808866,
-                              "sha256":  "9034ebf1d0a22dbc86c76f151d607fb66c644b8e45c58461122e009c48e82f03",
-                              "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/OpenStationIME.apk"
-                          },
-                  "bootanimation":  {
-                                        "fileName":  "bootanimation.zip",
-                                        "size":  6708019,
-                                        "sha256":  "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-                                        "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/bootanimation.zip"
-                                    },
-                  "bootlogo":  {
-                                   "fileName":  "logo.img",
-                                   "size":  2252608,
-                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/logo.img"
-                               },
-                  "wakeword":  {
-                                   "fileName":  "wakeword-arm64",
-                                   "size":  8126626,
-                                   "sha256":  "7190a92e54433516b39d7068b4d1c70740eddc710bbdbd83bae05bc6dfc0baf6",
-                                   "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/wakeword-arm64"
-                               },
-                  "zb_bridge":  {
-                                    "fileName":  "zb_bridge-arm64",
-                                    "size":  9288,
-                                    "sha256":  "00b06a6c019dc553a14e6c941360014f2909a042ef4ffa66e97c535febe0dc07",
-                                    "url":  "https://github.com/M3ML1NE/OPENSTATION-Cyber/releases/download/v1.6.45-cyber.2/zb_bridge-arm64"
-                                }
-              }
+  "name": "OpenStation Max",
+  "device": "yandexstation_2",
+  "version": "2.0.12",
+  "autonomous": true,
+  "changelog": "OpenStation Max 2.0.12 — исправлено залипание громкости с пульта на 0% / mute (конфликт алиасинга STREAM_SYSTEM и STREAM_MUSIC на YAOSX в v2.0.10–v2.0.11), выровнено принудительное обновление ALSA-миксера с пульта и колёсика, усилена плотность фона TV Volume OSD и добавлено логирование ошибок volume_state. Также исправлено множество графических недочётов в веб-панели и ТВ-лаунчере: переносы и отступы на мобильных экранах (360×640) и десктопе, селекторы, мастер настройки (шаги 4–7), плотность модалок Маркета, компактный список плагинов на главном экране, автоскрытие клавиатуры и русские склонения («1 трек» / «2 трека» / «5 треков»), закрытие модалок по Escape, поиск «Ночного режима» и лёгкие обложки SoundCloud (-t120x120.jpg).",
+  "buildTimeUtc": "2026-12-19T04:17:44Z",
+  "files": {
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 12896632,
+      "sha256": "ed956ac7f0b0ef7f4126e4e4862cb7fe901608bfe6a943d09ee54d4c31facda6",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.12/openstationd"
+    },
+    "bootlogod": {
+      "fileName": "bootlogod",
+      "size": 672064,
+      "sha256": "07a0f85e9a58655ecf08c037fca090200569f80adfca37fa9978818fbedb99ff",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.12/bootlogod"
+    },
+    "launcher": {
+      "fileName": "OpenStationLauncher.apk",
+      "size": 31795204,
+      "sha256": "b13b0e59b329b257cba295e62a4737a2fe54f8b042dffe89b2532cbff7e8684d",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.12/OpenStationLauncher.apk"
+    },
+    "ime": {
+      "fileName": "OpenStationIME.apk",
+      "size": 875963,
+      "sha256": "1613abe6b89d068c7b124dd3d2742c509417845ee54cf56fd287e72a68a608b0",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.12/OpenStationIME.apk"
+    },
+    "bootanimation": {
+      "fileName": "bootanimation.zip",
+      "size": 6709382,
+      "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.12/bootanimation.zip"
+    },
+    "bootlogo": {
+      "fileName": "logo.img",
+      "size": 2252608,
+      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.12/logo.img"
+    }
+  }
 }

@@ -167,12 +167,12 @@ object MarketInstaller {
                 if (installedVer >= 0L) {
                     val installedSigs = MarketRepository.getInstalledSignatureDigests(appCtx.packageManager, app.packageName)
                     if (!MarketRepository.doSignaturesOverlap(installedSigs, inspection.signatures)) {
-                        throw IllegalStateException("Подпись APK не совпадает с уже установленной версией — обновление невозможно")
+                        throw IllegalStateException(SIGNATURE_CONFLICT_MESSAGE)
                     }
                 }
 
                 postStage(listener, InstallStageEvent("install", 100, finalFile.length(), finalFile.length(), 0L))
-                performInstallSync(appCtx, finalFile, preferDaemonRoot, listener)
+                performInstallSync(appCtx, finalFile, inspection.packageName, preferDaemonRoot, listener)
             } catch (e: Throwable) {
                 val msg = e.message?.trim().orEmpty().ifEmpty { "Ошибка загрузки или установки" }
                 postError(listener, msg)
@@ -223,7 +223,7 @@ object MarketInstaller {
                     }
                 }
                 postStage(listener, InstallStageEvent("install", 100, apkFile.length(), apkFile.length(), 0L))
-                performInstallSync(appCtx, apkFile, preferDaemonRoot, listener)
+                performInstallSync(appCtx, apkFile, inspection.packageName, preferDaemonRoot, listener)
             } catch (e: Throwable) {
                 postError(listener, e.message ?: "Ошибка установки APK")
             }
@@ -272,14 +272,22 @@ object MarketInstaller {
     private fun performInstallSync(
         appCtx: Context,
         apkFile: File,
+        expectedPackage: String,
         preferDaemonRoot: Boolean,
         listener: TaskListener
     ) {
         if (preferDaemonRoot) {
-            val (called, ok, output) = callDaemonInstallPath(apkFile.absolutePath)
+            val (called, ok, output) = callDaemonInstallPath(apkFile.absolutePath, expectedPackage)
             if (called) {
                 if (ok) {
-                    postSuccess(listener, "Установлено на станцию")
+                    if (expectedPackage.isNotEmpty() && !verifyPackageInstalledForUser(appCtx, expectedPackage)) {
+                        postError(
+                            listener,
+                            "Система вернула успех, но пакет $expectedPackage не появился у пользователя user 0. Проверьте память или права."
+                        )
+                    } else {
+                        postSuccess(listener, "Установлено на станцию")
+                    }
                 } else {
                     postError(listener, friendlyPmError(output))
                 }
@@ -303,20 +311,38 @@ object MarketInstaller {
                 return
             }
         }
-        runPackageInstallerSession(appCtx, apkFile, listener)
+        runPackageInstallerSession(appCtx, apkFile, expectedPackage, listener)
     }
 
-    private fun callDaemonInstallPath(path: String): Triple<Boolean, Boolean, String> {
+    private fun verifyPackageInstalledForUser(context: Context, packageName: String): Boolean {
+        val pm = context.packageManager
+        for (attempt in 0 until 6) {
+            if (MarketRepository.getInstalledVersionCode(pm, packageName) >= 0L) {
+                return true
+            }
+            if (attempt < 5) {
+                try {
+                    Thread.sleep(300L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+        return false
+    }
+
+    private fun callDaemonInstallPath(path: String, expectedPackage: String): Triple<Boolean, Boolean, String> {
         var conn: HttpURLConnection? = null
         return try {
             val payload = JSONObject().apply {
                 put("path", path)
                 put("deleteAfter", false)
+                if (expectedPackage.isNotEmpty()) put("package", expectedPackage)
             }.toString()
             conn = (URL("$DAEMON_BASE/api/apps/install_path").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 2500
-                readTimeout = 95_000
+                readTimeout = 230_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
@@ -333,9 +359,11 @@ object MarketInstaller {
             if (err == "unknown endpoint") {
                 return Triple(false, false, err)
             }
-            val ok = obj.optBoolean("ok", code in 200..299)
+            val ok = obj.optBoolean("ok", false)
             val out = obj.optString("output", err.ifEmpty { body })
             Triple(true, ok, out)
+        } catch (e: java.net.SocketTimeoutException) {
+            Triple(true, false, "Превышено время ожидания установки (pm install не ответил вовремя)")
         } catch (_: Throwable) {
             Triple(false, false, "")
         } finally {
@@ -379,13 +407,26 @@ object MarketInstaller {
         }
     }
 
-    private fun runPackageInstallerSession(context: Context, apkFile: File, listener: TaskListener) {
+    private fun runPackageInstallerSession(context: Context, apkFile: File, expectedPackage: String, listener: TaskListener) {
         val finished = AtomicBoolean(false)
         MarketInstallReceiver.activeCallback = object : MarketInstallReceiver.Callback {
             override fun onPackageInstallerResult(success: Boolean, message: String) {
                 if (finished.compareAndSet(false, true)) {
                     MarketInstallReceiver.activeCallback = null
-                    if (success) postSuccess(listener, message) else postError(listener, message)
+                    if (success && expectedPackage.isNotEmpty()) {
+                        // Never block the main thread with Thread.sleep() during package verification.
+                        thread(name = "MarketVerifyInstall", isDaemon = true) {
+                            if (!verifyPackageInstalledForUser(context, expectedPackage)) {
+                                postError(listener, "Установщик завершился, но пакет $expectedPackage не появился у пользователя user 0")
+                            } else {
+                                postSuccess(listener, message)
+                            }
+                        }
+                    } else if (success) {
+                        postSuccess(listener, message)
+                    } else {
+                        postError(listener, message)
+                    }
                 }
             }
         }
@@ -425,6 +466,11 @@ object MarketInstaller {
             if (finished.compareAndSet(false, true)) {
                 MarketInstallReceiver.activeCallback = null
                 postError(listener, e.message ?: "Ошибка PackageInstaller")
+            }
+        } finally {
+            try {
+                session?.close()
+            } catch (_: Throwable) {
             }
         }
     }
@@ -511,10 +557,20 @@ object MarketInstaller {
         }
     }
 
+    const val SIGNATURE_CONFLICT_MESSAGE = "Подпись APK не совпадает с уже установленной версией"
+
+    /** True when an install failed only because the installed copy is signed with a different key. */
+    fun isSignatureConflict(message: String): Boolean {
+        return message.contains(SIGNATURE_CONFLICT_MESSAGE) ||
+            message.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") ||
+            message.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") ||
+            message.contains("signatures do not match")
+    }
+
     private fun friendlyPmError(raw: String): String {
         return when {
             raw.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") || raw.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") ->
-                "Конфликт подписи APK с установленной версией"
+                SIGNATURE_CONFLICT_MESSAGE
             raw.contains("INSTALL_FAILED_VERSION_DOWNGRADE") ->
                 "Установлена более новая версия этого приложения"
             raw.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") ->

@@ -29,6 +29,13 @@ struct OfflineAsr::Impl {
 OfflineAsr::OfflineAsr() : impl_(new Impl) {}
 OfflineAsr::~OfflineAsr() = default;
 
+OfflineAsr& OfflineAsr::shared() {
+    // Intentionally leaked: worker threads may still hold streams while the daemon exits.
+    static OfflineAsr* inst = new OfflineAsr();
+    return *inst;
+}
+
+
 bool OfflineAsr::initialize(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (impl_->recognizer) return true;
@@ -66,6 +73,7 @@ bool OfflineAsr::initialize(std::string& error) {
     next->recognizer = next->create(&c);
     if (!next->recognizer) { error = "Не удалось загрузить модель распознавания речи"; return false; }
     impl_ = std::move(next);
+    ready_.store(true, std::memory_order_release);
     error.clear();
     return true;
 }
@@ -95,5 +103,64 @@ bool OfflineAsr::recognize(const std::vector<int16_t>& pcm, std::string& text, s
     impl_->destroy_stream(stream);
     error.clear();
     return true;
+}
+
+std::unique_ptr<OfflineAsrStream> OfflineAsr::open_stream(std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!impl_->recognizer) { error = "Модель распознавания не загружена"; return nullptr; }
+    const auto* stream = impl_->create_stream(impl_->recognizer);
+    if (!stream) { error = "Не удалось начать распознавание"; return nullptr; }
+    error.clear();
+    return std::unique_ptr<OfflineAsrStream>(new OfflineAsrStream(*this, stream));
+}
+
+namespace {
+const SherpaOnnxOnlineStream* as_stream(const void* p) {
+    return static_cast<const SherpaOnnxOnlineStream*>(p);
+}
+}
+
+OfflineAsrStream::~OfflineAsrStream() {
+    std::lock_guard<std::mutex> lock(owner_.mutex_);
+    if (stream_ && owner_.impl_->destroy_stream) owner_.impl_->destroy_stream(as_stream(stream_));
+}
+
+void OfflineAsrStream::accept(const int16_t* pcm, size_t count) {
+    if (!pcm || count == 0 || finished_) return;
+    std::lock_guard<std::mutex> lock(owner_.mutex_);
+    auto& im = *owner_.impl_;
+    if (!im.recognizer) return;
+    scratch_.resize(count);
+    for (size_t i = 0; i < count; ++i) scratch_[i] = pcm[i] / 32768.0f;
+    im.accept(as_stream(stream_), 16000, scratch_.data(), static_cast<int32_t>(count));
+    while (im.ready(im.recognizer, as_stream(stream_))) im.decode(im.recognizer, as_stream(stream_));
+}
+
+std::string OfflineAsrStream::text() {
+    std::lock_guard<std::mutex> lock(owner_.mutex_);
+    auto& im = *owner_.impl_;
+    std::string out;
+    if (!im.recognizer) return out;
+    const auto* result = im.result(im.recognizer, as_stream(stream_));
+    if (result && result->text) out = result->text;
+    if (result) im.destroy_result(result);
+    return out;
+}
+
+std::string OfflineAsrStream::finish() {
+    {
+        std::lock_guard<std::mutex> lock(owner_.mutex_);
+        auto& im = *owner_.impl_;
+        if (!im.recognizer) return {};
+        if (!finished_) {
+            // Trailing context lets the streaming encoder emit the last syllables.
+            const std::vector<float> tail(9600, 0.0f);
+            im.accept(as_stream(stream_), 16000, tail.data(), static_cast<int32_t>(tail.size()));
+            im.finish(as_stream(stream_));
+            while (im.ready(im.recognizer, as_stream(stream_))) im.decode(im.recognizer, as_stream(stream_));
+            finished_ = true;
+        }
+    }
+    return text();
 }
 }

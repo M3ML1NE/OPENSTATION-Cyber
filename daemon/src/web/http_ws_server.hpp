@@ -16,15 +16,20 @@ struct HttpRequest {
     std::string path;
     std::string query;
     std::string body;
+    std::string body_file;
     std::string host;
     std::string origin;
     std::string content_type;
+    std::string if_none_match;
 };
 
 struct HttpResponse {
     int status = 200;
     std::string content_type = "application/json; charset=utf-8";
+    std::string cache_control = "no-store";
+    std::string etag;
     std::vector<uint8_t> body;
+    std::string attachment_name;
 
     static HttpResponse json(const std::string& s, int code = 200) {
         HttpResponse r;
@@ -42,6 +47,7 @@ struct HttpResponse {
     }
 };
 
+class ConnectRoom;
 class HttpWsServer {
 public:
     using ApiHandler = std::function<HttpResponse(const HttpRequest&)>;
@@ -50,6 +56,7 @@ public:
     HttpWsServer() = default;
     ~HttpWsServer();
 
+    ConnectRoom* connect_room = nullptr; // assigned before start
     bool start(int port, ApiHandler api_cb, WsCmdHandler ws_cb);
     void stop();
 

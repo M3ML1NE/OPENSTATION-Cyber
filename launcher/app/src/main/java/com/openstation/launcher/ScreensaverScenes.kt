@@ -88,17 +88,19 @@ object ScreensaverScenes {
         return SCENES[next]
     }
 
-    fun weatherIconForCondition(condition: String?): String {
+    enum class WeatherIconKind { THUNDER, SNOW, RAIN, FOG, PARTLY, CLOUD, NIGHT, SUN }
+
+    fun weatherIconKind(condition: String?): WeatherIconKind {
         val c = condition.orEmpty().lowercase(Locale.ROOT)
         return when {
-            c.contains("thunder") || c.contains("storm") || c.contains("гроз") -> "⛈"
-            c.contains("snow") || c.contains("blizzard") || c.contains("sleet") || c.contains("снег") -> "❄️"
-            c.contains("rain") || c.contains("drizzle") || c.contains("shower") || c.contains("дожд") || c.contains("лив") -> "🌧"
-            c.contains("fog") || c.contains("mist") || c.contains("haze") || c.contains("туман") -> "🌫"
-            c.contains("partly") || c.contains("broken") || c.contains("few") || c.contains("перемен") || c.contains("малообл") -> "⛅"
-            c.contains("overcast") || c.contains("cloud") || c.contains("пасмур") || c.contains("облач") -> "☁️"
-            c.contains("night") || c.contains("ноч") -> "🌙"
-            else -> "☀️"
+            c.contains("thunder") || c.contains("storm") || c.contains("гроз") -> WeatherIconKind.THUNDER
+            c.contains("snow") || c.contains("blizzard") || c.contains("sleet") || c.contains("снег") -> WeatherIconKind.SNOW
+            c.contains("rain") || c.contains("drizzle") || c.contains("shower") || c.contains("дожд") || c.contains("лив") -> WeatherIconKind.RAIN
+            c.contains("fog") || c.contains("mist") || c.contains("haze") || c.contains("туман") -> WeatherIconKind.FOG
+            c.contains("partly") || c.contains("broken") || c.contains("few") || c.contains("перемен") || c.contains("малообл") -> WeatherIconKind.PARTLY
+            c.contains("overcast") || c.contains("cloud") || c.contains("пасмур") || c.contains("облач") -> WeatherIconKind.CLOUD
+            c.contains("night") || c.contains("ноч") -> WeatherIconKind.NIGHT
+            else -> WeatherIconKind.SUN
         }
     }
 
@@ -110,17 +112,16 @@ object ScreensaverScenes {
     fun formatWeatherPill(
         valid: Boolean,
         tempC: Int,
-        condition: String?,
+        @Suppress("UNUSED_PARAMETER") condition: String?,
         conditionText: String?,
         city: String?
     ): String? {
         if (!valid) return null
-        val icon = weatherIconForCondition(condition)
         val temp = formatTemperature(tempC)
         val desc = conditionText?.trim().orEmpty()
         val loc = city?.trim().orEmpty()
         val tail = listOf(desc, loc).filter { it.isNotEmpty() }.joinToString(" · ")
-        return if (tail.isNotEmpty()) "$icon  $temp  ·  $tail" else "$icon  $temp"
+        return if (tail.isNotEmpty()) "$temp  ·  $tail" else temp
     }
 
     fun boostSaturationForGlow(rgb: Int): Int {

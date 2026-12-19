@@ -2,9 +2,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace openstation {
+
+inline bool parse_ambient_lux(const std::string& raw, double& lux) {
+    char* end = nullptr;
+    const double value = std::strtod(raw.c_str(), &end);
+    if (end == raw.c_str() || end != raw.c_str() + raw.size() ||
+        !std::isfinite(value) || value < 0.0) return false;
+    lux = value;
+    return true;
+}
 
 // Computes the effective backlight brightness for /sys/class/backlight/fb4 so that
 // "off" mode shuts the ring hardware off immediately regardless of user brightness, and

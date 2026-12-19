@@ -324,7 +324,7 @@ class WizardStepRailView(
 
     init {
         orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+        gravity = Gravity.CENTER
         setWillNotDraw(false)
         val padH = dp(6f).toInt()
         val padV = dp(4f).toInt()
@@ -336,7 +336,8 @@ class WizardStepRailView(
                 textSize = 11f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setPadding(dp(11f).toInt(), dp(5f).toInt(), dp(11f).toInt(), dp(5f).toInt())
+                val padding = dp(if (resources.configuration.fontScale > 1.1f) 6f else 11f).toInt()
+                setPadding(padding, dp(5f).toInt(), padding, dp(5f).toInt())
                 isFocusable = true
                 isClickable = true
                 setOnFocusChangeListener { v, hasFocus ->
@@ -409,10 +410,11 @@ class WizardStepRailView(
             val top = b0.top.toFloat()
             val bot = b0.bottom.toFloat()
 
-            // Subtle progress fill trace behind completed steps
-            if (left > dp(6f)) {
-                progressGlowPaint.color = Color.parseColor("#2410B981")
-                rectF.set(dp(4f), top + dp(2f), left + dp(8f), bot - dp(2f))
+            // Subtle progress fill trace behind completed steps (starts at first step button, never empty track left edge)
+            val trackStart = buttons.first().left.toFloat()
+            if (activeIndex > 0 && left > trackStart + dp(2f)) {
+                progressGlowPaint.color = Color.parseColor("#2E10B981")
+                rectF.set(trackStart, top + dp(2f), left + dp(8f), bot - dp(2f))
                 canvas.drawRoundRect(rectF, (bot - top) * 0.5f, (bot - top) * 0.5f, progressGlowPaint)
             }
 

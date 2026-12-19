@@ -19,14 +19,57 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 class YandexMusicPlayer(private val context: Context) {
 
     companion object {
+        private const val TRANSIENT_RESUME_WINDOW_MS = 3 * 60_000L
         private const val TAG = "YmNativePlayer"
         const val ACTION_MUSIC_STATE = "com.openstation.launcher.MUSIC_STATE"
         const val EXTRA_SNAPSHOT_JSON = "snapshot_json"
+
+        internal fun shuffleQueuePreservingAnchor(
+            tracks: List<YmTrack>,
+            anchorIndex: Int
+        ): Pair<List<YmTrack>, Int> {
+            if (tracks.size <= 1) return tracks.toList() to (if (tracks.isEmpty()) -1 else 0)
+            if (anchorIndex in tracks.indices) {
+                val anchor = tracks[anchorIndex]
+                val rest = ArrayList<YmTrack>(tracks.size - 1)
+                for (i in tracks.indices) if (i != anchorIndex) rest.add(tracks[i])
+                rest.shuffle()
+                val out = ArrayList<YmTrack>(tracks.size)
+                out.add(anchor)
+                out.addAll(rest)
+                return out to 0
+            }
+            val copy = tracks.toMutableList()
+            copy.shuffle()
+            return copy to 0
+        }
+
+        internal fun newWaveTracks(queue: List<YmTrack>, index: Int, batch: List<YmTrack>): List<YmTrack> {
+            val seen = queue.subList(index.coerceIn(0, queue.size), queue.size).mapTo(HashSet()) { it.id }
+            return batch.filter { seen.add(it.id) }
+        }
+
+        internal fun restoreQueuePreservingTrack(
+            unshuffled: List<YmTrack>,
+            currentQueue: List<YmTrack>,
+            currentTrackId: String?
+        ): Pair<List<YmTrack>, Int> {
+            val likedMap = HashMap<String, Boolean>(currentQueue.size)
+            for (t in currentQueue) likedMap[t.id] = t.liked
+            val out = ArrayList<YmTrack>(unshuffled.size)
+            for (t in unshuffled) {
+                val l = likedMap[t.id]
+                out.add(if (l != null && l != t.liked) t.copy(liked = l) else t)
+            }
+            val idx = if (!currentTrackId.isNullOrEmpty()) out.indexOfFirst { it.id == currentTrackId } else -1
+            return out to idx
+        }
     }
 
     val api = YandexMusicApi(context)
@@ -41,12 +84,17 @@ class YandexMusicPlayer(private val context: Context) {
     private var mediaSession: MediaSession? = null
     private var focusRequest: AudioFocusRequest? = null
 
+    @Volatile
     private var isPlaying = false
+    fun isPlayingFast(): Boolean = isPlaying
     private var isPaused = false
     private var isBuffering = false
     private var assistantDucked = false
     private var focusDucked = false
     private var pausedByTransientFocus = false
+    // When the transient loss began: a resume is only automatic right after a short interruption
+    // (a notification, a dialog); hours later it would look like music starting by itself.
+    private var transientLossAtMs = 0L
 
     private var sourceType = "idle"
     private var sourceLabel = "Яндекс Музыка"
@@ -54,14 +102,16 @@ class YandexMusicPlayer(private val context: Context) {
     private var waveSeeds: List<String> = listOf("user:onyourwave")
     private var rotorSessionId = ""
     private var radioStartedSent = false
-    private var fetchMoreInFlight = false
+    private var refillSession: String? = null
+    private var consecutivePlaybackErrors = 0
     private val pendingFeedbacks = ArrayList<JSONObject>()
 
     private val queue = ArrayList<YmTrack>()
+    private val unshuffledQueue = ArrayList<YmTrack>()
+    private var shuffleEnabled = false
     private var currentIndex = -1
     private var currentTrack: YmTrack? = null
     private var currentTrackStartElapsed = 0L
-    private var currentTrackRetriedNormal = false
     private var currentCodecLabel = ""
     private var currentAccount = api.getCachedAccount()
     private var lastError = ""
@@ -73,7 +123,11 @@ class YandexMusicPlayer(private val context: Context) {
     private var lastTickerTrackId = ""
     private var savedPausedPosMs = 0L
     private var savedPausedTrackId = ""
-    private var released = false
+    @Volatile private var released = false
+    @Volatile
+    private var yieldedToExternal = false
+    @Volatile
+    var onActivationRequested: (() -> Unit)? = null
 
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -88,7 +142,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     private val pauseReleaseRunnable = Runnable {
         if (released) return@Runnable
-        worker.submit {
+        submitWorker {
             val releasedIdle = synchronized(lock) {
                 val mp = mediaPlayer
                 if (mp != null && isPaused && !isPlaying && !isBuffering) {
@@ -125,9 +179,25 @@ class YandexMusicPlayer(private val context: Context) {
         mainHandler.removeCallbacks(pauseReleaseRunnable)
     }
 
+    private fun submitWorker(task: () -> Unit) {
+        if (released) return
+        try {
+            worker.submit(Runnable { task() })
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun submitNet(task: () -> Unit) {
+        if (released) return
+        try {
+            netPool.submit(Runnable { task() })
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
     init {
         setupMediaSession()
-        netPool.submit {
+        submitNet {
             if (api.hasToken()) {
                 try {
                     val acct = api.refreshAccount()
@@ -142,6 +212,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun release() {
         released = true
+        playTokenGen.incrementAndGet()
         mainHandler.removeCallbacks(progressTicker)
         mainHandler.removeCallbacks(pauseReleaseRunnable)
         synchronized(lock) {
@@ -180,8 +251,8 @@ class YandexMusicPlayer(private val context: Context) {
             } catch (_: Throwable) { currentTrack?.durationMs ?: 0L }
             if (dur > 0L) lastReportedDurMs = dur
 
-            val startIdx = maxOf(0, currentIndex)
-            val preview = queue.drop(startIdx).take(15)
+            val startIdx = currentIndex.coerceIn(0, queue.size)
+            val preview = queue.subList(startIdx, minOf(queue.size, startIdx + 15)).toList()
             return YmPlayerSnapshot(
                 playing = isPlaying && !isPaused,
                 paused = isPaused,
@@ -197,6 +268,7 @@ class YandexMusicPlayer(private val context: Context) {
                 durationMs = dur.coerceAtLeast(0L),
                 queueSize = queue.size,
                 currentIndex = currentIndex,
+                shuffle = shuffleEnabled,
                 queuePreview = preview,
                 account = currentAccount,
                 lastError = lastError,
@@ -287,8 +359,11 @@ class YandexMusicPlayer(private val context: Context) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 val shouldResume = synchronized(lock) { isPlaying && !isPaused }
                 if (shouldResume) {
-                    synchronized(lock) { pausedByTransientFocus = true }
-                    pause()
+                    synchronized(lock) {
+                        pausedByTransientFocus = true
+                        transientLossAtMs = SystemClock.elapsedRealtime()
+                    }
+                    pauseInternal()
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -300,7 +375,8 @@ class YandexMusicPlayer(private val context: Context) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 val resume = synchronized(lock) {
                     focusDucked = false
-                    val r = pausedByTransientFocus
+                    val r = pausedByTransientFocus &&
+                        SystemClock.elapsedRealtime() - transientLossAtMs <= TRANSIENT_RESUME_WINDOW_MS
                     pausedByTransientFocus = false
                     applyPlayerVolumeLocked()
                     r
@@ -351,7 +427,8 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playMyWave(moodKey: String = "any", extraSeed: String = "", openUiOnAuthNeeded: Boolean = true) {
-        worker.submit {
+        activatePlayer()
+        submitWorker {
             val mood = YmWaveMood.fromKey(moodKey)
             val seeds = ArrayList<String>()
             seeds.add("user:onyourwave")
@@ -388,14 +465,12 @@ class YandexMusicPlayer(private val context: Context) {
                     rotorSessionId = batch.sessionId
                     radioStartedSent = false
                     pendingFeedbacks.clear()
-                    queue.clear()
-                    queue.addAll(batch.tracks)
-                    currentIndex = 0
+                    setFiniteQueueLocked(batch.tracks, 0)
                     lastError = ""
                 }
                 // Send radioStarted feedback async
                 val startFb = api.buildFeedbackPayload("radioStarted", null, null)
-                netPool.submit { api.sendFeedback(batch.sessionId, startFb) }
+                submitNet { api.sendFeedback(batch.sessionId, startFb) }
                 synchronized(lock) { radioStartedSent = true }
 
                 startTrackAtLocked(0)
@@ -413,33 +488,48 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun playQuery(query: String, openUiOnAuthNeeded: Boolean = true) {
-        val q = query.trim()
+    fun playQuery(
+        query: String,
+        openUiOnAuthNeeded: Boolean = true,
+        trackTitle: String = "",
+        artist: String = ""
+    ) {
+        val q = YandexMusicSearchPolicy.buildStructuredQuery(query, trackTitle, artist)
         if (q.isEmpty()) {
             playMyWave("any", "", openUiOnAuthNeeded)
             return
         }
-        worker.submit {
+        if (YandexMusicSearchPolicy.isLikedTracksQuery(q, trackTitle, artist)) {
+            playLikedTracks(openUiOnAuthNeeded)
+            return
+        }
+        val kids = YandexMusicSearchPolicy.wantsKidsPlaylist(q, trackTitle, artist)
+        activatePlayer()
+        submitWorker {
             synchronized(lock) {
                 lastError = ""
                 isBuffering = true
-                sourceType = "search"
-                sourceLabel = "Поиск: $q"
+                sourceType = if (kids) "playlist" else "search"
+                sourceLabel = if (kids) "Детская музыка" else "Поиск: $q"
                 rotorSessionId = ""
             }
             emitSnapshot(forceDaemon = true)
             try {
-                val tracks = api.searchTracks(q, limit = 25)
+                val tracks = if (kids) {
+                    val (title, items) = api.kidsPlaylist()
+                    synchronized(lock) { sourceLabel = title }
+                    items
+                } else {
+                    api.searchTracks(q, limit = 25, trackTitle = trackTitle, artist = artist)
+                }
                 if (tracks.isEmpty()) {
                     throw Exception("По запросу «$q» ничего не найдено")
                 }
-                synchronized(lock) {
-                    queue.clear()
-                    queue.addAll(tracks)
-                    currentIndex = 0
+                val startIdx = synchronized(lock) {
                     lastError = ""
+                    setFiniteQueueLocked(tracks, 0)
                 }
-                startTrackAtLocked(0)
+                startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
             } catch (t: Throwable) {
@@ -455,31 +545,56 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playQueueIndex(index: Int) {
-        worker.submit {
+        activatePlayer()
+        submitWorker {
             val valid = synchronized(lock) { index in queue.indices }
             if (valid) startTrackAtLocked(index)
         }
     }
 
+    fun playLocalLibrary(query: String) {
+        val generation = playTokenGen.get()
+        submitWorker {
+            val root = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC)
+            val tracks = try { LocalMusic.find(root, query) } catch (_: Exception) { emptyList() }
+            if (released || generation != playTokenGen.get()) return@submitWorker
+            if (tracks.isEmpty()) {
+                synchronized(lock) { lastError = "В папке Music нет подходящих файлов или нет доступа к ним" }
+                emitSnapshot(forceDaemon = true)
+                mainHandler.post { android.widget.Toast.makeText(context, "В папке Music ничего не найдено", android.widget.Toast.LENGTH_SHORT).show() }
+                return@submitWorker
+            }
+            activatePlayer()
+            val index = synchronized(lock) {
+                lastError = ""
+                rotorSessionId = ""
+                sourceType = "local"
+                sourceLabel = "Музыка на станции"
+                setFiniteQueueLocked(tracks, 0)
+            }
+            startTrackAtLocked(index)
+        }
+    }
+
     fun playTrackList(tracks: List<YmTrack>, startIndex: Int, srcType: String, srcLabel: String) {
         if (tracks.isEmpty()) return
-        worker.submit {
+        activatePlayer()
+        submitWorker {
             val idx = startIndex.coerceIn(0, tracks.size - 1)
-            synchronized(lock) {
+            val startIdx = synchronized(lock) {
                 lastError = ""
                 sourceType = srcType
                 sourceLabel = srcLabel
                 rotorSessionId = if (srcType == "my_wave") rotorSessionId else ""
-                queue.clear()
-                queue.addAll(tracks)
-                currentIndex = idx
+                setFiniteQueueLocked(tracks, idx)
             }
-            startTrackAtLocked(idx)
+            startTrackAtLocked(startIdx)
         }
     }
 
     fun playLikedTracks(openUiOnAuthNeeded: Boolean = true) {
-        worker.submit {
+        activatePlayer()
+        submitWorker {
             synchronized(lock) {
                 lastError = ""
                 isBuffering = true
@@ -497,13 +612,11 @@ class YandexMusicPlayer(private val context: Context) {
                 }
                 val tracks = api.getLikedCollection(acct.uid).tracks
                 if (tracks.isEmpty()) throw Exception("Список «Мне нравится» пуст")
-                synchronized(lock) {
-                    queue.clear()
-                    queue.addAll(tracks)
-                    currentIndex = 0
+                val startIdx = synchronized(lock) {
                     lastError = ""
+                    setFiniteQueueLocked(tracks, 0)
                 }
-                startTrackAtLocked(0)
+                startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
             } catch (t: Throwable) {
@@ -517,7 +630,8 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playChartTracks() {
-        worker.submit {
+        activatePlayer()
+        submitWorker {
             synchronized(lock) {
                 lastError = ""
                 isBuffering = true
@@ -529,14 +643,12 @@ class YandexMusicPlayer(private val context: Context) {
             try {
                 val (title, tracks) = api.getChartTracks()
                 if (tracks.isEmpty()) throw Exception("Чарт пуст")
-                synchronized(lock) {
+                val startIdx = synchronized(lock) {
                     sourceLabel = title
-                    queue.clear()
-                    queue.addAll(tracks)
-                    currentIndex = 0
                     lastError = ""
+                    setFiniteQueueLocked(tracks, 0)
                 }
-                startTrackAtLocked(0)
+                startTrackAtLocked(startIdx)
             } catch (t: Throwable) {
                 synchronized(lock) {
                     isBuffering = false
@@ -548,12 +660,12 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun setOAuthToken(rawToken: String, autoResumeMyWave: Boolean = false) {
-        worker.submit {
+        submitWorker {
             val tok = YandexMusicApi.normalizeOAuthToken(rawToken)
             if (tok.isEmpty()) {
                 synchronized(lock) { lastError = "Пустой OAuth токен" }
                 emitSnapshot(forceDaemon = true)
-                return@submit
+                return@submitWorker
             }
             api.saveToken(tok)
             try {
@@ -577,11 +689,12 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun logout() {
-        worker.submit {
+        submitWorker {
             stopInternalLocked()
             api.clearAuth()
             synchronized(lock) {
                 currentAccount = YmAccount(loggedIn = false)
+                unshuffledQueue.clear()
                 queue.clear()
                 currentTrack = null
                 currentIndex = -1
@@ -592,14 +705,42 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun play() {
+    private fun activatePlayer() {
+        yieldedToExternal = false
+        onActivationRequested?.invoke()
+    }
+
+    fun yieldToOtherPlayer() {
+        yieldedToExternal = true
         cancelPauseRelease()
-        worker.submit {
+        playTokenGen.incrementAndGet()
+        stopProgressTicker()
+        submitWorker {
+            synchronized(lock) {
+                releaseMediaPlayerLocked()
+                abandonFocusLocked()
+                isPlaying = false
+                isPaused = false
+                isBuffering = false
+                savedPausedPosMs = 0L
+                savedPausedTrackId = ""
+                mediaSession?.isActive = false
+                updateMediaSessionLocked()
+            }
+        }
+    }
+
+    fun play() {
+        activatePlayer()
+        cancelPauseRelease()
+        submitWorker {
             var resumeIdx = -1
             var resumePosMs = 0L
             val action = synchronized(lock) {
                 val mp = mediaPlayer
-                if (mp != null && isPaused) {
+                if (isBuffering) {
+                    0
+                } else if (mp != null && isPaused) {
                     requestFocusLocked()
                     try {
                         mp.start()
@@ -615,7 +756,7 @@ class YandexMusicPlayer(private val context: Context) {
                     }
                 } else if (currentTrack != null && currentIndex in queue.indices && mp == null) {
                     resumeIdx = currentIndex
-                    resumePosMs = if (isPaused && currentTrack?.id == savedPausedTrackId && savedPausedPosMs > 1500L) {
+                    resumePosMs = if (isPaused && currentTrack?.id == savedPausedTrackId && savedPausedPosMs > 0L) {
                         savedPausedPosMs
                     } else {
                         0L
@@ -639,10 +780,25 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun pause() {
-        worker.submit {
+        // An explicit pause (voice, remote, panel) wins over a pending auto-resume.
+        synchronized(lock) { pausedByTransientFocus = false }
+        pauseInternal()
+    }
+
+    private fun pauseInternal() {
+        submitWorker {
             val changed = synchronized(lock) {
                 val mp = mediaPlayer
-                if (mp != null && isPlaying && !isPaused) {
+                if (isBuffering && !isPlaying && currentTrack != null) {
+                    // Pause must also cancel a pending URL lookup or prepareAsync().
+                    playTokenGen.incrementAndGet()
+                    releaseMediaPlayerLocked()
+                    abandonFocusLocked()
+                    isBuffering = false
+                    isPaused = true
+                    updateMediaSessionLocked()
+                    true
+                } else if (mp != null && isPlaying && !isPaused) {
                     val curPos = try {
                         mp.currentPosition.toLong().coerceAtLeast(0L)
                     } catch (_: Throwable) {
@@ -670,13 +826,14 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun togglePlayPause() {
-        val activePlaying = synchronized(lock) { isPlaying && !isPaused }
+        val activePlaying = synchronized(lock) { (isPlaying || isBuffering) && !isPaused }
         if (activePlaying) pause() else play()
     }
 
     fun stop() {
+        synchronized(lock) { pausedByTransientFocus = false }
         cancelPauseRelease()
-        worker.submit {
+        submitWorker {
             stopInternalLocked()
             emitSnapshot(forceDaemon = true)
         }
@@ -699,9 +856,13 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun next() {
-        cancelPauseRelease()
-        worker.submit {
+    fun next() = advanceQueue()
+
+    private fun advanceQueue(expectedGeneration: Long? = null, skipped: Boolean = true) {
+        submitWorker {
+            if (released || yieldedToExternal ||
+                (expectedGeneration != null && playTokenGen.get() != expectedGeneration)) return@submitWorker
+            cancelPauseRelease()
             val prevTrack: YmTrack?
             val sid: String
             val playedSec: Double
@@ -718,7 +879,7 @@ class YandexMusicPlayer(private val context: Context) {
                     nextIdx = -1
                 }
             }
-            if (prevTrack != null && sid.isNotEmpty()) {
+            if (skipped && prevTrack != null && sid.isNotEmpty()) {
                 enqueueRotorFeedback(sid, "skip", prevTrack, playedSec = playedSec)
             }
             if (nextIdx >= 0) {
@@ -734,7 +895,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun prev() {
         cancelPauseRelease()
-        worker.submit {
+        submitWorker {
             val curPos = synchronized(lock) {
                 try {
                     mediaPlayer?.currentPosition
@@ -743,7 +904,7 @@ class YandexMusicPlayer(private val context: Context) {
             }
             if (curPos > 4500) {
                 seekTo(0L)
-                return@submit
+                return@submitWorker
             }
             val prevIdx = synchronized(lock) {
                 if (currentIndex > 0) currentIndex - 1 else -1
@@ -760,12 +921,71 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun seekBy(deltaMs: Long) = seek(deltaMs, relative = true)
 
+    fun toggleShuffle() {
+        submitWorker {
+            synchronized(lock) {
+                setShuffleLocked(!shuffleEnabled)
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    fun setShuffle(enabled: Boolean) {
+        submitWorker {
+            synchronized(lock) {
+                setShuffleLocked(enabled)
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    private fun setFiniteQueueLocked(tracks: List<YmTrack>, startIndex: Int): Int {
+        consecutivePlaybackErrors = 0
+        unshuffledQueue.clear()
+        queue.clear()
+        if (shuffleEnabled) unshuffledQueue.addAll(tracks)
+        if (shuffleEnabled && tracks.size > 1) {
+            val (shuffled, idx) = shuffleQueuePreservingAnchor(tracks, startIndex.coerceIn(0, tracks.size - 1))
+            queue.addAll(shuffled)
+            currentIndex = idx
+            return idx
+        }
+        queue.addAll(tracks)
+        currentIndex = startIndex.coerceIn(0, queue.size - 1)
+        return currentIndex
+    }
+
+    private fun setShuffleLocked(enabled: Boolean) {
+        if (shuffleEnabled == enabled) return
+        shuffleEnabled = enabled
+        if (enabled) {
+            unshuffledQueue.clear()
+            unshuffledQueue.addAll(queue)
+        }
+        if (queue.size > 1) {
+            if (enabled) {
+                val (shuffled, idx) = shuffleQueuePreservingAnchor(queue, currentIndex)
+                queue.clear()
+                queue.addAll(shuffled)
+                if (currentIndex in shuffled.indices) currentIndex = idx
+            } else if (unshuffledQueue.isNotEmpty()) {
+                val (restored, idx) = restoreQueuePreservingTrack(unshuffledQueue, queue, currentTrack?.id)
+                queue.clear()
+                queue.addAll(restored)
+                unshuffledQueue.clear()
+                if (idx >= 0) currentIndex = idx
+            }
+        } else if (!enabled) {
+            unshuffledQueue.clear()
+        }
+    }
+
     private fun seek(posMs: Long, relative: Boolean) {
-        worker.submit {
+        submitWorker {
             var updated = false
             synchronized(lock) {
                 val mp = mediaPlayer
-                if (mp != null) {
+                if (mp != null && !isBuffering) {
                     try {
                         val dur = mp.duration.toLong()
                         val requested = if (relative) mp.currentPosition.toLong() + posMs else posMs
@@ -784,13 +1004,13 @@ class YandexMusicPlayer(private val context: Context) {
                 }
             }
             if (updated) {
-                emitSnapshot(forceDaemon = false)
+                emitSnapshot(forceDaemon = true)
             }
         }
     }
 
     fun toggleLikeCurrent() {
-        worker.submit {
+        submitWorker {
             val tr: YmTrack?
             val sid: String
             var uid: String
@@ -799,10 +1019,10 @@ class YandexMusicPlayer(private val context: Context) {
                 sid = rotorSessionId
                 uid = currentAccount.uid
             }
-            if (tr == null) return@submit
+            if (tr == null || tr.localPath != null) return@submitWorker
             if (!api.hasToken()) {
                 handleAuthFailure("Войдите в аккаунт для оценки треков", openUiOnAuthNeeded = true)
-                return@submit
+                return@submitWorker
             }
             if (uid.isBlank()) {
                 try {
@@ -817,21 +1037,21 @@ class YandexMusicPlayer(private val context: Context) {
                 val updated = tr.copy(liked = newLiked)
                 synchronized(lock) {
                     currentTrack = updated
-                    if (currentIndex in queue.indices && queue[currentIndex].id == updated.id) {
-                        queue[currentIndex] = updated
+                    for (i in queue.indices) {
+                        if (queue[i].id == updated.id) queue[i] = queue[i].copy(liked = newLiked)
                     }
                 }
                 if (sid.isNotEmpty()) {
                     enqueueRotorFeedback(sid, if (newLiked) "like" else "unlike", updated)
                 }
-                pushTickerToDaemon(if (newLiked) "♥ ${updated.artists} - ${updated.title}" else "♡ Лайк снят")
+                pushTickerToDaemon(if (newLiked) "ЛАЙК: ${updated.artists} - ${updated.title}" else "ЛАЙК СНЯТ")
                 emitSnapshot(forceDaemon = true)
             }
         }
     }
 
     fun dislikeCurrent() {
-        worker.submit {
+        submitWorker {
             val tr: YmTrack?
             val sid: String
             var uid: String
@@ -842,10 +1062,10 @@ class YandexMusicPlayer(private val context: Context) {
                 uid = currentAccount.uid
                 playedSec = ((SystemClock.elapsedRealtime() - currentTrackStartElapsed).coerceAtLeast(0L)) / 1000.0
             }
-            if (tr == null) return@submit
+            if (tr == null || tr.localPath != null) return@submitWorker
             if (!api.hasToken()) {
                 handleAuthFailure("Войдите в аккаунт для настройки волны", openUiOnAuthNeeded = true)
-                return@submit
+                return@submitWorker
             }
             if (uid.isBlank()) {
                 try {
@@ -858,7 +1078,7 @@ class YandexMusicPlayer(private val context: Context) {
             if (sid.isNotEmpty()) {
                 enqueueRotorFeedback(sid, "dislike", tr, playedSec = playedSec)
             }
-            next()
+            advanceQueue(playTokenGen.get(), skipped = false)
         }
     }
 
@@ -867,6 +1087,7 @@ class YandexMusicPlayer(private val context: Context) {
         forceNormalQuality: Boolean = false,
         resumeSeekMs: Long = 0L
     ) {
+        if (released || yieldedToExternal) return
         cancelPauseRelease()
         val tok = playTokenGen.incrementAndGet()
         val track: YmTrack
@@ -886,19 +1107,19 @@ class YandexMusicPlayer(private val context: Context) {
             track = queue[index]
             currentIndex = index
             currentTrack = track
-            currentTrackRetriedNormal = forceNormalQuality
+            isPlaying = false
             currentTrackStartElapsed = SystemClock.elapsedRealtime()
             lastReportedDurMs = track.durationMs
-            savedPausedPosMs = 0L
-            savedPausedTrackId = ""
+            savedPausedPosMs = resumeSeekMs
+            savedPausedTrackId = if (resumeSeekMs > 0) track.id else ""
             currentCodecLabel = ""
             lastError = ""
             isBuffering = true
             isPaused = false
             releaseMediaPlayerLocked()
             sid = rotorSessionId
-            needMore = (sourceType == "my_wave" && sid.isNotEmpty() && (queue.size - 1 - index) <= 2 && !fetchMoreInFlight)
-            if (needMore) fetchMoreInFlight = true
+            needMore = (sourceType == "my_wave" && sid.isNotEmpty() && (queue.size - 1 - index) <= 2 && refillSession != sid)
+            if (needMore) refillSession = sid
             queueTailIds = queue.drop(index).map { it.rotorTrackKey }
             updateMediaSessionLocked()
         }
@@ -906,27 +1127,28 @@ class YandexMusicPlayer(private val context: Context) {
         emitSnapshot(forceDaemon = true)
 
         if (needMore) {
-            netPool.submit { refillRotorQueue(sid, queueTailIds) }
+            submitNet { refillRotorQueue(sid, queueTailIds) }
         }
 
-        netPool.submit {
+        submitNet {
             try {
-                if (playTokenGen.get() != tok || released) return@submit
-                val stream = api.resolveStream(track.id, forceNormalQuality = forceNormalQuality)
-                if (playTokenGen.get() != tok || released) return@submit
+                if (playTokenGen.get() != tok || released) return@submitNet
+                val stream = if (track.localPath == null) api.resolveStream(track.id, forceNormalQuality = forceNormalQuality) else null
+                if (playTokenGen.get() != tok || released) return@submitNet
 
-                val playUrl = if (stream.keyHex.length == 32) {
+                val playUrl = track.localPath ?: if (stream != null && stream.keyHex.length == 32) {
                     proxyServer.registerStream(stream.url, stream.keyHex, stream.codec)
                 } else {
-                    stream.url
+                    stream?.url ?: return@submitNet
                 }
 
                 synchronized(lock) {
-                    if (playTokenGen.get() != tok || released) return@submit
-                    currentCodecLabel = stream.label
+                    if (playTokenGen.get() != tok || released || yieldedToExternal) return@submitNet
+                    currentCodecLabel = stream?.label ?: track.localPath.orEmpty().substringAfterLast('.').uppercase()
                     requestFocusLocked()
 
                     val mp = MediaPlayer()
+                    mediaPlayer = mp
                     mp.setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -935,11 +1157,8 @@ class YandexMusicPlayer(private val context: Context) {
                     )
                     mp.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
                     mp.setOnPreparedListener { readyMp ->
-                        if (playTokenGen.get() != tok || released) {
-                            try { readyMp.release() } catch (_: Throwable) {}
-                            return@setOnPreparedListener
-                        }
                         synchronized(lock) {
+                            if (playTokenGen.get() != tok || released || yieldedToExternal || mediaPlayer !== readyMp) return@setOnPreparedListener
                             isBuffering = false
                             isPlaying = true
                             isPaused = false
@@ -954,6 +1173,7 @@ class YandexMusicPlayer(private val context: Context) {
                             }
                             applyPlayerVolumeLocked()
                             readyMp.start()
+                            consecutivePlaybackErrors = 0
                             updateMediaSessionLocked()
                         }
                         startProgressTicker()
@@ -964,33 +1184,45 @@ class YandexMusicPlayer(private val context: Context) {
                         }
                         loadCoverForMediaSession(track, tok)
                     }
-                    mp.setOnCompletionListener {
-                        if (playTokenGen.get() != tok || released) return@setOnCompletionListener
+                    mp.setOnCompletionListener { completed ->
+                        synchronized(lock) {
+                            if (playTokenGen.get() != tok || released || mediaPlayer !== completed) return@setOnCompletionListener
+                        }
                         val playedSec = ((SystemClock.elapsedRealtime() - currentTrackStartElapsed).coerceAtLeast(0L)) / 1000.0
                         val totalSec = track.durationMs / 1000.0
                         if (sid.isNotEmpty()) {
                             enqueueRotorFeedback(sid, "trackFinished", track, playedSec = playedSec, totalSec = totalSec)
                         }
-                        next()
+                        advanceQueue(tok, skipped = false)
                     }
                     mp.setOnErrorListener { _, what, extra ->
                         Log.w(TAG, "MediaPlayer error what=$what extra=$extra for ${track.id}")
                         if (playTokenGen.get() != tok || released) return@setOnErrorListener true
-                        worker.submit {
-                            if (!currentTrackRetriedNormal && !forceNormalQuality) {
-                                startTrackAtLocked(index, forceNormalQuality = true)
+                        submitWorker {
+                            // A skip, stop or shuffle can run while the callback waits for the worker.
+                            val retryIndex = synchronized(lock) {
+                                if (playTokenGen.get() != tok || released || mediaPlayer !== mp) return@submitWorker
+                                currentIndex
+                            }
+                            if (!forceNormalQuality) {
+                                startTrackAtLocked(retryIndex, forceNormalQuality = true, resumeSeekMs = resumeSeekMs)
                             } else {
-                                synchronized(lock) {
+                                val tryNext = synchronized(lock) {
                                     isBuffering = false
+                                    isPlaying = false
+                                    isPaused = false
+                                    releaseMediaPlayerLocked()
+                                    abandonFocusLocked()
                                     lastError = "Ошибка воспроизведения (${track.title})"
+                                    updateMediaSessionLocked()
+                                    ++consecutivePlaybackErrors < queue.size
                                 }
                                 emitSnapshot(forceDaemon = true)
-                                next()
+                                if (tryNext) advanceQueue(tok, skipped = false)
                             }
                         }
                         true
                     }
-                    mediaPlayer = mp
                     mp.setDataSource(playUrl)
                     mp.prepareAsync()
                 }
@@ -1000,14 +1232,16 @@ class YandexMusicPlayer(private val context: Context) {
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "resolveStream(${track.id}) failed: ${t.message}")
-                if (playTokenGen.get() == tok) {
-                    synchronized(lock) {
-                        isBuffering = false
-                        isPlaying = false
-                        lastError = t.message ?: "Ошибка загрузки трека"
-                    }
-                    emitSnapshot(forceDaemon = true)
+                synchronized(lock) {
+                    if (playTokenGen.get() != tok || released) return@submitNet
+                    releaseMediaPlayerLocked()
+                    abandonFocusLocked()
+                    isBuffering = false
+                    isPlaying = false
+                    lastError = t.message ?: "Ошибка загрузки трека"
+                    updateMediaSessionLocked()
                 }
+                emitSnapshot(forceDaemon = true)
             }
         }
     }
@@ -1028,6 +1262,10 @@ class YandexMusicPlayer(private val context: Context) {
     private fun refillRotorQueue(sessionId: String, currentTailIds: List<String>) {
         try {
             val fbs = synchronized(lock) {
+                if (rotorSessionId != sessionId) {
+                    if (refillSession == sessionId) refillSession = null
+                    return
+                }
                 val copy = ArrayList(pendingFeedbacks)
                 pendingFeedbacks.clear()
                 copy
@@ -1035,19 +1273,16 @@ class YandexMusicPlayer(private val context: Context) {
             val batch = api.nextWaveTracks(sessionId, currentTailIds, fbs)
             synchronized(lock) {
                 if (rotorSessionId == sessionId && batch.tracks.isNotEmpty()) {
-                    val existingIds = queue.drop(maxOf(0, currentIndex)).map { it.id }.toHashSet()
-                    for (t in batch.tracks) {
-                        if (!existingIds.contains(t.id)) {
-                            queue.add(t)
-                        }
-                    }
+                    val additions = newWaveTracks(queue, currentIndex, batch.tracks)
+                    if (shuffleEnabled) unshuffledQueue.addAll(additions)
+                    queue.addAll(if (shuffleEnabled) additions.shuffled() else additions)
                 }
-                fetchMoreInFlight = false
+                if (refillSession == sessionId) refillSession = null
             }
             emitSnapshot(forceDaemon = false)
         } catch (t: Throwable) {
             Log.w(TAG, "refillRotorQueue failed: ${t.message}")
-            synchronized(lock) { fetchMoreInFlight = false }
+            synchronized(lock) { if (refillSession == sessionId) refillSession = null }
         }
     }
 
@@ -1060,10 +1295,11 @@ class YandexMusicPlayer(private val context: Context) {
     ) {
         val fb = api.buildFeedbackPayload(type, track.batchId, track.rotorTrackKey, playedSec, totalSec)
         synchronized(lock) {
+            if (rotorSessionId != sessionId) return
             pendingFeedbacks.add(fb)
             if (pendingFeedbacks.size > 20) pendingFeedbacks.removeAt(0)
         }
-        netPool.submit {
+        submitNet {
             api.sendFeedback(sessionId, fb)
         }
     }
@@ -1114,10 +1350,10 @@ class YandexMusicPlayer(private val context: Context) {
     private fun loadCoverForMediaSession(track: YmTrack, tok: Long) {
         val url = track.coverUrl(300)
         if (url.isBlank()) return
-        netPool.submit {
-            val bmp = api.loadCoverBitmap(url, 300) ?: return@submit
-            if (playTokenGen.get() == tok && !released) {
-                synchronized(lock) { updateMediaSessionLocked(bmp) }
+        submitNet {
+            val bmp = api.loadCoverBitmap(url, 300) ?: return@submitNet
+            synchronized(lock) {
+                if (playTokenGen.get() == tok && !released) updateMediaSessionLocked(bmp)
             }
         }
     }
@@ -1132,6 +1368,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun emitSnapshot(forceDaemon: Boolean) {
+        if (released || yieldedToExternal) return
         snapshotSeq.incrementAndGet()
         val snap = getSnapshot()
         val jsonStr = snap.toJson().toString()
@@ -1146,13 +1383,13 @@ class YandexMusicPlayer(private val context: Context) {
         val now = SystemClock.elapsedRealtime()
         if (forceDaemon || (now - lastDaemonPushMs) >= 3000L) {
             lastDaemonPushMs = now
-            netPool.submit { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", jsonStr) }
+            submitNet { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", jsonStr) }
         }
     }
 
     private fun pushTickerToDaemon(text: String) {
         if (text.isBlank()) return
-        netPool.submit {
+        submitNet {
             val payload = JSONObject()
                 .put("text", text)
                 .put("durationMs", 4800)

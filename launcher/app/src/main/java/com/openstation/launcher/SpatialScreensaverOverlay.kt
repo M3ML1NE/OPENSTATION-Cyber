@@ -213,10 +213,9 @@ class SpatialScreensaverOverlay(
         }
         root.addView(solidBackdrop)
 
-        // Layer 1: Dual Ken Burns Photo Crossfade Views (hardware textured layers for zero CPU pan/zoom)
+        // Layer 1: Dual Ken Burns Photo Crossfade Views (avoid permanent 4K GPU FBOs when hidden)
         ivPhotoA = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             alpha = 0f
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -226,7 +225,6 @@ class SpatialScreensaverOverlay(
         }
         ivPhotoB = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             alpha = 0f
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -333,7 +331,7 @@ class SpatialScreensaverOverlay(
             }
         }
         tvSceneTitle = TextView(context).apply {
-            text = "✦ Северное сияние"
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_sparkle, "Северное сияние", 14, 6)
             setTextColor(Color.parseColor("#F1F5F9"))
             textSize = 13.5f
             typeface = YandexFonts.displayBold(context)
@@ -341,7 +339,11 @@ class SpatialScreensaverOverlay(
             gravity = Gravity.END
         }
         tvSceneSub = TextView(context).apply {
-            text = "◀ ▶ Сменить мир"
+            text = SpriteIcons.makeInlineText(
+                context,
+                listOf(R.drawable.ic_sp_arrow_left to " ", R.drawable.ic_sp_arrow_right to " Сменить мир"),
+                12
+            )
             setTextColor(Color.parseColor("#99CBD5E1"))
             textSize = 11f
             typeface = YandexFonts.textMedium(context)
@@ -568,7 +570,7 @@ class SpatialScreensaverOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         tvMusicBadge = TextView(context).apply {
-            text = "●  ЯНДЕКС МУЗЫКА"
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_ok, "ЯНДЕКС МУЗЫКА", 10, 6)
             setTextColor(Color.parseColor("#7DD3FC"))
             textSize = 10f
             typeface = YandexFonts.displayBold(context)
@@ -626,7 +628,14 @@ class SpatialScreensaverOverlay(
 
         // Subtle Footer Cue (Bottom-Right when idle)
         idleCuePill = TextView(context).apply {
-            text = "◀ ▶ Сменить сцену  ·  Любая другая клавиша — выход"
+            text = SpriteIcons.makeInlineText(
+                context,
+                listOf(
+                    R.drawable.ic_sp_arrow_left to " ",
+                    R.drawable.ic_sp_arrow_right to " Сменить сцену  ·  Любая другая клавиша — выход"
+                ),
+                12
+            )
             setTextColor(Color.parseColor("#CBE2E8F0"))
             textSize = 11.5f
             typeface = YandexFonts.displayMedium(context)
@@ -773,7 +782,19 @@ class SpatialScreensaverOverlay(
         videoBackground.setRunning(false)
         atmosphereView.setRunning(false)
 
+        val releaseScenicMemory = {
+            ivPhotoA.animate().cancel()
+            ivPhotoB.animate().cancel()
+            ivPhotoA.setImageDrawable(null)
+            ivPhotoB.setImageDrawable(null)
+            ivPhotoA.visibility = View.GONE
+            ivPhotoB.visibility = View.GONE
+            loadedBitmaps.clear()
+            lastLoadedResId = 0
+        }
+
         if (immediate) {
+            releaseScenicMemory()
             rootOverlay.visibility = View.GONE
             rootOverlay.alpha = 0f
             rootOverlay.scaleX = 1f
@@ -789,6 +810,7 @@ class SpatialScreensaverOverlay(
             .setInterpolator(MotionPrefs.easeOutCurve)
             .withEndAction {
                 if (!isOpen) {
+                    releaseScenicMemory()
                     rootOverlay.visibility = View.GONE
                     rootOverlay.scaleX = 1f
                     rootOverlay.scaleY = 1f
@@ -813,7 +835,7 @@ class SpatialScreensaverOverlay(
         currentScene = scene
         val pref = getScenePreference()
         val autoSuffix = if (pref == ScreensaverScenes.SCENE_AUTO) " · Авто" else ""
-        tvSceneTitle.text = "✦ ${scene.title}$autoSuffix"
+        SpriteIcons.setBadge(tvSceneTitle, R.drawable.ic_sp_sparkle, "${scene.title}$autoSuffix", 14, 6)
         tvSceneSub.text = scene.subtitle
 
         sceneDots.forEachIndexed { idx, dot ->
@@ -885,16 +907,16 @@ class SpatialScreensaverOverlay(
 
     private fun obtainScenicBitmap(resId: Int): Bitmap? {
         loadedBitmaps[resId]?.takeIf { !it.isRecycled }?.let { return it }
-        // Evict distant bitmaps if more than 1 cached to keep memory ultra-light (~4MB max)
+        // Evict distant bitmaps without calling recycle() (an ImageView crossfade may still draw it).
         if (loadedBitmaps.size >= 2) {
             val toDrop = loadedBitmaps.keys.filter { it != resId && it != lastLoadedResId }
-            toDrop.forEach { key ->
-                loadedBitmaps.remove(key)?.let { bmp -> if (!bmp.isRecycled) bmp.recycle() }
-            }
+            toDrop.forEach { key -> loadedBitmaps.remove(key) }
         }
         val decoded = try {
-            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-            BitmapFactory.decodeResource(context.resources, resId, opts)
+            val dm = context.resources.displayMetrics
+            val targetW = dm.widthPixels.coerceIn(1280, 1920)
+            val targetH = ((targetW * 9L) / 16L).toInt().coerceIn(720, 1080)
+            LiquidGlassKit.decodeSampledResource(context, resId, targetW, targetH, Bitmap.Config.RGB_565)
         } catch (_: Throwable) { null }
         if (decoded != null) {
             loadedBitmaps[resId] = decoded
@@ -1031,7 +1053,11 @@ class SpatialScreensaverOverlay(
             LiveOrbState.weatherCity
         )
         if (!weatherTxt.isNullOrBlank()) {
-            if (weatherPill.text?.toString() != weatherTxt) weatherPill.text = weatherTxt
+            val wRes = SpriteIcons.weatherDrawableRes(LiveOrbState.weatherCondition)
+            if (weatherPill.text?.toString() != weatherTxt || weatherPill.tag != wRes) {
+                weatherPill.tag = wRes
+                SpriteIcons.setBadge(weatherPill, wRes, weatherTxt, 17, 7)
+            }
             if (weatherPill.visibility != View.VISIBLE) weatherPill.visibility = View.VISIBLE
         } else {
             if (weatherPill.visibility != View.GONE) weatherPill.visibility = View.GONE
@@ -1039,13 +1065,16 @@ class SpatialScreensaverOverlay(
 
         val astState = LiveOrbState.assistantState
         if (astState in setOf("connecting", "listening", "thinking", "speaking")) {
-            val label = when (astState) {
-                "listening" -> "🎙 ${LiveOrbState.effectiveName()} слушает..."
-                "thinking" -> "✦ ${LiveOrbState.effectiveName()} думает..."
-                "speaking" -> "〰 ${LiveOrbState.effectiveName()} отвечает..."
-                else -> "◌ Подключение ${LiveOrbState.effectiveName()}..."
+            val (icoRes, label) = when (astState) {
+                "listening" -> R.drawable.ic_hw_mic_on to "${LiveOrbState.effectiveName()} слушает..."
+                "thinking" -> R.drawable.ic_sp_sparkle to "${LiveOrbState.effectiveName()} думает..."
+                "speaking" -> R.drawable.ic_wave to "${LiveOrbState.effectiveName()} отвечает..."
+                else -> R.drawable.ic_sp_hourglass to "Подключение ${LiveOrbState.effectiveName()}..."
             }
-            if (tvAssistantPill.text?.toString() != label) tvAssistantPill.text = label
+            if (tvAssistantPill.text?.toString() != label || tvAssistantPill.tag != icoRes) {
+                tvAssistantPill.tag = icoRes
+                SpriteIcons.setBadge(tvAssistantPill, icoRes, label, 15, 6)
+            }
             if (assistantPill.visibility != View.VISIBLE) assistantPill.visibility = View.VISIBLE
         } else {
             if (assistantPill.visibility != View.GONE) assistantPill.visibility = View.GONE
@@ -1071,7 +1100,8 @@ class SpatialScreensaverOverlay(
             else -> "НА ПАУЗЕ"
         }
         val dotColor = if (snap.playing) Color.parseColor("#86EFAC") else Color.parseColor("#E8C686")
-        tvMusicBadge.text = "●  $stateLabel · ${snap.sourceLabel.uppercase(Locale.getDefault())}"
+        val dotIco = if (snap.playing) R.drawable.ic_sp_dot_ok else R.drawable.ic_sp_dot_idle
+        SpriteIcons.setBadge(tvMusicBadge, dotIco, "$stateLabel · ${snap.sourceLabel.uppercase(Locale.getDefault())}", 10, 6)
         tvMusicBadge.setTextColor(dotColor)
         tvMusicTitle.text = tr.title.ifBlank { "Без названия" }
         tvMusicArtist.text = if (tr.album.isNotBlank()) "${tr.artists} · ${tr.album}" else tr.artists
@@ -1129,7 +1159,7 @@ class SpatialScreensaverOverlay(
 
     fun onHostResume() {
         if (isOpen) {
-            if (currentScene.id == ScreensaverScenes.SCENE_MIST_FOREST) {
+            if (currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH) {
                 videoBackground.setRunning(true)
             }
             atmosphereView.setRunning(true)

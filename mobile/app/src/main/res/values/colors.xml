@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#05070F</color>
+    <color name="bg_2">#0A1224</color>
+    <color name="card">#E60F172A</color>
+    <color name="card_solid">#0F172A</color>
+    <color name="card_soft">#CC0B1322</color>
+    <color name="stroke">#26364F</color>
+    <color name="stroke_soft">#1E2A40</color>
+    <color name="text">#F1F5F9</color>
+    <color name="text_dim">#94A3B8</color>
+    <color name="text_faint">#94A7BC</color>
+    <color name="accent">#00D4FF</color>
+    <color name="accent_2">#7C3AED</color>
+    <color name="accent_pressed">#00B8E6</color>
+    <color name="danger">#FB4268</color>
+    <color name="success">#10D281</color>
+    <color name="warning">#F5B544</color>
+    <color name="button_text">#FFFFFF</color>
+    <color name="ic_launcher_background">#080C17</color>
+    <color name="scrim">#F205070F</color>
+    <color name="row_pressed">#1A2540</color>
+</resources>

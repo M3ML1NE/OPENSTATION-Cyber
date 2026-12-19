@@ -449,7 +449,7 @@ bc=$(getprop sys.boot_completed | tr -d '\r')
     throw "Таймаут ожидания готовности Android (sys.boot_completed=1, system_server, settings, pm) ($TimeoutSec сек)"
 }
 
-Write-Host "=== OpenStation Max v1.3.6 Deploy ===" -ForegroundColor Cyan
+Write-Host "=== OpenStation Max Deploy ===" -ForegroundColor Cyan
 $pureDirectSsh = ($Transport -eq "ssh") -and (-not [string]::IsNullOrWhiteSpace($SshHost)) -and ($SshHost -notin @("127.0.0.1", "localhost")) -and (-not $DeviceSerial)
 try {
     $AdbPath = Resolve-AdbExecutable -Requested $AdbPath
@@ -554,28 +554,53 @@ if ($UseFirmware) {
 }
 
 if ($UsePrebuilt -and -not $UseFirmware) {
-    Write-Host "[1/7] Скачивание готовых бинарников из GitHub Releases ($ReleaseRepo)..." -ForegroundColor Yellow
+    Write-Host "[1/7] Скачивание готовых бинарников из GitHub Releases ($ReleaseRepo) с проверкой SHA-256..." -ForegroundColor Yellow
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DaemonBin) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ImeApk) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LauncherApk) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BootAnimZip) | Out-Null
-    $baseRelUrl = "https://github.com/$ReleaseRepo/releases/latest/download"
-    $dlSpecs = @(
-        @{ Url = "$baseRelUrl/openstationd"; Out = $DaemonBin },
-        @{ Url = "$baseRelUrl/OpenStationIME-debug.apk"; Out = $ImeApk },
-        @{ Url = "$baseRelUrl/OpenStationLauncher-debug.apk"; Out = $LauncherApk }
-    )
-    foreach ($ds in $dlSpecs) {
-        Write-Host "  -> $($ds.Url)" -ForegroundColor Gray
-        Invoke-WebRequest -Uri $ds.Url -OutFile $ds.Out -UseBasicParsing
+
+    $manifestUrl = "https://raw.githubusercontent.com/$ReleaseRepo/main/firmware/manifest.json"
+    $remoteManifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 20
+    if (-not $remoteManifest -or -not $remoteManifest.files) {
+        throw "Не удалось получить корректный firmware/manifest.json ($manifestUrl)"
     }
-    try {
-        $rawBaUrl = "https://raw.githubusercontent.com/$ReleaseRepo/main/firmware/bootanimation.zip"
-        Write-Host "  -> $rawBaUrl" -ForegroundColor Gray
-        Invoke-WebRequest -Uri $rawBaUrl -OutFile $BootAnimZip -UseBasicParsing
-    } catch {
-        Write-Host "  (заставка bootanimation.zip на сервере недоступна — шаг заставки пропущен)" -ForegroundColor DarkYellow
+    $verTag = if ($remoteManifest.version) { "v$($remoteManifest.version)" } else { "" }
+    $dlMap = @(
+        @{ Key = "daemon"; Out = $DaemonBin; Required = $true },
+        @{ Key = "bootlogod"; Out = $BootLogodBin; Required = $false },
+        @{ Key = "ime"; Out = $ImeApk; Required = $true },
+        @{ Key = "launcher"; Out = $LauncherApk; Required = $true },
+        @{ Key = "bootanimation"; Out = $BootAnimZip; Required = $false }
+    )
+    foreach ($item in $dlMap) {
+        $entry = $remoteManifest.files.PSObject.Properties[$item.Key].Value
+        if (-not $entry) {
+            if ($item.Required) { throw "В manifest.json отсутствует обязательный компонент '$($item.Key)'" }
+            continue
+        }
+        $dlUrl = if ($entry.url) { [string]$entry.url } elseif ($verTag) { "https://github.com/$ReleaseRepo/releases/download/$verTag/$($entry.fileName)" } else { "https://github.com/$ReleaseRepo/releases/latest/download/$($entry.fileName)" }
+        $tmpOut = "$($item.Out).part"
+        try {
+            Write-Host "  -> $dlUrl" -ForegroundColor Gray
+            Invoke-WebRequest -Uri $dlUrl -OutFile $tmpOut -UseBasicParsing -TimeoutSec 120
+            $fi = Get-Item $tmpOut
+            if ($entry.size -and ([int64]$fi.Length -ne [int64]$entry.size)) {
+                throw "Размер $($entry.fileName) не совпал ($($fi.Length) != $($entry.size))"
+            }
+            $gotSha = (Get-FileHash -Path $tmpOut -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expSha = ([string]$entry.sha256).ToLowerInvariant()
+            if ($expSha -and $gotSha -ne $expSha) {
+                throw "SHA-256 не совпал для $($entry.fileName): $gotSha != $expSha"
+            }
+            Move-Item -Force $tmpOut $item.Out
+            Write-Host ("  OK {0} (sha256:{1}...)" -f $entry.fileName, $gotSha.Substring(0, 12)) -ForegroundColor DarkGreen
+        } catch {
+            Remove-Item -Force $tmpOut -ErrorAction SilentlyContinue
+            if ($item.Required) { throw }
+            Write-Host "  (пропущен $($item.Key): $($_.Exception.Message))" -ForegroundColor DarkYellow
+        }
     }
     $SkipBuild = $true
 }
@@ -652,6 +677,30 @@ if (-not $SkipBuild) {
 foreach ($f in @($DaemonBin, $ImeApk, $LauncherApk)) {
     if (-not (Test-Path $f)) { throw "Отсутствует артефакт сборки: $f (запустите без -SkipBuild или используйте -UsePrebuilt)" }
 }
+
+# Use the version belonging to the selected artifacts, including downloaded and offline bundles.
+$deployedVersion = if ($UseFirmware) {
+    $manifest.version
+} elseif ($UsePrebuilt) {
+    $remoteManifest.version
+} else {
+    $metadataPath = Join-Path (Split-Path -Parent $LauncherApk) "output-metadata.json"
+    $daemonVersion = if (Test-Path -LiteralPath "$RootDir\daemon\src\main.cpp") {
+        [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\daemon\src\main.cpp"), 'kFirmwareVersion\s*=\s*"([^"]+)"').Groups[1].Value
+    }
+    if (Test-Path -LiteralPath $metadataPath) {
+        $apkName = Split-Path -Leaf $LauncherApk
+        $metadata = Get-Content -Raw -Encoding UTF8 -LiteralPath $metadataPath | ConvertFrom-Json
+        $launcherVersion = ($metadata.elements | Where-Object { $_.outputFile -eq $apkName }).versionName
+        if (-not $SkipBuild -and $launcherVersion -ne $daemonVersion) {
+            throw "Версия ТВ-лаунчера '$launcherVersion' не совпадает с версией службы '$daemonVersion'."
+        }
+        $launcherVersion
+    } else {
+        $daemonVersion
+    }
+}
+if (-not $deployedVersion) { throw "Не удалось определить версию прошивки для OTA." }
 
 Write-Host "[2/7] Проверка подключения и привилегированного доступа (uid=0)..." -ForegroundColor Yellow
 if ($Transport -eq "ssh") {
@@ -744,6 +793,9 @@ strip_openstation_block() {
     while IFS= read -r line || [ -n "$line" ]; do
         line_clean=$(printf '%s' "$line" | tr -d '\r')
         case "$line_clean" in
+            *"# --- OPENSTATION JTAG FIX ---"*)
+                continue
+                ;;
             *"# --- OPENSTATION DAEMON START ---"*)
                 skip=1
                 continue
@@ -803,12 +855,14 @@ if [ ! -f /data/local/openstation/backup/orig_setup.txt ]; then
         echo "user_setup_complete=$(settings get secure user_setup_complete | tr -d '\r')"
     } > /data/local/openstation/backup/orig_setup.txt
 fi
-if [ ! -f /data/local/openstation/backup/hardvol_sy.xml ] && [ -f /vendor/etc/hardvol_sy.xml ] && ! grep -q "OPENSTATION_" /vendor/etc/hardvol_sy.xml 2>/dev/null; then
-    cp -f /vendor/etc/hardvol_sy.xml /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
-    chmod 644 /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
-fi
+for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
+    if [ ! -f "/data/local/openstation/backup/$hv" ] && [ -f "/vendor/etc/$hv" ] && ! grep -q "OPENSTATION_" "/vendor/etc/$hv" 2>/dev/null; then
+        cp -f "/vendor/etc/$hv" "/data/local/openstation/backup/$hv" 2>/dev/null || true
+        chmod 644 "/data/local/openstation/backup/$hv" 2>/dev/null || true
+    fi
+done
 chmod 755 /data/local/openstation /data/local/openstation/backup
-for bf in rc_local.sh hardvol_sy.xml bootanimation.zip.stock bootlogod.stock logo.img.stock device_owner_2.xml device_owner.xml device_policies.xml users_0.xml orig_ime.txt orig_setup.txt; do
+for bf in rc_local.sh hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml bootanimation.zip.stock bootlogod.stock logo.img.stock device_owner_2.xml device_owner.xml device_policies.xml users_0.xml orig_ime.txt orig_setup.txt; do
     if [ -f "/data/local/openstation/backup/$bf" ]; then
         echo "$bf"
     fi
@@ -980,26 +1034,67 @@ if ($needSeed -and $null -ne $cfgObj) {
 
 Invoke-AdbSh @'
 set -e
-if [ -f /vendor/etc/hardvol_sy.xml ] && ! grep -q "OPENSTATION_PASSTHROUGH" /vendor/etc/hardvol_sy.xml 2>/dev/null; then
-    mkdir -p /data/local/openstation/backup
-    if ! grep -q "OPENSTATION_" /vendor/etc/hardvol_sy.xml 2>/dev/null; then
-        if [ ! -f /data/local/openstation/backup/hardvol_sy.xml ] || grep -q "OPENSTATION_" /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null; then
-            cp -f /vendor/etc/hardvol_sy.xml /data/local/openstation/backup/hardvol_sy.xml
-            chmod 644 /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
+for hv in hardvol_sy.xml hardvol_ti.xml; do
+    if [ -f "/vendor/etc/$hv" ] && ! grep -q "OPENSTATION_PASSTHROUGH" "/vendor/etc/$hv" 2>/dev/null; then
+        mkdir -p /data/local/openstation/backup
+        if ! grep -q "OPENSTATION_" "/vendor/etc/$hv" 2>/dev/null; then
+            if [ ! -f "/data/local/openstation/backup/$hv" ] || grep -q "OPENSTATION_" "/data/local/openstation/backup/$hv" 2>/dev/null; then
+                cp -f "/vendor/etc/$hv" "/data/local/openstation/backup/$hv"
+                chmod 644 "/data/local/openstation/backup/$hv" 2>/dev/null || true
+            fi
         fi
-    fi
-    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
-    cat <<'EOF' > /vendor/etc/hardvol_sy.xml.tmp
+        mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
+        cat <<'EOF' > "/vendor/etc/${hv}.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/ES8156 curve + trims -->
+<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
-    chown 0:0 /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null || true
-    chmod 644 /vendor/etc/hardvol_sy.xml.tmp
-    mv -f /vendor/etc/hardvol_sy.xml.tmp /vendor/etc/hardvol_sy.xml
-    chcon u:object_r:vendor_configs_file:s0 /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-    restorecon /vendor/etc/hardvol_sy.xml 2>/dev/null || true
+        chown 0:0 "/vendor/etc/${hv}.tmp" 2>/dev/null || true
+        chmod 644 "/vendor/etc/${hv}.tmp"
+        mv -f "/vendor/etc/${hv}.tmp" "/vendor/etc/$hv"
+        chcon u:object_r:vendor_configs_file:s0 "/vendor/etc/$hv" 2>/dev/null || true
+        restorecon "/vendor/etc/$hv" 2>/dev/null || true
+        sync
+        mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
+    fi
+done
+if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_VOLUME_CURVE" "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
+    mkdir -p /data/local/openstation/backup
+    if ! grep -q "OPENSTATION_" "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
+        if [ ! -f "/data/local/openstation/backup/device_volume_tables.xml" ] || grep -q "OPENSTATION_" "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null; then
+            cp -f "/vendor/etc/device_volume_tables.xml" "/data/local/openstation/backup/device_volume_tables.xml"
+            chmod 644 "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null || true
+        fi
+    fi
+    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
+    cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<volumes>
+    <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="SPEAKER_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+</volumes>
+EOF
+    chown 0:0 "/vendor/etc/device_volume_tables.xml.tmp" 2>/dev/null || true
+    chmod 644 "/vendor/etc/device_volume_tables.xml.tmp"
+    mv -f "/vendor/etc/device_volume_tables.xml.tmp" "/vendor/etc/device_volume_tables.xml"
+    chcon u:object_r:vendor_configs_file:s0 "/vendor/etc/device_volume_tables.xml" 2>/dev/null || true
+    restorecon "/vendor/etc/device_volume_tables.xml" 2>/dev/null || true
     sync
     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
 fi
@@ -1190,6 +1285,12 @@ fi
 # Вставить неблокирующий автозапуск openstationd и стойкий USB+TCP ADB-сторож без awk
 cat <<'EOF' > /data/local/openstation/rc_block.sh
 # --- OPENSTATION DAEMON START ---
+export ANDROID_DATA=${ANDROID_DATA:-/data}
+export ANDROID_ROOT=${ANDROID_ROOT:-/system}
+export ANDROID_ASSETS=${ANDROID_ASSETS:-/system/app}
+export ANDROID_STORAGE=${ANDROID_STORAGE:-/storage}
+export EXTERNAL_STORAGE=${EXTERNAL_STORAGE:-/sdcard}
+export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
 (
   i=0
   while [ $i -lt 30 ]; do
@@ -1366,6 +1467,9 @@ inserted=0
 while IFS= read -r line || [ -n "$line" ]; do
     line_clean=$(printf '%s' "$line" | tr -d '\r')
     case "$line_clean" in
+        *"# --- OPENSTATION JTAG FIX ---"*)
+            continue
+            ;;
         *"# --- OPENSTATION DAEMON START ---"*)
             skip=1
             continue
@@ -1376,6 +1480,11 @@ while IFS= read -r line || [ -n "$line" ]; do
             ;;
     esac
     [ "$skip" -eq 1 ] && continue
+    case "$line_clean" in
+        *"setprop vendor.load_i2c_modules"*)
+            printf '[ -e /sys/bus/platform/drivers/jtag/jtag ] && printf jtag > /sys/bus/platform/drivers/jtag/unbind 2>/dev/null || true # --- OPENSTATION JTAG FIX ---\n' >> /data/local/openstation/rc_local_out.sh
+            ;;
+    esac
     if [ "$inserted" -eq 0 ]; then
         case "$line_clean" in
             *"while true; do sleep"*|"exit 0"*)
@@ -1820,6 +1929,7 @@ if ($UseFirmware -and (Test-Path $localFwManifest)) {
             $mfObj.files.launcher.sha256 -eq $launcherHash -and
             $mfObj.files.ime.sha256 -eq $imeHash) {
             Push-DeviceFile $localFwManifest "/data/local/openstation/firmware_manifest.json" "644"
+            $deployedVersion = $mfObj.version
             $manifestPushed = $true
         }
     } catch {}
@@ -1845,7 +1955,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "1.6.45"
+        version      = $deployedVersion
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -1879,12 +1989,18 @@ rm -f /data/local/tmp/OpenStationIME.apk /data/local/tmp/OpenStationLauncher.apk
 pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true
 pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
 pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
+pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true
+pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true
 appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true
 appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true
 appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true
+appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true
+appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true
+appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true
 appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
-ime enable com.openstation.ime/.OpenStationImeService
-ime set com.openstation.ime/.OpenStationImeService
+settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true
+ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true
+ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
 cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true
 am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity
 
@@ -1942,7 +2058,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v1.6.45 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v$deployedVersion УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

@@ -11,7 +11,7 @@ class AfterUbtBatchTests(unittest.TestCase):
         csc = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         if os.name != "nt" or not csc.exists():
             self.skipTest("Requires Windows .NET Framework compiler")
-        commands = ["store init", "amlmmc enc", "setenv silent 0", "setenv lock 10000000", "setenv avb2 0", "saveenv"]
+        commands = ["store init", "amlmmc enc", "setenv silent 0", "setenv lock 10000000", "setenv avb2 1", "setenv jtag disable", "saveenv"]
         with tempfile.TemporaryDirectory() as directory:
             d = Path(directory)
             shutil.copy(Path(__file__).resolve().parent.parent / "service_flash/after_ubt.bat", d)

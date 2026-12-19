@@ -162,8 +162,8 @@ class VolumeOverlayManager(private val context: Context) {
         val bg = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(
-                Color.parseColor("#E610192D"),
-                Color.parseColor("#EC080D18")
+                Color.parseColor("#F70B1220"),
+                Color.parseColor("#F5070C17")
             )
         ).apply {
             cornerRadius = dp(24).toFloat()

@@ -19,8 +19,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("OpenStation Max Installer")]
 [assembly: AssemblyDescription("One-Click Installer powered by yasta_flasher engine")]
 [assembly: AssemblyProduct("OpenStation Max")]
-[assembly: AssemblyVersion("1.6.43.0")]
-[assembly: AssemblyFileVersion("1.6.43.0")]
+[assembly: AssemblyVersion("2.0.7.0")]
+[assembly: AssemblyFileVersion("2.0.7.0")]
 
 namespace OpenStationFlasher
 {
@@ -73,14 +73,34 @@ namespace OpenStationFlasher
 
     public class MainWindow : Window
     {
-        private const string FW_VERSION = "v1.6.43";
+        private static readonly string FW_VERSION = ResolveFirmwareVersion();
         private const string INSTALLER_VERSION = "1.4.0";
+
+        private static string ResolveFirmwareVersion()
+        {
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                for (int i = 0; i < 4 && !string.IsNullOrEmpty(dir); i++)
+                {
+                    string mf = Path.Combine(dir, "firmware", "manifest.json");
+                    if (File.Exists(mf))
+                    {
+                        string txt = File.ReadAllText(mf, Encoding.UTF8);
+                        var m = Regex.Match(txt, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                        if (m.Success) return "v" + m.Groups[1].Value.Trim().TrimStart('v', 'V');
+                    }
+                    dir = Path.GetDirectoryName(dir);
+                }
+            }
+            catch { }
+            return "v2.0.7";
+        }
         private const string GITHUB_LATEST_API = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest";
 
         private bool _isBusy = false;
         private bool _logVisible = false;
         private bool _closing = false;
-        private string _selectedRevision = "auto";
 
         // Paths resolved dynamically (supports both cloned repo & standalone .exe)
         private string _repoRoot = "";
@@ -96,9 +116,6 @@ namespace OpenStationFlasher
         private Border _pillConnBorder;
         private TextBlock _pillRomVal;
         private Border _pillRomBorder;
-        private Border _revCard0008;
-        private Border _revCard00053;
-        private Border _revCardAuto;
         private TextBlock _txtProgressStage;
         private TextBlock _txtProgressPct;
         private ProgressBar _progressBar;
@@ -122,6 +139,8 @@ namespace OpenStationFlasher
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.CanMinimize;
             Background = CreateWindowBackground();
+            var brandImg = LoadBrandAvatar();
+            if (brandImg != null) Icon = brandImg;
 
             ResolvePaths();
             BuildUi();
@@ -153,6 +172,28 @@ namespace OpenStationFlasher
             using (var fs = File.Create(outPath))
             {
                 enc.Save(fs);
+            }
+        }
+
+        private static System.Windows.Media.Imaging.BitmapImage LoadBrandAvatar()
+        {
+            try
+            {
+                using (var s = typeof(MainWindow).Assembly.GetManifestResourceStream("BrandAvatar"))
+                {
+                    if (s == null) return null;
+                    var bmp = new System.Windows.Media.Imaging.BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = s;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    return bmp;
+                }
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -251,6 +292,19 @@ namespace OpenStationFlasher
             topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var headerBrand = LoadBrandAvatar();
+            if (headerBrand != null)
+            {
+                titleStack.Children.Add(new Border
+                {
+                    Width = 28,
+                    Height = 28,
+                    CornerRadius = new CornerRadius(8),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Background = new ImageBrush(headerBrand) { Stretch = Stretch.UniformToFill }
+                });
+            }
             titleStack.Children.Add(new TextBlock
             {
                 Text = "OPENSTATION USB",
@@ -396,50 +450,6 @@ namespace OpenStationFlasher
             card.Child = cardStack;
             centerStack.Children.Add(card);
 
-            // Board Revision Selector Card
-            var revBox = new Border
-            {
-                Margin = new Thickness(0, 12, 0, 0),
-                Padding = new Thickness(16, 11, 16, 12),
-                CornerRadius = new CornerRadius(14),
-                Background = new SolidColorBrush(Color.FromArgb(170, 20, 18, 42)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1)
-            };
-            var revStack = new StackPanel();
-            revStack.Children.Add(new TextBlock
-            {
-                Text = "Ревизия платы (см. модель на наклейке снизу станции)",
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
-                Margin = new Thickness(0, 0, 0, 8)
-            });
-            var revGrid = new Grid();
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            _revCard0008 = CreateRevisionOption("YNDX-0008 / 00052", "Intel Wi-Fi/BT · misc.img", "0008");
-            _revCard0008.Margin = new Thickness(0, 0, 5, 0);
-            Grid.SetColumn(_revCard0008, 0);
-            revGrid.Children.Add(_revCard0008);
-
-            _revCard00053 = CreateRevisionOption("YNDX-00053", "Realtek/Unisoc · misc_00053", "00053");
-            _revCard00053.Margin = new Thickness(3, 0, 3, 0);
-            Grid.SetColumn(_revCard00053, 1);
-            revGrid.Children.Add(_revCard00053);
-
-            _revCardAuto = CreateRevisionOption("Не знаю / Авто", "Не менять misc · автофикс", "auto");
-            _revCardAuto.Margin = new Thickness(5, 0, 0, 0);
-            Grid.SetColumn(_revCardAuto, 2);
-            revGrid.Children.Add(_revCardAuto);
-
-            revStack.Children.Add(revGrid);
-            revBox.Child = revStack;
-            centerStack.Children.Add(revBox);
-            SelectRevision("auto");
-
             // Progress Area
             _progressCard = new Border
             {
@@ -525,8 +535,8 @@ namespace OpenStationFlasher
             centerStack.Children.Add(new TextBlock
             {
                 Text = "Прошивка OpenStation Max с автоматическим завершением установки.",
-                FontSize = 11.5,
-                Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139)),
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromRgb(166, 182, 204)),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 12, 0, 0)
             });
@@ -562,58 +572,6 @@ namespace OpenStationFlasher
             root.Children.Add(_logDrawer);
 
             Content = root;
-        }
-
-        private Border CreateRevisionOption(string title, string sub, string revKey)
-        {
-            var box = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(10, 7, 10, 8),
-                Background = new SolidColorBrush(Color.FromArgb(90, 15, 23, 42)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand
-            };
-            var sp = new StackPanel();
-            sp.Children.Add(new TextBlock
-            {
-                Text = title,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = Brushes.White
-            });
-            sp.Children.Add(new TextBlock
-            {
-                Text = sub,
-                FontSize = 10.5,
-                Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
-                Margin = new Thickness(0, 2, 0, 0),
-                TextTrimming = TextTrimming.CharacterEllipsis
-            });
-            box.Child = sp;
-            box.MouseLeftButtonUp += (s, e) => { if (!_isBusy) SelectRevision(revKey); };
-            return box;
-        }
-
-        private void SelectRevision(string revKey)
-        {
-            _selectedRevision = revKey;
-            ApplyRevStyle(_revCard0008, revKey == "0008");
-            ApplyRevStyle(_revCard00053, revKey == "00053");
-            ApplyRevStyle(_revCardAuto, revKey == "auto");
-        }
-
-        private static void ApplyRevStyle(Border card, bool selected)
-        {
-            if (card == null) return;
-            card.Background = new SolidColorBrush(selected
-                ? Color.FromArgb(165, 49, 46, 129)
-                : Color.FromArgb(90, 15, 23, 42));
-            card.BorderBrush = new SolidColorBrush(selected
-                ? Color.FromRgb(129, 140, 248)
-                : Color.FromArgb(30, 255, 255, 255));
-            card.BorderThickness = new Thickness(selected ? 1.5 : 1);
         }
 
         private Border CreateDiagPill(string label, string initVal, out TextBlock valueOut)
@@ -1114,17 +1072,39 @@ namespace OpenStationFlasher
                 throw new Exception("Не найден пакет инструментов OpenStationMax-FlasherTools.zip в релизе GitHub. Скачайте полный релиз или клонируйте репозиторий.");
 
             string url = m.Groups[1].Value;
+            string expectedSha256 = "";
+            var dm = Regex.Match(json, "\"name\"\\s*:\\s*\"[^\"]*OpenStationMax-FlasherTools[^\"]*\\.zip\"[^}]*?\"digest\"\\s*:\\s*\"sha256:([0-9a-fA-F]{64})\"", RegexOptions.IgnoreCase);
+            if (dm.Success) expectedSha256 = dm.Groups[1].Value.ToLowerInvariant();
+
             Directory.CreateDirectory(_toolsRoot);
             string zipPath = Path.Combine(_toolsRoot, "tools.zip");
             DownloadFile(url, zipPath);
 
+            if (!string.IsNullOrEmpty(expectedSha256))
+            {
+                string gotSha;
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                using (var fs = File.OpenRead(zipPath))
+                {
+                    gotSha = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                }
+                if (!string.Equals(gotSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(zipPath); } catch { }
+                    throw new Exception("SHA-256 архива утилит прошивки не совпал.");
+                }
+            }
+
             AppendLog("Распаковка инструментов в " + _toolsRoot + "...");
+            string toolsRootFull = Path.GetFullPath(_toolsRoot).TrimEnd('\\') + "\\";
             using (var archive = ZipFile.OpenRead(zipPath))
             {
                 foreach (var entry in archive.Entries)
                 {
                     if (string.IsNullOrEmpty(entry.Name)) continue;
-                    string dest = Path.Combine(_toolsRoot, entry.FullName.Replace('/', '\\'));
+                    string dest = Path.GetFullPath(Path.Combine(_toolsRoot, entry.FullName.Replace('/', '\\')));
+                    if (!dest.StartsWith(toolsRootFull, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Небезопасный путь в архиве инструментов: " + entry.FullName);
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
                     entry.ExtractToFile(dest, true);
                 }
@@ -1165,20 +1145,13 @@ namespace OpenStationFlasher
         {
             if (!snap.UsbConnected)
                 throw new Exception("Подключите Станцию Макс по сервисному USB и повторите попытку.");
-            string selectedRev = "auto";
-            Dispatcher.Invoke(() => selectedRev = _selectedRevision);
-            string revSummary = selectedRev == "0008"
-                ? "YNDX-0008 / 00052 (Intel -> запись misc.img)"
-                : (selectedRev == "00053"
-                    ? "YNDX-00053 (Realtek/Unisoc -> запись misc_00053.img)"
-                    : "Не выбрана / Авто (раздел misc не перезаписывается)");
             bool proceed = false;
             Dispatcher.Invoke(() =>
             {
                 proceed = MessageBox.Show(
                     "Установка OpenStation Max\n\n" +
-                    "Ревизия: " + revSummary + "\n" +
-                    "Будут перезаписаны системные разделы. Подключайте только Станцию Макс; " +
+                    "Будут перезаписаны системные разделы (boot, dtbo, odm, product, vbmeta, vendor, system). " +
+                    "Раздел misc не изменяется. Подключайте только Станцию Макс; " +
                     "убедитесь, что доступен проверенный способ восстановления. Продолжить?",
                     "Установка OpenStation", MessageBoxButton.YesNo,
                     MessageBoxImage.Warning) == MessageBoxResult.Yes;
@@ -1194,15 +1167,15 @@ namespace OpenStationFlasher
                 using (var dest = new FileStream(engine, FileMode.Create, FileAccess.Write, FileShare.None))
                     source.CopyTo(dest);
             }
-            AppendLog("Запуск встроенного модуля прошивки (" + revSummary + "). Не отключайте питание и кабель.");
-            string engineArgs = "--flash --revision " + selectedRev;
+            AppendLog("Запуск встроенного модуля прошивки. Не отключайте питание и кабель.");
+            string engineArgs = "--flash";
             if (!string.IsNullOrEmpty(snap.LocalRomDir) && Directory.Exists(snap.LocalRomDir))
             {
                 string mfVer = ReadRomManifestVersion(snap.LocalRomDir);
                 if (string.IsNullOrEmpty(mfVer) || IsVersionAtLeast(mfVer, FW_VERSION))
                 {
                     AppendLog("Используется локальный образ ROM: " + snap.LocalRomDir);
-                    engineArgs = "--flash --revision " + selectedRev + " --rom-dir \"" + snap.LocalRomDir.Replace("\"", "\\\"") + "\"";
+                    engineArgs = "--flash --rom-dir \"" + snap.LocalRomDir.Replace("\"", "\\\"") + "\"";
                 }
                 else
                 {

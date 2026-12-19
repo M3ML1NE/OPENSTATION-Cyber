@@ -35,7 +35,8 @@ internal class MiscRepairDialogHelper(
     private var btnFlash: TextView? = null
     private var btnDismiss: TextView? = null
 
-    private var selectedRev: String = "0008_00052"
+    private var btnRestore: TextView? = null
+    private var selectedRev: String = ""
     private var flashing: Boolean = false
     private var dismissedInSession: Boolean = false
     private var lastState: JSONObject? = null
@@ -54,13 +55,6 @@ internal class MiscRepairDialogHelper(
         }
 
         if (showPopup && !dismissedInSession && !flashing && !serverFlashing && !activity.isFinishing && !activity.isDestroyed) {
-            val rec = mr.optString("recommendedRevision", "").trim()
-            val cur = mr.optString("currentRevision", "").trim()
-            selectedRev = when {
-                rec == "0008_00052" || rec == "00053" -> rec
-                cur == "0008_00052" || cur == "00053" -> cur
-                else -> "0008_00052"
-            }
             showDialog(mr)
         }
     }
@@ -87,13 +81,6 @@ internal class MiscRepairDialogHelper(
             handler.post {
                 if (activity.isFinishing || activity.isDestroyed || dialog?.isShowing == true) return@post
                 lastState = mr
-                val rec = mr.optString("recommendedRevision", "").trim()
-                val cur = mr.optString("currentRevision", "").trim()
-                selectedRev = when {
-                    rec == "0008_00052" || rec == "00053" -> rec
-                    cur == "0008_00052" || cur == "00053" -> cur
-                    else -> "0008_00052"
-                }
                 showDialog(mr)
             }
         }
@@ -109,12 +96,14 @@ internal class MiscRepairDialogHelper(
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
     private fun revLabel(rev: String): String = when (rev) {
-        "0008_00052" -> "0008 / 00052 (Intel)"
+        "0008_00052" -> "0008 / 00052 (SY6045S)"
+        "0008_ti" -> "0008 (TI)"
         "00053" -> "00053 (Realtek / Unisoc)"
         else -> "не определена"
     }
 
     private fun showDialog(mr: JSONObject) {
+        selectedRev = ""
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(20), dp(24), dp(20))
@@ -126,14 +115,14 @@ internal class MiscRepairDialogHelper(
         }
 
         root.addView(TextView(activity).apply {
-            text = "НЕ РАБОТАЕТ WI-FI И BLUETOOTH?"
+            text = "ПРОФИЛЬ СТАНЦИИ (MISC)"
             setTextColor(Color.WHITE)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.04f
         })
         root.addView(TextView(activity).apply {
-            text = "Выберите ревизию вашей Яндекс Станции Макс — будет прошит правильный раздел misc."
+            text = "Выберите прежний профиль, если точно знаете ревизию. По номеру 0008 нельзя определить тип усилителей."
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 13f
             setPadding(0, dp(4), 0, dp(10))
@@ -150,6 +139,15 @@ internal class MiscRepairDialogHelper(
             }
         }
         root.addView(tvDiag)
+        btnRestore = makeActionButton("Вернуть заводской misc", accent = false) {
+            val state = lastState ?: return@makeActionButton
+            val rev = state.optString("restoreRevision")
+            val dt = state.optString("restoreDtId")
+            if (dt.isNotBlank() && rev.isNotBlank()) confirmFlashSelected(rev, dt)
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        }
+        root.addView(btnRestore)
 
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -161,12 +159,12 @@ internal class MiscRepairDialogHelper(
 
         val (c1, b1) = makeRevisionCard(
             title = "Ревизия 0008 / 00052",
-            subtitle = "Intel Wi-Fi/BT · DT rev35f\nРанние и основные платы",
+            subtitle = "Intel Wi-Fi/BT · rev35f\nТолько SY6045S, не TI",
             rev = "0008_00052"
         )
         val (c2, b2) = makeRevisionCard(
             title = "Ревизия 00053",
-            subtitle = "Realtek / Unisoc · DT rev053\nПоздние ревизии платы",
+            subtitle = "Realtek / Unisoc · rev376f\nПоздние ревизии платы",
             rev = "00053"
         )
         card0008 = c1; badge0008 = b1
@@ -179,7 +177,7 @@ internal class MiscRepairDialogHelper(
         root.addView(row)
 
         root.addView(TextView(activity).apply {
-            text = "⚠ После подтверждения раздел misc будет перезаписан и станция немедленно перезагрузится."
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_warn, "Смена профиля перезагрузит станцию. Возможна потеря Wi-Fi, Bluetooth и звука. Подготовьте Ethernet.", 15, 6)
             setTextColor(Color.parseColor("#FCA5A5"))
             textSize = 12f
             setPadding(0, dp(12), 0, dp(4))
@@ -207,8 +205,10 @@ internal class MiscRepairDialogHelper(
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
         }
-        btnFlash = makeActionButton("⚡ Прошить и перезагрузить", accent = true) {
+        btnFlash = makeActionButton("Прошить и перезагрузить", accent = true) {
             confirmFlashSelected()
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_bolt, 15, 6)
         }
         footer.addView(btnDismiss)
         footer.addView(btnFlash)
@@ -216,14 +216,14 @@ internal class MiscRepairDialogHelper(
 
         bindState(mr)
         val dlg = AlertDialog.Builder(activity)
-            .setView(root)
+            .setView(android.widget.ScrollView(activity).apply { addView(root) })
             .setCancelable(false)
             .create()
         dialog = dlg
         dlg.show()
         dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
         c1.post {
-            if (selectedRev == "00053") c2.requestFocus() else c1.requestFocus()
+            if (btnRestore?.isEnabled == true) btnRestore?.requestFocus() else c1.requestFocus()
         }
     }
 
@@ -325,9 +325,28 @@ internal class MiscRepairDialogHelper(
         }
         styleCard(card0008, "0008_00052")
         styleCard(card00053, "00053")
+        btnFlash?.isEnabled = selectedRev.isNotEmpty() && canChangeProfile()
+        btnFlash?.alpha = if (btnFlash?.isEnabled == true) 1f else 0.45f
+    }
+
+    private fun canChangeProfile(): Boolean {
+        val mr = lastState ?: return false
+        return !flashing && !mr.optBoolean("flashing") && mr.optBoolean("miscReadable") &&
+            mr.optString("miscKind") != "other"
     }
 
     private fun bindState(mr: JSONObject) {
+        val saved = mr.optString("restoreDtId")
+        val active = saved == mr.optString("loadedDtId") && saved == mr.optString("currentDtId")
+        btnRestore?.apply {
+            isEnabled = canChangeProfile() && saved.isNotEmpty() && !active
+            alpha = if (isEnabled) 1f else 0.65f
+            text = when {
+                saved.isEmpty() -> "Прежний профиль не подтверждён. Доступен ручной выбор."
+                active -> "Сохранённый профиль уже активен"
+                else -> "Вернуть заводской misc · $saved"
+            }
+        }
         val wifiOk = mr.optBoolean("wifiOk", false)
         val btOk = mr.optBoolean("btOk", false)
         val dt = mr.optString("currentDtId", "?").ifBlank { "?" }
@@ -345,24 +364,40 @@ internal class MiscRepairDialogHelper(
         updateSelectionStyles()
     }
 
-    private fun confirmFlashSelected() {
-        if (flashing) return
+    private fun confirmFlashSelected(rev: String = selectedRev, saved: String = "") {
+        if (rev.isEmpty() || !canChangeProfile()) return
+        val target = revLabel(rev) + if (saved.isNotEmpty()) " · $saved" else ""
+        val confirm = AlertDialog.Builder(activity)
+            .setTitle("Применить профиль $target?")
+            .setMessage("Изменится профиль оборудования. Заводская ОС не устанавливается. Станция перезагрузится. При неверном выборе могут пропасть Wi-Fi, Bluetooth и звук.")
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Применить") { _, _ ->
+                if (canChangeProfile()) flashProfile(rev, saved)
+            }
+            .show()
+        confirm.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+    }
+
+    private fun flashProfile(rev: String, saved: String) {
+        btnRestore?.isEnabled = false
         flashing = true
         btnFlash?.isEnabled = false
         btnDismiss?.isEnabled = false
         tvStatus?.setTextColor(Color.parseColor("#FDE68A"))
-        tvStatus?.text = "⏳ Прошивка misc (${revLabel(selectedRev)}) и перезагрузка..."
+        tvStatus?.let { SpriteIcons.setBadge(it, R.drawable.ic_sp_hourglass, "Прошивка misc (${revLabel(rev)}) и перезагрузка...", 15, 6) }
 
         thread(isDaemon = true) {
             var ok = false
             var err = ""
             try {
                 val payload = JSONObject()
-                    .put("revision", selectedRev)
+                    .put("revision", rev)
+                    .apply { if (saved.isNotEmpty()) put("dtId", saved) }
                     .put("confirm", true)
                     .toString()
                     .toByteArray(Charsets.UTF_8)
-                val conn = (URL("http://127.0.0.1:8080/api/misc/flash").openConnection() as HttpURLConnection).apply {
+                val action = if (saved.isEmpty()) "flash" else "restore"
+                val conn = (URL("http://127.0.0.1:8080/api/misc/$action").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 2000
@@ -387,13 +422,14 @@ internal class MiscRepairDialogHelper(
             handler.post {
                 if (ok) {
                     tvStatus?.setTextColor(Color.parseColor("#6EE7B7"))
-                    tvStatus?.text = "✓ misc прошит (${revLabel(selectedRev)}). Станция перезагружается..."
+                    tvStatus?.let { SpriteIcons.setBadge(it, R.drawable.ic_sp_check, "misc прошит (${revLabel(rev)}). Станция перезагружается...", 15, 6) }
                 } else {
                     flashing = false
-                    btnFlash?.isEnabled = true
+                    selectedRev = ""
+                    lastState?.let { bindState(it) }
                     btnDismiss?.isEnabled = true
                     tvStatus?.setTextColor(Color.parseColor("#FCA5A5"))
-                    tvStatus?.text = "✗ Ошибка прошивки: $err"
+                    tvStatus?.let { SpriteIcons.setBadge(it, R.drawable.ic_sp_cross, "Ошибка прошивки: $err", 15, 6) }
                 }
             }
         }

@@ -99,7 +99,7 @@ private:
     std::chrono::steady_clock::time_point last_pwrsave_check_tp_{};
     std::chrono::steady_clock::time_point last_settings_sync_tp_{};
     bool settings_synced_after_boot_ = false;
-    bool mismatch_seen_ = false;
+    std::atomic<bool> mismatch_seen_{false};
     std::chrono::steady_clock::time_point first_mismatch_tp_{};
     int usb_only_drift_attempts_ = 0;
 };

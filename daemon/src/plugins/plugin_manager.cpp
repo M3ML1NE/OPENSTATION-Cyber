@@ -1,15 +1,25 @@
 #include "plugins/plugin_manager.hpp"
 #include "utils/logger.hpp"
+#include "hw/face_styles.hpp"
+#include "utils/text.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cctype>
-#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <errno.h>
+#include <exception>
 #include <fcntl.h>
+#include <iterator>
+#include <set>
+#include <sys/syscall.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -17,72 +27,71 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 
 namespace openstation {
-
 namespace {
-
-constexpr const char* kDefaultSubmitUrl =
-    "https://github.com/Olegu621/OPENSTATION/blob/main/plugins/SCHEMA.md";
 
 bool ensure_dir_p(const std::string& path) {
     if (path.empty()) return false;
     std::string cur;
-    for (size_t i = 0; i < path.size(); ++i) {
-        cur.push_back(path[i]);
-        if (path[i] == '/' || i + 1 == path.size()) {
-            if (cur == "/") continue;
+    if (path[0] == '/') cur = "/";
+    size_t i = (path[0] == '/') ? 1 : 0;
+    while (i <= path.size()) {
+        size_t next = path.find('/', i);
+        std::string part = (next == std::string::npos) ? path.substr(i) : path.substr(i, next - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
             if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
                 return false;
             }
         }
+        if (next == std::string::npos) break;
+        i = next + 1;
     }
     return true;
 }
 
 bool read_text_file(const std::string& path, std::string& out, size_t max_bytes = 1024 * 1024) {
     out.clear();
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
     char buf[4096];
     while (out.size() < max_bytes) {
-        const size_t want = std::min(sizeof(buf), max_bytes - out.size());
-        const ssize_t n = ::read(fd, buf, want);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
+        size_t to_read = std::min(sizeof(buf), max_bytes - out.size());
+        size_t n = std::fread(buf, 1, to_read, f);
         if (n == 0) break;
-        out.append(buf, static_cast<size_t>(n));
+        out.append(buf, n);
     }
-    ::close(fd);
+    std::fclose(f);
     return true;
 }
 
 bool write_text_atomic(const std::string& path, const std::string& content, mode_t mode = 0644) {
     const auto slash = path.find_last_of('/');
     if (slash != std::string::npos) {
-        if (!ensure_dir_p(path.substr(0, slash))) return false;
+        ensure_dir_p(path.substr(0, slash));
     }
     const std::string tmp = path + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0) return false;
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
     size_t off = 0;
     while (off < content.size()) {
-        const ssize_t n = ::write(fd, content.data() + off, content.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
+        size_t n = std::fwrite(content.data() + off, 1, content.size() - off, f);
+        if (n == 0) {
+            std::fclose(f);
             ::unlink(tmp.c_str());
             return false;
         }
-        off += static_cast<size_t>(n);
+        off += n;
     }
-    ::fsync(fd);
-    ::close(fd);
+    const bool flushed = ::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+    const bool closed = std::fclose(f) == 0;
+    if (!flushed || !closed || ::chmod(tmp.c_str(), mode) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
         ::unlink(tmp.c_str());
         return false;
@@ -91,13 +100,14 @@ bool write_text_atomic(const std::string& path, const std::string& content, mode
 }
 
 void remove_tree(const std::string& path) {
-    struct stat st {};
+    struct stat st{};
     if (::lstat(path.c_str(), &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) {
         ::unlink(path.c_str());
         return;
     }
-    if (DIR* d = ::opendir(path.c_str())) {
+    DIR* d = ::opendir(path.c_str());
+    if (d) {
         struct dirent* ent = nullptr;
         while ((ent = ::readdir(d)) != nullptr) {
             if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
@@ -136,22 +146,6 @@ std::string json_escape_raw(const std::string& s) {
     return esc;
 }
 
-std::string url_join(const std::string& base, const std::string& rel) {
-    if (base.empty()) return rel;
-    if (rel.rfind("http://", 0) == 0 || rel.rfind("https://", 0) == 0) return rel;
-    if (base.back() == '/') return base + rel;
-    return base + "/" + rel;
-}
-
-std::string parent_url(const std::string& u) {
-    const auto q = u.find('?');
-    const std::string clean = (q == std::string::npos) ? u : u.substr(0, q);
-    const auto slash = clean.find_last_of('/');
-    if (slash == std::string::npos) return "";
-    return clean.substr(0, slash + 1);
-}
-
-// Standalone compact SHA-256 so tests work without linking external crypto
 struct MiniSha256 {
     uint32_t h[8]{
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -304,6 +298,7 @@ bool is_safe_station_tool(const std::string& tool_name) {
            tool_name == "set_mic_mute" ||
            tool_name == "play_sound" ||
            tool_name == "music_control" ||
+           tool_name == "radio_control" ||
            tool_name == "manage_apps" ||
            tool_name == "manage_timer" ||
            tool_name == "tv_hdmi_cec" ||
@@ -340,6 +335,111 @@ std::map<std::string, json::Value> default_settings_from_manifest(const json::Va
     return out;
 }
 
+constexpr size_t kPluginManifestLimit = 256 * 1024;
+constexpr size_t kPluginFileLimit = 16 * 1024 * 1024;
+constexpr size_t kPluginPackageLimit = 64 * 1024 * 1024;
+constexpr size_t kPluginFileCountLimit = 64;
+
+bool valid_sha256(const std::string& value) {
+    return value.size() == 64 && std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+    });
+}
+
+bool valid_package_path(const std::string& path) {
+    if (!PluginManager::is_valid_rel_path(path) || path == "plugin.json" ||
+        path.rfind("plugin.json/", 0) == 0 || path.back() == '/') return false;
+    size_t start = 0;
+    while (start < path.size()) {
+        const auto end = path.find('/', start);
+        const auto part = path.substr(start, end == std::string::npos ? end : end - start);
+        if (part.empty() || part == ".") return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
+
+bool package_declarations(const json::Value& manifest, std::map<std::string,std::string>& expected,
+                          std::string& error) {
+    if (manifest.dump(-1).size() > kPluginManifestLimit) { error = "Plugin manifest exceeds 256 KiB"; return false; }
+    const auto* files = manifest.get("files");
+    if (!files) return true;
+    if (!files->is_arr() || files->arr_val.size() > kPluginFileCountLimit) { error = "Invalid/too many plugin files"; return false; }
+    for (const auto& file : files->arr_val) {
+        const auto* path = file.get("path"); const auto* hash = file.get("sha256");
+        if (!path || !path->is_str() || !valid_package_path(path->as_str())) { error = "Invalid bundled file path"; return false; }
+        if (!hash || !hash->is_str() || !valid_sha256(hash->as_str())) { error = "Every bundled file requires SHA-256: " + path->as_str(); return false; }
+        if (const auto* url = file.get("url"); url && (!url->is_str() || !url->as_str().empty())) {
+            error = "Plugin files must be siblings of the manifest URL"; return false;
+        }
+        if (!expected.emplace(path->as_str(), lower_copy(hash->as_str())).second) { error = "Duplicate bundled file path"; return false; }
+    }
+    for (auto current = expected.begin(); current != expected.end(); ++current) {
+        const auto next = std::next(current);
+        if (next != expected.end() && next->first.rfind(current->first + "/", 0) == 0) {
+            error = "Bundled file conflicts with a directory"; return false;
+        }
+    }
+    return true;
+}
+
+bool plugin_http_url(const std::string& url) {
+    const size_t start = url.rfind("https://", 0) == 0 ? 8 : url.rfind("http://", 0) == 0 ? 7 : 0;
+    if (!start || url.size() <= start || url.find_first_of("\r\n\t #") != std::string::npos) return false;
+    const auto slash = url.find('/', start);
+    const auto authority = url.substr(start, slash == std::string::npos ? slash : slash - start);
+    return !authority.empty() && authority.find('@') == std::string::npos && slash != std::string::npos && slash + 1 < url.size();
+}
+
+int exchange_directories(const std::string& first, const std::string& second) {
+#if defined(SYS_renameat2)
+    return static_cast<int>(::syscall(SYS_renameat2, AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(), 2 /* RENAME_EXCHANGE */));
+#else
+    (void)first; (void)second; errno = ENOTSUP; return -1;
+#endif
+}
+
+// Retain local plugin data without bringing obsolete bundled files into a release.
+// Symlinks and special files are refused rather than followed outside the package.
+bool copy_plugin_data(const std::string& old_dir, const std::string& stage,
+                      const std::set<std::string>& managed, size_t& copied,
+                      std::string& error, const std::string& relative = "") {
+    const auto source = old_dir + (relative.empty() ? "" : "/" + relative);
+    DIR* dir = ::opendir(source.c_str());
+    if (!dir) { error = "Cannot read existing plugin data"; return false; }
+    bool ok = true;
+    while (auto* entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..") continue;
+        const auto rel = relative.empty() ? name : relative + "/" + name;
+        if (managed.count(rel)) continue;
+        const auto from = old_dir + "/" + rel;
+        struct stat st{};
+        if (::lstat(from.c_str(), &st) != 0) { error = "Cannot inspect existing plugin data"; ok = false; break; }
+        if (S_ISDIR(st.st_mode)) {
+            if (!ensure_dir_p(stage + "/" + rel) || !copy_plugin_data(old_dir, stage, managed, copied, error, rel)) { ok = false; break; }
+        } else if (S_ISREG(st.st_mode)) {
+            if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kPluginPackageLimit - copied) {
+                error = "Existing plugin data exceeds package limit"; ok = false; break;
+            }
+            std::string content;
+            if (!read_text_file(from, content, static_cast<size_t>(st.st_size) + 1) || content.size() != static_cast<size_t>(st.st_size) ||
+                !write_text_atomic(stage + "/" + rel, content, st.st_mode & 0777)) {
+                error = "Cannot preserve existing plugin data"; ok = false; break;
+            }
+            copied += content.size();
+        } else { error = "Existing plugin data contains a symlink or special file"; ok = false; break; }
+    }
+    ::closedir(dir);
+    return ok;
+}
+
+struct PluginStage {
+    std::string path;
+    ~PluginStage() { if (!path.empty()) remove_tree(path); }
+};
+
 std::string shell_bin_path() {
     if (::access("/system/bin/sh", X_OK) == 0) return "/system/bin/sh";
     return "/bin/sh";
@@ -350,7 +450,9 @@ json::Value run_shell_capture(const std::string& cmd,
                               const std::string& plugin_dir,
                               const json::Value& args,
                               const std::map<std::string, json::Value>& settings,
-                              int timeout_sec) {
+                              int timeout_sec,
+                              const std::atomic<bool>* abort_req = nullptr,
+                              const std::atomic<bool>* stopping_req = nullptr) {
     using json::Value;
     Value out = Value::make_obj();
     int pipefd[2]{-1, -1};
@@ -364,6 +466,34 @@ json::Value run_shell_capture(const std::string& cmd,
     for (const auto& kv : settings) settings_obj[kv.first] = kv.second;
     const std::string args_str = args.is_obj() ? args.dump(-1) : "{}";
     const std::string set_str = settings_obj.dump(-1);
+    // Prepare shell path, argv, and envp BEFORE fork() so child executes only async-signal-safe calls.
+    const std::string sh = shell_bin_path();
+    std::vector<std::string> env_storage;
+    auto is_override_key = [](const char* entry) -> bool {
+        return std::strncmp(entry, "OPENSTATION_PLUGIN_ID=", 22) == 0 ||
+               std::strncmp(entry, "OPENSTATION_PLUGIN_DIR=", 23) == 0 ||
+               std::strncmp(entry, "OPENSTATION_ARGS_JSON=", 22) == 0 ||
+               std::strncmp(entry, "OPENSTATION_SETTINGS_JSON=", 26) == 0;
+    };
+    if (environ) {
+        for (char** ep = environ; *ep; ++ep) {
+            if (!is_override_key(*ep)) env_storage.emplace_back(*ep);
+        }
+    }
+    env_storage.push_back("OPENSTATION_PLUGIN_ID=" + plugin_id);
+    env_storage.push_back("OPENSTATION_PLUGIN_DIR=" + plugin_dir);
+    env_storage.push_back("OPENSTATION_ARGS_JSON=" + args_str);
+    env_storage.push_back("OPENSTATION_SETTINGS_JSON=" + set_str);
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) envp.push_back(const_cast<char*>(s.c_str()));
+    envp.push_back(nullptr);
+    char* const argv_exec[] = {
+        const_cast<char*>(sh.c_str()),
+        const_cast<char*>("-c"),
+        const_cast<char*>(cmd.c_str()),
+        nullptr
+    };
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -374,19 +504,18 @@ json::Value run_shell_capture(const std::string& cmd,
         return out;
     }
     if (pid == 0) {
+        ::setpgid(0, 0);
         ::close(pipefd[0]);
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::dup2(pipefd[1], STDERR_FILENO);
         if (pipefd[1] > STDERR_FILENO) ::close(pipefd[1]);
-        ::setenv("OPENSTATION_PLUGIN_ID", plugin_id.c_str(), 1);
-        ::setenv("OPENSTATION_PLUGIN_DIR", plugin_dir.c_str(), 1);
-        ::setenv("OPENSTATION_ARGS_JSON", args_str.c_str(), 1);
-        ::setenv("OPENSTATION_SETTINGS_JSON", set_str.c_str(), 1);
+        for (int fd = 3; fd < 1024; ++fd) {
+            ::close(fd);
+        }
         if (!plugin_dir.empty()) {
             (void)::chdir(plugin_dir.c_str());
         }
-        const std::string sh = shell_bin_path();
-        ::execl(sh.c_str(), sh.c_str(), "-c", cmd.c_str(), nullptr);
+        ::execve(sh.c_str(), argv_exec, envp.data());
         ::_exit(127);
     }
 
@@ -396,12 +525,17 @@ json::Value run_shell_capture(const std::string& cmd,
     const auto deadline_ms = std::clamp(timeout_sec, 1, 25) * 1000;
     const auto t0 = std::chrono::steady_clock::now();
     bool timed_out = false;
+    bool aborted = false;
 
     while (true) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - t0).count();
-        if (elapsed >= deadline_ms) {
-            timed_out = true;
+        const bool want_abort = (abort_req && abort_req->load()) ||
+                                (stopping_req && stopping_req->load());
+        if (elapsed >= deadline_ms || want_abort) {
+            timed_out = (elapsed >= deadline_ms);
+            aborted = want_abort && !timed_out;
+            ::kill(-pid, SIGKILL);
             ::kill(pid, SIGKILL);
             break;
         }
@@ -420,11 +554,12 @@ json::Value run_shell_capture(const std::string& cmd,
     ::close(pipefd[0]);
 
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     const int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    out["ok"] = Value::make_bool(!timed_out && exit_code == 0);
+    out["ok"] = Value::make_bool(!timed_out && !aborted && exit_code == 0);
     out["exitCode"] = Value::make_int(exit_code);
     out["timedOut"] = Value::make_bool(timed_out);
+    if (aborted) out["aborted"] = Value::make_bool(true);
     std::string trimmed = trim_copy(output);
     out["output"] = Value::make_str(trimmed);
     Value parsed;
@@ -433,6 +568,8 @@ json::Value run_shell_capture(const std::string& cmd,
     }
     if (timed_out) {
         out["error"] = Value::make_str("Command timed out");
+    } else if (aborted) {
+        out["error"] = Value::make_str("Command aborted");
     } else if (exit_code != 0) {
         out["error"] = Value::make_str("Command failed with exit code " + std::to_string(exit_code));
     }
@@ -473,6 +610,14 @@ bool PluginManager::is_valid_tool_name(const std::string& name) {
         return false;
     }
     return true;
+}
+
+bool PluginManager::is_legacy_removed_plugin_id(const std::string& id) {
+    return id == "cinema-ambilight" ||
+           id == "crypto-rates" ||
+           id == "telegram-notifier" ||
+           id == "webhook-automations" ||
+           id == "wol-pc";
 }
 
 std::string PluginManager::sha256_hex(const uint8_t* data, size_t len) {
@@ -542,30 +687,149 @@ std::string PluginManager::render_template(const std::string& tmpl,
     return out;
 }
 
-bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
+bool PluginManager::register_native_plugin(std::shared_ptr<INativePlugin> plugin) {
+    if (!plugin) return false;
+    const std::string pid = plugin->id();
+    if (!is_valid_plugin_id(pid)) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    cb_ = std::move(cb);
-    base_dir_ = base_dir;
-    while (base_dir_.size() > 1 && base_dir_.back() == '/') base_dir_.pop_back();
-    installed_dir_ = base_dir_ + "/installed";
-    state_path_ = base_dir_ + "/state.json";
-    catalog_cache_path_ = base_dir_ + "/catalog_cache.json";
+    for (const auto& existing : registered_natives_) {
+        if (existing->id() == pid) return false;
+    }
+    registered_natives_.push_back(std::move(plugin));
+    return true;
+}
 
-    if (!ensure_dir_p(installed_dir_)) return false;
-    load_state_locked();
+void PluginManager::prune_legacy_files_locked() {
+    ::unlink((base_dir_ + "/catalog_cache.json").c_str());
+    for (const char* legacy_id : {"cinema-ambilight", "crypto-rates", "telegram-notifier", "webhook-automations", "wol-pc"}) {
+        remove_tree(installed_dir_ + "/" + legacy_id);
+    }
+}
 
-    std::string cached;
-    if (read_text_file(catalog_cache_path_, cached) && !cached.empty()) {
-        json::Value j;
-        if (json::Parser::parse(cached, j) && j.is_obj()) {
-            if (const auto* arr = j.get("plugins"); arr && arr->is_arr()) {
-                catalog_items_ = *arr;
-                catalog_source_ = "cache";
-                if (const auto* ft = j.get("fetchedAt")) catalog_fetched_at_ = ft->as_i64(0);
+void PluginManager::reap_finished_hooks_locked() {
+    std::lock_guard<std::mutex> hlk(hook_threads_mu_);
+    for (auto it = hook_workers_.begin(); it != hook_workers_.end();) {
+        if (it->done && it->done->load()) {
+            if (it->th.joinable()) it->th.join();
+            it = hook_workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
+    stopping_.store(false);
+    std::vector<std::pair<std::shared_ptr<INativePlugin>, std::pair<std::map<std::string, json::Value>, bool>>> to_init;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb_ = std::move(cb);
+        base_dir_ = base_dir;
+        while (base_dir_.size() > 1 && base_dir_.back() == '/') base_dir_.pop_back();
+        installed_dir_ = base_dir_ + "/installed";
+        state_path_ = base_dir_ + "/state.json";
+
+        if (!ensure_dir_p(installed_dir_)) return false;
+        prune_legacy_files_locked();
+        load_state_locked();
+
+        const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+        bool dirty = false;
+
+        // Reconcile built-in native plugins cleanly with saved state.
+        for (const auto& nat : registered_natives_) {
+            const std::string pid = nat->id();
+            json::Value mf = nat->manifest_json();
+            auto defaults = default_settings_from_manifest(mf);
+
+            auto it = std::find_if(installed_.begin(), installed_.end(),
+                                   [&](const InstalledPluginRecord& r) { return r.id == pid; });
+            if (it == installed_.end()) {
+                InstalledPluginRecord rec;
+                rec.id = pid;
+                rec.source_url = "builtin://" + pid;
+                rec.builtin = true;
+                rec.enabled = nat->default_enabled();
+                rec.installed_at = now_s;
+                rec.updated_at = now_s;
+                rec.last_status = rec.enabled ? "ok" : "bypass";
+                rec.settings = std::move(defaults);
+                rec.manifest = std::move(mf);
+                installed_.push_back(rec);
+                dirty = true;
+                to_init.push_back({nat, {rec.settings, rec.enabled}});
+            } else {
+                for (const auto& kv : it->settings) {
+                    defaults[kv.first] = kv.second;
+                }
+                it->builtin = true;
+                it->source_url = "builtin://" + pid;
+                it->settings = std::move(defaults);
+                it->manifest = std::move(mf);
+                it->native = nat;
+                to_init.push_back({nat, {it->settings, it->enabled}});
+            }
+        }
+
+        // Attach native pointers & place builtins first.
+        for (auto& rec : installed_) {
+            if (!rec.native) {
+                for (const auto& nat : registered_natives_) {
+                    if (nat->id() == rec.id) {
+                        rec.native = nat;
+                        rec.builtin = true;
+                        break;
+                    }
+                }
+            }
+        }
+        std::stable_sort(installed_.begin(), installed_.end(),
+                         [](const InstalledPluginRecord& a, const InstalledPluginRecord& b) {
+                             return a.builtin && !b.builtin;
+                         });
+
+        if (dirty) save_state_locked();
+    }
+
+    for (auto& item : to_init) {
+        // Host API v3: the host bundle must be attached before on_init().
+        item.first->attach_host(make_host(item.first->id()));
+        item.first->on_init(item.second.first, item.second.second);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id == item.first->id()) {
+                rec.native = item.first;
+                break;
             }
         }
     }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        save_state_locked();
+    }
     return true;
+}
+
+PluginManager::~PluginManager() {
+    stop();
+}
+
+void PluginManager::stop() {
+    stopping_.store(true);
+    std::vector<HookWorker> workers;
+    {
+        std::lock_guard<std::mutex> hlk(hook_threads_mu_);
+        workers.swap(hook_workers_);
+    }
+    for (auto& w : workers) {
+        if (w.th.joinable()) w.th.join();
+    }
+    // Wait for any detached plugin HTTP handlers to exit before tearing down native plugins.
+    std::unique_lock<std::mutex> ulk(http_handlers_mu_);
+    http_handlers_cv_.wait_for(ulk, std::chrono::seconds(5), [&] {
+        return http_handlers_in_flight_ <= 0;
+    });
 }
 
 void PluginManager::set_callbacks(PluginCallbacks cb) {
@@ -591,34 +855,59 @@ bool PluginManager::load_state_locked() {
     json::Value st;
     if (!json::Parser::parse(raw, st) || !st.is_obj()) return false;
     const auto* arr = st.get("installed");
-    if (!arr || !arr->is_arr()) return true;
+    const auto* parr = st.get("plugins");
+    const json::Value* list = (parr && parr->is_arr()) ? parr : arr;
+    if (!list || !list->is_arr()) return true;
 
-    for (const auto& item : arr->arr_val) {
+    bool pruned_any = false;
+    for (const auto& item : list->arr_val) {
         if (!item.is_obj()) continue;
         const auto* idv = item.get("id");
         if (!idv || !idv->is_str() || !is_valid_plugin_id(idv->as_str())) continue;
 
+        const std::string pid = idv->as_str();
+        if (is_legacy_removed_plugin_id(pid)) {
+            remove_tree(installed_dir_ + "/" + pid);
+            pruned_any = true;
+            continue;
+        }
+
         InstalledPluginRecord rec;
-        rec.id = idv->as_str();
+        rec.id = pid;
         if (const auto* v = item.get("sourceUrl")) rec.source_url = v->as_str();
+        if (const auto* v = item.get("builtin")) rec.builtin = v->as_bool(false);
         if (const auto* v = item.get("enabled")) rec.enabled = v->as_bool(false);
-        if (const auto* v = item.get("official")) rec.official = v->as_bool(false);
         if (const auto* v = item.get("installedAt")) rec.installed_at = v->as_i64(0);
         if (const auto* v = item.get("updatedAt")) rec.updated_at = v->as_i64(0);
         if (const auto* v = item.get("lastRunAt")) rec.last_run_at = v->as_i64(0);
         if (const auto* v = item.get("lastStatus")) rec.last_status = v->as_str();
         if (const auto* v = item.get("lastError")) rec.last_error = v->as_str();
 
-        std::string mf_raw;
-        const std::string mf_path = installed_dir_ + "/" + rec.id + "/plugin.json";
-        if (!read_text_file(mf_path, mf_raw) || !json::Parser::parse(mf_raw, rec.manifest) || !rec.manifest.is_obj()) {
-            continue;
+        // Native plugins supply their own manifest cleanly; custom plugins load installed/<id>/plugin.json.
+        std::shared_ptr<INativePlugin> nat;
+        for (const auto& n : registered_natives_) {
+            if (n->id() == pid) {
+                nat = n;
+                break;
+            }
         }
-        std::string err;
-        if (!validate_manifest(rec.manifest, err)) {
-            LOGW("Plugins", "Skipping invalid installed plugin %s: %s", rec.id.c_str(), err.c_str());
-            continue;
+        if (nat) {
+            rec.builtin = true;
+            rec.native = nat;
+            rec.manifest = nat->manifest_json();
+        } else {
+            std::string mf_raw;
+            const std::string mf_path = installed_dir_ + "/" + rec.id + "/plugin.json";
+            if (!read_text_file(mf_path, mf_raw) || !json::Parser::parse(mf_raw, rec.manifest) || !rec.manifest.is_obj()) {
+                continue;
+            }
+            std::string err;
+            if (!validate_manifest(rec.manifest, err)) {
+                LOGW("Plugins", "Skipping invalid local plugin %s: %s", rec.id.c_str(), err.c_str());
+                continue;
+            }
         }
+
         rec.settings = default_settings_from_manifest(rec.manifest);
         if (const auto* sv = item.get("settings"); sv && sv->is_obj()) {
             for (const auto& kv : sv->obj_val) {
@@ -627,6 +916,7 @@ bool PluginManager::load_state_locked() {
         }
         installed_.push_back(std::move(rec));
     }
+    if (pruned_any) save_state_locked();
     return true;
 }
 
@@ -637,8 +927,8 @@ bool PluginManager::save_state_locked() const {
         Value o = Value::make_obj();
         o["id"] = Value::make_str(rec.id);
         o["sourceUrl"] = Value::make_str(rec.source_url);
+        o["builtin"] = Value::make_bool(rec.builtin);
         o["enabled"] = Value::make_bool(rec.enabled);
-        o["official"] = Value::make_bool(rec.official);
         o["installedAt"] = Value::make_int(rec.installed_at);
         o["updatedAt"] = Value::make_int(rec.updated_at);
         o["lastRunAt"] = Value::make_int(rec.last_run_at);
@@ -650,8 +940,8 @@ bool PluginManager::save_state_locked() const {
         arr.push(std::move(o));
     }
     Value root = Value::make_obj();
-    root["schemaVersion"] = Value::make_int(1);
-    root["installed"] = std::move(arr);
+    root["schemaVersion"] = Value::make_int(2);
+    root["plugins"] = std::move(arr);
     return write_text_atomic(state_path_, root.dump(2) + "\n", 0600);
 }
 
@@ -708,310 +998,212 @@ bool PluginManager::validate_manifest(const json::Value& m, std::string& out_err
             }
         }
     }
-    return true;
-}
-
-bool PluginManager::set_catalog_json(const json::Value& index_obj, std::string& out_error) {
-    if (!index_obj.is_obj() || !index_obj.get("plugins") || !index_obj.get("plugins")->is_arr()) {
-        out_error = "Invalid catalog format: expected {\"plugins\": [...]}";
-        return false;
-    }
-    std::lock_guard<std::mutex> lk(mu_);
-    catalog_items_ = *index_obj.get("plugins");
-    catalog_fetched_at_ = static_cast<int64_t>(std::time(nullptr));
-    catalog_source_ = "manual";
-    catalog_error_.clear();
-
-    json::Value cache = index_obj;
-    cache["fetchedAt"] = json::Value::make_int(catalog_fetched_at_);
-    write_text_atomic(catalog_cache_path_, cache.dump(2) + "\n", 0644);
-    return true;
-}
-
-bool PluginManager::fetch_catalog(const std::string& repo,
-                                  const std::string& branch,
-                                  bool force_refresh,
-                                  std::string& out_error,
-                                  const std::atomic<bool>* abort_req) {
-    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!force_refresh && catalog_items_.is_arr() && !catalog_items_.arr_val.empty() &&
-            catalog_fetched_at_ > 0 && (now_s - catalog_fetched_at_) < 300) {
-            return true;
+    if(const auto* c=m.get("musicService")){
+        const auto* version=c->get("version");const auto* status=c->get("statusTool");const auto* actions=c->get("actions");
+        if(!c->is_obj()||!version||version->as_int()!=1||!status||!status->is_str()||!actions||!actions->is_obj()){
+            out_error="Invalid musicService v1 contract";return false;}
+        auto owns=[&](const std::string& name){const auto* tools=m.get("tools");if(!tools)return false;
+            for(const auto& t:tools->arr_val)if(t.get("name")&&t.get("name")->as_str()==name)return true;return false;};
+        if(!owns(status->as_str())){out_error="musicService statusTool must belong to plugin";return false;}
+        const std::vector<std::string> allowed={"play_my_wave","play_query","play_liked","play","play_pause","pause","stop","next","prev","seek","like","dislike","open"};
+        std::vector<std::string> mapped;
+        for(const auto& a:actions->obj_val){
+            if(std::find(allowed.begin(),allowed.end(),a.first)==allowed.end()||!a.second.is_str()||!owns(a.second.as_str())||a.second.as_str()==status->as_str()||std::find(mapped.begin(),mapped.end(),a.second.as_str())!=mapped.end()){
+                out_error="Invalid/duplicate musicService action binding";return false;}
+            mapped.push_back(a.second.as_str());
         }
+        // A separate optional binding keeps older v1 validators compatible.
+        if(const auto* shuffle=c->get("shuffleTool")){
+            if(!shuffle->is_str() || !owns(shuffle->as_str()) || shuffle->as_str()==status->as_str() ||
+               std::find(mapped.begin(),mapped.end(),shuffle->as_str())!=mapped.end()){
+                out_error="Invalid/duplicate musicService shuffle binding";return false;
+            }
+        }
+        if(const auto* aliases=c->get("aliases")){if(!aliases->is_arr()||aliases->arr_val.size()>12){out_error="Invalid music aliases";return false;}
+            for(const auto& alias:aliases->arr_val)if(!alias.is_str()||alias.as_str().empty()||alias.as_str().size()>100||alias.as_str()=="yandex"||alias.as_str()=="spotify"||alias.as_str()=="radio"){out_error="Invalid music alias";return false;}}
     }
-
-    const std::string r = repo.empty() ? "Olegu621/OPENSTATION" : repo;
-    const std::string b = branch.empty() ? "main" : branch;
-    HttpClientRequest req;
-    req.url = "https://raw.githubusercontent.com/" + r + "/" + b + "/plugins/index.json";
-    req.timeout_ms = 9000;
-    req.max_body_bytes = 512 * 1024;
-    req.abort_req = abort_req;
-    req.headers["Accept"] = "application/json";
-
-    HttpClientResponse resp = perform_http(req);
-    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
-        out_error = !resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status_code));
-        std::lock_guard<std::mutex> lk(mu_);
-        catalog_error_ = out_error;
-        return false;
-    }
-
-    json::Value parsed;
-    if (!json::Parser::parse(resp.body, parsed) || !parsed.is_obj() ||
-        !parsed.get("plugins") || !parsed.get("plugins")->is_arr()) {
-        out_error = "Invalid plugins/index.json payload";
-        std::lock_guard<std::mutex> lk(mu_);
-        catalog_error_ = out_error;
-        return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        catalog_items_ = *parsed.get("plugins");
-        catalog_fetched_at_ = static_cast<int64_t>(std::time(nullptr));
-        catalog_source_ = "github";
-        catalog_error_.clear();
-
-        json::Value cache = parsed;
-        cache["fetchedAt"] = json::Value::make_int(catalog_fetched_at_);
-        write_text_atomic(catalog_cache_path_, cache.dump(2) + "\n", 0644);
-    }
-    return true;
-}
-
-bool PluginManager::install_from_catalog(const std::string& plugin_id,
-                                         const std::string& repo,
-                                         const std::string& branch,
-                                         std::string& out_error,
-                                         const std::atomic<bool>* abort_req) {
-    if (!is_valid_plugin_id(plugin_id)) {
-        out_error = "Invalid plugin id";
-        return false;
-    }
-    std::string manifest_url;
-    std::string expected_sha;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (catalog_items_.is_arr()) {
-            for (const auto& item : catalog_items_.arr_val) {
-                if (!item.is_obj() || !item.get("id") || item.get("id")->as_str() != plugin_id) continue;
-                found = true;
-                if (const auto* mu = item.get("manifestUrl")) manifest_url = mu->as_str();
-                if (const auto* sh = item.get("manifestSha256")) expected_sha = lower_copy(trim_copy(sh->as_str()));
-                break;
+    if (const auto* perms = m.get("permissions")) {
+        if (!perms->is_arr()) {
+            out_error = "permissions must be an array";
+            return false;
+        }
+        for (const auto& p : perms->arr_val) {
+            if (!p.is_str() || !is_known_permission(p.as_str())) {
+                out_error = "Unknown permission: " + (p.is_str() ? p.as_str() : std::string("<non-string>"));
+                return false;
             }
         }
     }
-    if (!found) {
-        std::string ferr;
-        if (fetch_catalog(repo, branch, true, ferr, abort_req)) {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& item : catalog_items_.arr_val) {
-                if (!item.is_obj() || !item.get("id") || item.get("id")->as_str() != plugin_id) continue;
-                found = true;
-                if (const auto* mu = item.get("manifestUrl")) manifest_url = mu->as_str();
-                if (const auto* sh = item.get("manifestSha256")) expected_sha = lower_copy(trim_copy(sh->as_str()));
-                break;
-            }
-        }
-    }
-    if (manifest_url.empty()) {
-        const std::string r = repo.empty() ? "Olegu621/OPENSTATION" : repo;
-        const std::string b = branch.empty() ? "main" : branch;
-        manifest_url = "https://raw.githubusercontent.com/" + r + "/" + b + "/plugins/" + plugin_id + "/plugin.json";
-    }
-
-    HttpClientRequest req;
-    req.url = manifest_url;
-    req.timeout_ms = 10000;
-    req.max_body_bytes = 256 * 1024;
-    req.abort_req = abort_req;
-    HttpClientResponse resp = perform_http(req);
-    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
-        out_error = "Failed to download plugin manifest: " +
-                    (!resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status_code)));
-        return false;
-    }
-    if (!expected_sha.empty()) {
-        const std::string got_sha = sha256_hex_str(resp.body);
-        if (got_sha != expected_sha) {
-            out_error = "Manifest SHA-256 mismatch for plugin " + plugin_id;
+    if (const auto* av = m.get("apiVersion")) {
+        if (!av->is_num() || av->as_int(0) < 2) {
+            out_error = "Unsupported apiVersion";
             return false;
         }
     }
-
-    json::Value mf;
-    if (!json::Parser::parse(resp.body, mf) || !mf.is_obj()) {
-        out_error = "Invalid plugin.json response";
-        return false;
-    }
-    if (!mf.get("id") || mf.get("id")->as_str() != plugin_id) {
-        out_error = "Downloaded manifest id does not match requested plugin";
-        return false;
-    }
-
-    std::map<std::string, std::string> downloaded_files;
-    const std::string base_url = parent_url(manifest_url);
-    if (const auto* files = mf.get("files"); files && files->is_arr()) {
-        for (const auto& f : files->arr_val) {
-            if (!f.is_obj() || !f.get("path")) continue;
-            const std::string rel = f.get("path")->as_str();
-            if (!is_valid_rel_path(rel)) {
-                out_error = "Unsafe file path in manifest: " + rel;
-                return false;
-            }
-            const std::string furl = f.get("url") && !f.get("url")->as_str().empty()
-                                         ? f.get("url")->as_str()
-                                         : url_join(base_url, rel);
-            HttpClientRequest freq;
-            freq.url = furl;
-            freq.timeout_ms = 10000;
-            freq.max_body_bytes = 512 * 1024;
-            freq.abort_req = abort_req;
-            HttpClientResponse fresp = perform_http(freq);
-            if (!fresp.ok || fresp.status_code < 200 || fresp.status_code >= 300) {
-                out_error = "Failed to download plugin file " + rel;
-                return false;
-            }
-            if (const auto* fsha = f.get("sha256"); fsha && !fsha->as_str().empty()) {
-                if (sha256_hex_str(fresp.body) != lower_copy(trim_copy(fsha->as_str()))) {
-                    out_error = "SHA-256 mismatch on plugin file: " + rel;
-                    return false;
-                }
-            }
-            downloaded_files[rel] = std::move(fresp.body);
-        }
-    }
-
-    return install_from_manifest(mf, manifest_url, downloaded_files, true, true, out_error);
+    return true;
 }
 
-bool PluginManager::install_from_url(const std::string& manifest_url,
-                                     std::string& out_error,
-                                     const std::atomic<bool>* abort_req) {
-    if (manifest_url.rfind("http://", 0) != 0 && manifest_url.rfind("https://", 0) != 0) {
-        out_error = "URL must start with http:// or https://";
-        return false;
-    }
-    HttpClientRequest req;
-    req.url = manifest_url;
-    req.timeout_ms = 10000;
-    req.max_body_bytes = 256 * 1024;
-    req.abort_req = abort_req;
-    HttpClientResponse resp = perform_http(req);
-    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
-        out_error = "Failed to download manifest URL: " +
-                    (!resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status_code)));
-        return false;
-    }
-    json::Value mf;
-    if (!json::Parser::parse(resp.body, mf) || !mf.is_obj()) {
-        out_error = "Invalid plugin JSON at URL";
-        return false;
-    }
-    std::map<std::string, std::string> downloaded_files;
-    const std::string base_url = parent_url(manifest_url);
-    if (const auto* files = mf.get("files"); files && files->is_arr()) {
-        for (const auto& f : files->arr_val) {
-            if (!f.is_obj() || !f.get("path")) continue;
-            const std::string rel = f.get("path")->as_str();
-            if (!is_valid_rel_path(rel)) {
-                out_error = "Unsafe file path in manifest: " + rel;
-                return false;
-            }
-            const std::string furl = f.get("url") && !f.get("url")->as_str().empty()
-                                         ? f.get("url")->as_str()
-                                         : url_join(base_url, rel);
-            HttpClientRequest freq;
-            freq.url = furl;
-            freq.timeout_ms = 10000;
-            freq.max_body_bytes = 512 * 1024;
-            freq.abort_req = abort_req;
-            HttpClientResponse fresp = perform_http(freq);
-            if (!fresp.ok || fresp.status_code < 200 || fresp.status_code >= 300) {
-                out_error = "Failed to download plugin file " + rel;
-                return false;
-            }
-            if (const auto* fsha = f.get("sha256"); fsha && !fsha->as_str().empty()) {
-                if (sha256_hex_str(fresp.body) != lower_copy(trim_copy(fsha->as_str()))) {
-                    out_error = "SHA-256 mismatch on plugin file: " + rel;
-                    return false;
-                }
-            }
-            downloaded_files[rel] = std::move(fresp.body);
+std::shared_ptr<std::recursive_mutex> PluginManager::lifecycle_mutex(const std::string& id) {
+    std::lock_guard<std::mutex> registry_lock(lifecycle_registry_mu_);
+    auto& mutex = lifecycle_mutexes_[id];
+    if (!mutex) mutex = std::make_shared<std::recursive_mutex>();
+    return mutex;
+}
+
+bool PluginManager::install_from_url(const std::string& manifest_url, std::string& out_error,
+                                     const std::atomic<bool>* abort_req,
+                                     const std::string& manifest_sha256, std::string* installed_id) {
+    out_error.clear();
+    if (!plugin_http_url(manifest_url)) { out_error = "Invalid HTTP(S) manifest URL"; return false; }
+    if (!manifest_sha256.empty() && !valid_sha256(manifest_sha256)) { out_error = "Invalid manifest SHA-256"; return false; }
+    auto cancelled = [&] { return stopping_.load() || (abort_req && abort_req->load()); };
+    auto download = [&](const std::string& url, size_t cap, std::string& bytes) {
+        if (cancelled()) { out_error = "Plugin installation aborted"; return false; }
+        HttpClientRequest request; request.url = url; request.timeout_ms = 15000;
+        request.max_body_bytes = cap; request.abort_req = abort_req;
+        const auto response = perform_http(request);
+        if (cancelled()) { out_error = "Plugin installation aborted"; return false; }
+        if (!response.ok || response.status_code < 200 || response.status_code >= 300 || response.truncated || response.body.size() > cap) {
+            out_error = "Plugin download failed, truncated, or too large"; return false;
         }
+        if (url.rfind("https://", 0) == 0 && !response.final_url.empty() && response.final_url.rfind("https://", 0) != 0) {
+            out_error = "HTTPS plugin download redirected to an insecure URL"; return false;
+        }
+        bytes = response.body; return true;
+    };
+    std::string raw;
+    if (!download(manifest_url, kPluginManifestLimit, raw)) return false;
+    if (!manifest_sha256.empty() && sha256_hex_str(raw) != lower_copy(manifest_sha256)) {
+        out_error = "Plugin manifest SHA-256 mismatch"; return false;
     }
-    return install_from_manifest(mf, manifest_url, downloaded_files, false, true, out_error);
+    json::Value manifest;
+    if (!json::Parser::parse(raw, manifest) || !validate_manifest(manifest, out_error)) {
+        if (out_error.empty()) out_error = "Invalid plugin manifest JSON";
+        return false;
+    }
+    std::map<std::string,std::string> expected;
+    if (!package_declarations(manifest, expected, out_error)) return false;
+    const auto clean_url = manifest_url.substr(0, manifest_url.find('?'));
+    const auto base_url = clean_url.substr(0, clean_url.find_last_of('/') + 1);
+    size_t total = 0;
+    std::map<std::string,std::string> files;
+    for (const auto& file : expected) {
+        std::string bytes;
+        if (!download(base_url + file.first, std::min(kPluginFileLimit, kPluginPackageLimit - total), bytes)) return false;
+        if (sha256_hex_str(bytes) != file.second) { out_error = "Plugin file SHA-256 mismatch: " + file.first; return false; }
+        total += bytes.size(); files.emplace(file.first, std::move(bytes));
+    }
+    if (cancelled()) { out_error = "Plugin installation aborted"; return false; }
+    if (!install_from_manifest(manifest, manifest_url, files, true, out_error)) return false;
+    if (installed_id) *installed_id = manifest.get("id")->as_str();
+    return true;
 }
 
 bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
                                           const std::string& source_url,
                                           const std::map<std::string, std::string>& preloaded_files,
-                                          bool official,
                                           bool preserve_enabled,
                                           std::string& out_error) {
+    out_error.clear();
     if (!validate_manifest(manifest_obj, out_error)) return false;
     const std::string id = manifest_obj.get("id")->as_str();
-    const std::string target_dir = installed_dir_ + "/" + id;
-    if (!ensure_dir_p(target_dir)) {
-        out_error = "Failed to create plugin directory";
-        return false;
-    }
-
-    for (const auto& kv : preloaded_files) {
-        if (!is_valid_rel_path(kv.first)) {
-            out_error = "Invalid file path: " + kv.first;
-            return false;
-        }
-        const std::string fpath = target_dir + "/" + kv.first;
-        const bool is_sh = (kv.first.size() >= 3 && kv.first.substr(kv.first.size() - 3) == ".sh");
-        if (!write_text_atomic(fpath, kv.second, is_sh ? 0755 : 0644)) {
-            out_error = "Failed to write plugin file: " + kv.first;
-            return false;
+    if (is_legacy_removed_plugin_id(id)) { out_error = "Legacy plugin is discontinued in OpenStation v2"; return false; }
+    if (const auto* perms = manifest_obj.get("permissions"); perms && perms->is_arr()) {
+        for (const auto& permission : perms->arr_val) {
+            if (!is_json_plugin_permission(permission.as_str())) { out_error = "Permission requires a built-in plugin"; return false; }
         }
     }
-    if (!write_text_atomic(target_dir + "/plugin.json", manifest_obj.dump(2) + "\n", 0644)) {
-        out_error = "Failed to save plugin.json";
-        return false;
-    }
-
-    std::function<void()> on_changed;
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
-        auto defaults = default_settings_from_manifest(manifest_obj);
-
-        auto it = std::find_if(installed_.begin(), installed_.end(),
-                               [&](const InstalledPluginRecord& r) { return r.id == id; });
-        if (it != installed_.end()) {
-            for (const auto& kv : it->settings) defaults[kv.first] = kv.second;
-            it->settings = std::move(defaults);
-            it->manifest = manifest_obj;
-            it->source_url = source_url.empty() ? it->source_url : source_url;
-            it->official = official;
-            it->updated_at = now_s;
-            if (!preserve_enabled) it->enabled = true;
-            it->last_error.clear();
-        } else {
-            InstalledPluginRecord rec;
-            rec.id = id;
-            rec.source_url = source_url;
-            rec.enabled = true; // ready immediately after explicit install
-            rec.official = official;
-            rec.installed_at = now_s;
-            rec.updated_at = now_s;
-            rec.settings = std::move(defaults);
-            rec.manifest = manifest_obj;
-            installed_.push_back(std::move(rec));
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& native : registered_natives_) if (native->id() == id) {
+            out_error = "Built-in plugin is managed by firmware"; return false;
         }
-        save_state_locked();
-        on_changed = cb_.on_plugins_changed;
     }
-    if (on_changed) on_changed();
+    std::map<std::string,std::string> expected;
+    if (!package_declarations(manifest_obj, expected, out_error)) return false;
+    if (expected.size() != preloaded_files.size()) { out_error = "Missing or unexpected plugin payload files"; return false; }
+    size_t total = 0;
+    for (const auto& file : preloaded_files) {
+        const auto match = expected.find(file.first);
+        if (match == expected.end() || !valid_package_path(file.first)) { out_error = "Unexpected plugin payload path"; return false; }
+        if (file.second.size() > kPluginFileLimit || file.second.size() > kPluginPackageLimit - total) {
+            out_error = "Plugin payload exceeds size limits"; return false;
+        }
+        total += file.second.size();
+        if (sha256_hex_str(file.second) != match->second) { out_error = "Plugin file SHA-256 mismatch: " + file.first; return false; }
+    }
+    if (stopping_.load()) { out_error = "Plugin manager is stopping"; return false; }
+    PluginStage stage;
+    stage.path = installed_dir_ + "/.stage-" + id + "-XXXXXX";
+    if (!::mkdtemp(stage.path.data())) { stage.path.clear(); out_error = "Cannot create plugin staging directory"; return false; }
+    for (const auto& file : preloaded_files) {
+        const bool shell = file.first.size() >= 3 && file.first.substr(file.first.size() - 3) == ".sh";
+        if (!write_text_atomic(stage.path + "/" + file.first, file.second, shell ? 0755 : 0644)) {
+            out_error = "Cannot stage plugin file: " + file.first; return false;
+        }
+    }
+    if (!write_text_atomic(stage.path + "/plugin.json", manifest_obj.dump(2) + "\n")) { out_error = "Cannot stage plugin manifest"; return false; }
+
+    // Keep a complete package for every action/hook/scheduled job. Other plugin
+    // ids and native v3 callbacks remain independent of this lifecycle lock.
+    auto lifecycle = lifecycle_mutex(id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    const std::string target = installed_dir_ + "/" + id;
+    struct stat target_stat{};
+    const bool replacing = ::lstat(target.c_str(), &target_stat) == 0;
+    if (!replacing && errno != ENOENT) { out_error = "Cannot inspect installed plugin directory"; return false; }
+    if (replacing && !S_ISDIR(target_stat.st_mode)) { out_error = "Installed plugin path is not a directory"; return false; }
+    if (replacing) {
+        std::set<std::string> managed{"plugin.json"};
+        for (const auto& file : expected) managed.insert(file.first);
+        std::string previous_raw; json::Value previous;
+        if (!read_text_file(target + "/plugin.json", previous_raw) || !json::Parser::parse(previous_raw, previous)) {
+            out_error = "Cannot read installed plugin manifest"; return false;
+        }
+        if (const auto* files = previous.get("files"); files && files->is_arr()) {
+            for (const auto& file : files->arr_val) if (const auto* path = file.get("path"); path && path->is_str()) managed.insert(path->as_str());
+        }
+        if (!copy_plugin_data(target, stage.path, managed, total, out_error)) return false;
+    }
+
+    std::function<void()> changed;
+    {
+        std::lock_guard<std::mutex> state_lock(mu_);
+        const auto old_records = installed_;
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        auto defaults = default_settings_from_manifest(manifest_obj);
+        auto it = std::find_if(installed_.begin(), installed_.end(), [&](const auto& rec) { return rec.id == id; });
+        if (it != installed_.end()) {
+            if (it->native) { out_error = "Built-in plugin is managed by firmware"; return false; }
+            for (const auto& setting : it->settings) defaults[setting.first] = setting.second;
+            it->settings = std::move(defaults); it->manifest = manifest_obj;
+            if (!source_url.empty()) it->source_url = source_url;
+            it->updated_at = now; if (!preserve_enabled) it->enabled = true; it->last_error.clear();
+        } else {
+            InstalledPluginRecord record; record.id = id; record.source_url = source_url.empty() ? "local://custom" : source_url;
+            record.enabled = true; record.installed_at = now; record.updated_at = now;
+            record.settings = std::move(defaults); record.manifest = manifest_obj; installed_.push_back(std::move(record));
+        }
+        const int published = replacing ? exchange_directories(stage.path, target) : ::rename(stage.path.c_str(), target.c_str());
+        if (published != 0) {
+            installed_ = old_records;
+            out_error = replacing ? "Atomic plugin directory exchange unavailable or failed" : "Cannot publish plugin directory";
+            return false;
+        }
+        if (!save_state_locked()) {
+            installed_ = old_records;
+            const int rolled_back = replacing ? exchange_directories(stage.path, target) : ::rename(target.c_str(), stage.path.c_str());
+            if (rolled_back != 0) {
+                // Preserve both directories for recovery rather than deleting the old package.
+                stage.path.clear(); out_error = "Plugin state write failed; package rollback failed (directories preserved)";
+            } else out_error = "Plugin state write failed; previous installation restored";
+            return false;
+        }
+        changed = cb_.on_plugins_changed;
+    }
+    if (!replacing) stage.path.clear(); // Its directory is now target.
+    package_lock.unlock();
+    if (changed) changed();
     return true;
 }
 
@@ -1020,6 +1212,8 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
         out_error = "Invalid plugin id";
         return false;
     }
+    auto lifecycle = lifecycle_mutex(plugin_id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
     std::function<void()> on_changed;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1029,16 +1223,24 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
             out_error = "Plugin not installed";
             return false;
         }
+        if (it->builtin) {
+            out_error = "Built-in system plugin cannot be uninstalled";
+            return false;
+        }
         installed_.erase(it);
         remove_tree(installed_dir_ + "/" + plugin_id);
         save_state_locked();
         on_changed = cb_.on_plugins_changed;
     }
+    package_lock.unlock();
     if (on_changed) on_changed();
     return true;
 }
 
 bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std::string& out_error) {
+    auto lifecycle = lifecycle_mutex(plugin_id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::shared_ptr<INativePlugin> native_ptr;
     json::Value hook_runner;
     bool has_hook = false;
     json::Value manifest;
@@ -1056,27 +1258,59 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
         it->enabled = enabled;
         it->updated_at = static_cast<int64_t>(std::time(nullptr));
         it->last_error.clear();
-        save_state_locked();
+        it->last_status = enabled ? "ok" : "bypass";
+        native_ptr = it->native;
         manifest = it->manifest;
         settings = it->settings;
-        if (const auto* hooks = manifest.get("hooks"); hooks && hooks->is_obj()) {
-            const char* hk = enabled ? "onEnable" : "onDisable";
-            if (const auto* hr = hooks->get(hk); hr && hr->is_obj()) {
-                hook_runner = *hr;
-                has_hook = true;
+        if (!native_ptr) {
+            if (const auto* hooks = manifest.get("hooks"); hooks && hooks->is_obj()) {
+                const char* hk = enabled ? "onEnable" : "onDisable";
+                if (const auto* hr = hooks->get(hk); hr && hr->is_obj()) {
+                    hook_runner = *hr;
+                    has_hook = true;
+                }
             }
         }
+        save_state_locked();
         on_changed = cb_.on_plugins_changed;
     }
 
-    if (has_hook) {
-        std::thread([this, plugin_id, manifest, settings, hook_runner]() {
-            json::Value r = execute_runner(plugin_id, manifest, settings, hook_runner, json::Value::make_obj(), nullptr);
+    if (native_ptr) {
+        package_lock.unlock();
+        std::string nerr;
+        if (!native_ptr->on_set_enabled(enabled, nerr)) {
+            out_error = nerr;
+            record_run_status(plugin_id, false, nerr);
+        } else {
+            record_run_status(plugin_id, true, "");
+        }
+    } else if (has_hook && !stopping_.load()) {
+        reap_finished_hooks_locked();
+        auto done_flag = std::make_shared<std::atomic<bool>>(false);
+        std::lock_guard<std::mutex> hlk(hook_threads_mu_);
+        HookWorker w;
+        w.done = done_flag;
+        w.th = std::thread([this, plugin_id, enabled, lifecycle, manifest, settings, hook_runner, done_flag]() mutable {
+            std::unique_lock<std::recursive_mutex> execution_lock(*lifecycle);
+            {
+                std::lock_guard<std::mutex> state_lock(mu_);
+                const auto rec = std::find_if(installed_.begin(), installed_.end(), [&](const auto& item) { return item.id == plugin_id; });
+                if (rec == installed_.end() || rec->native || rec->enabled != enabled) { done_flag->store(true); return; }
+                const auto* hooks = rec->manifest.get("hooks");
+                const auto* current = hooks ? hooks->get(enabled ? "onEnable" : "onDisable") : nullptr;
+                if (!current || !current->is_obj()) { done_flag->store(true); return; }
+                manifest = rec->manifest; settings = rec->settings; hook_runner = *current;
+            }
+            json::Value r = execute_runner(plugin_id, manifest, settings, hook_runner, json::Value::make_obj(), &stopping_);
             const bool ok = r.get("ok") ? r.get("ok")->as_bool(true) : true;
             const std::string err = (!ok && r.get("error")) ? r.get("error")->as_str() : "";
-            record_run_status(plugin_id, ok, err);
-        }).detach();
+            if (!stopping_.load()) record_run_status(plugin_id, ok, err);
+            done_flag->store(true);
+        });
+        hook_workers_.push_back(std::move(w));
     }
+
+    if (package_lock.owns_lock()) package_lock.unlock();
     if (on_changed) on_changed();
     return true;
 }
@@ -1088,6 +1322,8 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         out_error = "Settings must be a JSON object";
         return false;
     }
+    std::shared_ptr<INativePlugin> native_ptr;
+    std::map<std::string, json::Value> updated_settings;
     std::function<void()> on_changed;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1099,17 +1335,48 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         }
         for (const auto& kv : settings_obj.obj_val) {
             if (is_secret_setting(it->manifest, kv.first)) {
+                // "" and the "••••" mask keep the stored secret (the UI never sees it);
+                // an explicit null clears it, otherwise a secret could never be removed.
+                if (kv.second.is_null()) {
+                    it->settings[kv.first] = json::Value::make_str("");
+                    continue;
+                }
                 const std::string sv = kv.second.as_str();
                 if (sv.empty() || sv.rfind("••••", 0) == 0) {
-                    continue; // preserve existing secret unless explicitly overwritten
+                    continue;
                 }
             }
             it->settings[kv.first] = kv.second;
         }
         it->updated_at = static_cast<int64_t>(std::time(nullptr));
-        save_state_locked();
+        native_ptr = it->native;
+        updated_settings = it->settings;
+        if (!native_ptr) {
+            save_state_locked();
+        }
         on_changed = cb_.on_plugins_changed;
     }
+
+    if (native_ptr) {
+        std::string nerr;
+        if (!native_ptr->on_settings_changed(updated_settings, nerr)) {
+            out_error = nerr.empty() ? "Native plugin rejected settings" : nerr;
+            record_run_status(plugin_id, false, out_error);
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id == plugin_id) {
+                rec.settings = std::move(updated_settings);
+                rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+                rec.last_status = "ok";
+                rec.last_error.clear();
+                save_state_locked();
+                break;
+            }
+        }
+    }
+
     if (on_changed) on_changed();
     return true;
 }
@@ -1119,7 +1386,7 @@ void PluginManager::record_run_status(const std::string& plugin_id, bool ok, con
     for (auto& rec : installed_) {
         if (rec.id != plugin_id) continue;
         rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
-        rec.last_status = ok ? "ok" : "error";
+        rec.last_status = ok ? (rec.enabled ? "ok" : "bypass") : "error";
         rec.last_error = ok ? "" : detail;
         save_state_locked();
         break;
@@ -1170,7 +1437,7 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
         res["ok"] = Value::make_bool(h.ok && h.status_code >= 200 && h.status_code < 400);
         res["statusCode"] = Value::make_int(h.status_code);
         std::string preview = h.body;
-        if (preview.size() > 4096) preview.resize(4096);
+        preview = utf8_prefix(preview, 4096);
         res["body"] = Value::make_str(preview);
         Value parsed;
         if (!preview.empty() && json::Parser::parse(preview, parsed)) {
@@ -1286,7 +1553,7 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
             return res;
         }
         int timeout_sec = runner.get("timeoutSec") ? runner.get("timeoutSec")->as_int(10) : 10;
-        return run_shell_capture(cmd, plugin_id, installed_dir_ + "/" + plugin_id, args, settings, timeout_sec);
+        return run_shell_capture(cmd, plugin_id, installed_dir_ + "/" + plugin_id, args, settings, timeout_sec, abort_req, &stopping_);
     }
 
     (void)manifest;
@@ -1299,7 +1566,10 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
                                       const std::string& action_id,
                                       const json::Value& args_obj,
                                       const std::atomic<bool>* abort_req) {
+    auto lifecycle = lifecycle_mutex(plugin_id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
     using json::Value;
+    std::shared_ptr<INativePlugin> native_ptr;
     json::Value manifest;
     std::map<std::string, json::Value> settings;
     json::Value runner;
@@ -1312,6 +1582,7 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
             if (rec.id != plugin_id) continue;
             found = true;
             is_enabled = rec.enabled;
+            native_ptr = rec.native;
             manifest = rec.manifest;
             settings = rec.settings;
             if (const auto* acts = rec.manifest.get("actions"); acts && acts->is_arr()) {
@@ -1332,23 +1603,59 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
         err["error"] = Value::make_str("Plugin not installed");
         return err;
     }
-    if (!is_enabled) {
+    if (!is_enabled && !(native_ptr && action_id == "verify_hw")) {
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("Plugin is disabled");
         return err;
     }
+
+    Value res;
+    if (native_ptr) {
+        package_lock.unlock();
+        res = native_ptr->on_action(action_id, args_obj, settings);
+        const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id != plugin_id) continue;
+            if (ok) rec.settings = settings;
+            rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+            rec.last_status = ok ? (rec.enabled ? "ok" : "bypass") : "error";
+            rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
+            save_state_locked();
+            break;
+        }
+        return res;
+    }
+
     if (!runner.is_obj()) {
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("Action not found");
         return err;
     }
-    Value res = execute_runner(plugin_id, manifest, settings, runner, args_obj, abort_req);
+    res = execute_runner(plugin_id, manifest, settings, runner, args_obj, abort_req);
     const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
     const std::string err_str = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
     record_run_status(plugin_id, ok, err_str);
     return res;
 }
 
+json::Value PluginManager::get_music_services() const {
+    std::lock_guard<std::mutex> lk(mu_);json::Value out=json::Value::make_arr();
+    for(const auto& rec:installed_){
+        const auto* c=rec.manifest.get("musicService");std::string error;
+        if(!rec.enabled||!c||!validate_manifest(rec.manifest,error))continue;
+        json::Value v=*c;v["id"]=json::Value::make_str("plugin:"+rec.id);v["pluginId"]=json::Value::make_str(rec.id);
+        if(const auto* shuffle=c->get("shuffleTool"))v["actions"]["shuffle"]=*shuffle;
+        v["revision"]=json::Value::make_str(std::to_string(rec.updated_at));
+        v["name"]=rec.manifest.get("name")?*rec.manifest.get("name"):json::Value::make_str(rec.id);out.push(v);
+    }return out;
+}
+json::Value PluginManager::music_route_for_tool(const std::string& name) const {
+    auto all=get_music_services();
+    for(const auto& s:all.arr_val){const auto* actions=s.get("actions");if(!actions)continue;
+        for(const auto& a:actions->obj_val)if(a.second.as_str()==name){json::Value v=json::Value::make_obj();v["service"]=*s.get("id");v["action"]=json::Value::make_str(a.first);return v;}}
+    return json::Value::make_null();
+}
 bool PluginManager::has_tool(const std::string& tool_name) const {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& rec : installed_) {
@@ -1418,8 +1725,30 @@ std::string PluginManager::get_assistant_prompt_suffix() const {
 json::Value PluginManager::execute_tool(const std::string& tool_name,
                                         const json::Value& args,
                                         const std::atomic<bool>* abort_req) {
+    std::string lifecycle_id;
+    {
+        std::lock_guard<std::mutex> state_lock(mu_);
+        for (const auto& rec : installed_) {
+            if (!rec.enabled) continue;
+            const auto* tools = rec.manifest.get("tools");
+            if (!tools || !tools->is_arr()) continue;
+            for (const auto& tool : tools->arr_val) {
+                if (tool.get("name") && tool.get("name")->as_str() == tool_name) { lifecycle_id = rec.id; break; }
+            }
+            if (!lifecycle_id.empty()) break;
+        }
+    }
+    if (lifecycle_id.empty()) {
+        json::Value out = json::Value::make_obj();
+        out["ok"] = json::Value::make_bool(false);
+        out["error"] = json::Value::make_str("unknown plugin tool");
+        return out;
+    }
+    auto lifecycle = lifecycle_mutex(lifecycle_id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
     using json::Value;
     std::string plugin_id;
+    std::shared_ptr<INativePlugin> native_ptr;
     json::Value manifest;
     std::map<std::string, json::Value> settings;
     json::Value runner;
@@ -1427,12 +1756,13 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& rec : installed_) {
-            if (!rec.enabled) continue;
+            if (!rec.enabled || rec.id != lifecycle_id) continue;
             const auto* tools = rec.manifest.get("tools");
             if (!tools || !tools->is_arr()) continue;
             for (const auto& t : tools->arr_val) {
                 if (t.is_obj() && t.get("name") && t.get("name")->as_str() == tool_name && t.get("runner")) {
                     plugin_id = rec.id;
+                    native_ptr = rec.native;
                     manifest = rec.manifest;
                     settings = rec.settings;
                     runner = *t.get("runner");
@@ -1448,6 +1778,23 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("unknown plugin tool");
         return err;
+    }
+
+    if (native_ptr) {
+        package_lock.unlock();
+        Value res = native_ptr->on_tool(tool_name, args, settings);
+        const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id != plugin_id) continue;
+            if (ok) rec.settings = settings;
+            rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+            rec.last_status = ok ? "ok" : "error";
+            rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
+            save_state_locked();
+            break;
+        }
+        return res;
     }
 
     Value res = execute_runner(plugin_id, manifest, settings, runner, args, abort_req);
@@ -1470,11 +1817,12 @@ PluginManager::VoiceMatch PluginManager::match_voice_phrase(const std::string& n
             const auto* phrases = vc.get("phrases");
             if (!phrases || !phrases->is_arr()) continue;
             for (const auto& p : phrases->arr_val) {
-                if (p.is_str() && lower_copy(trim_copy(p.as_str())) == normalized_text) {
+                if (p.is_str() && normalize_voice_phrase(p.as_str()) == normalized_text) {
                     m.matched = true;
                     m.plugin_id = rec.id;
                     m.action_id = vc.get("actionId")->as_str();
                     if (const auto* r = vc.get("reply")) m.reply_hint = r->as_str();
+                    if (const auto* a = vc.get("args"); a && a->is_obj()) m.args = *a;
                     return m;
                 }
             }
@@ -1496,7 +1844,7 @@ void PluginManager::tick_schedules(const std::atomic<bool>* abort_req) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& rec : installed_) {
-            if (!rec.enabled) continue;
+            if (!rec.enabled || rec.native) continue;
             const auto* sch = rec.manifest.get("schedule");
             if (!sch || !sch->is_obj() || !sch->get("runner")) continue;
             const int interval = std::max(10, sch->get("intervalSec") ? sch->get("intervalSec")->as_int(0) : 0);
@@ -1513,13 +1861,152 @@ void PluginManager::tick_schedules(const std::atomic<bool>* abort_req) {
         }
     }
 
-    for (const auto& j : jobs) {
+    for (auto j : jobs) {
         if (abort_req && abort_req->load()) break;
+        auto lifecycle = lifecycle_mutex(j.id);
+        std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+        {
+            std::lock_guard<std::mutex> state_lock(mu_);
+            const auto rec = std::find_if(installed_.begin(), installed_.end(), [&](const auto& item) { return item.id == j.id; });
+            if (rec == installed_.end() || rec->native || !rec->enabled) continue;
+            const auto* schedule = rec->manifest.get("schedule");
+            const auto* runner = schedule ? schedule->get("runner") : nullptr;
+            if (!runner || !runner->is_obj()) continue;
+            j.manifest = rec->manifest; j.settings = rec->settings; j.runner = *runner;
+        }
         json::Value res = execute_runner(j.id, j.manifest, j.settings, j.runner, json::Value::make_obj(), abort_req);
         const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
         const std::string err = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
         record_run_status(j.id, ok, err);
     }
+}
+
+void PluginManager::sync_runtime_all() {
+    std::vector<std::shared_ptr<INativePlugin>> natives;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.native) natives.push_back(rec.native);
+        }
+    }
+    for (const auto& n : natives) {
+        n->sync_runtime();
+    }
+}
+
+json::Value PluginManager::serialize_record_locked(const InstalledPluginRecord& rec) const {
+    using json::Value;
+    Value o = Value::make_obj();
+    o["id"] = Value::make_str(rec.id);
+    o["name"] = Value::make_str(rec.manifest.get("name") ? rec.manifest.get("name")->as_str() : rec.id);
+    o["version"] = Value::make_str(rec.manifest.get("version") ? rec.manifest.get("version")->as_str() : "2.0.0");
+    o["author"] = Value::make_str(rec.manifest.get("author") ? rec.manifest.get("author")->as_str() : "OpenStation");
+    o["category"] = Value::make_str(rec.manifest.get("category") ? rec.manifest.get("category")->as_str() : "Система");
+    o["icon"] = Value::make_str(rec.manifest.get("icon") ? rec.manifest.get("icon")->as_str() : "/sprites/plugin.svg");
+    o["uiMode"] = Value::make_str(rec.manifest.get("uiMode") ? rec.manifest.get("uiMode")->as_str() : "generic");
+    o["apiVersion"] = Value::make_int(rec.manifest.get("apiVersion") ? rec.manifest.get("apiVersion")->as_int(2) : 2);
+    if (const auto* perms = rec.manifest.get("permissions"); perms && perms->is_arr()) {
+        o["permissions"] = *perms;
+    } else {
+        o["permissions"] = Value::make_arr();
+    }
+    o["description"] = Value::make_str(rec.manifest.get("description") ? rec.manifest.get("description")->as_str() : "");
+    o["builtin"] = Value::make_bool(rec.builtin);
+    o["enabled"] = Value::make_bool(rec.enabled);
+    o["sourceUrl"] = Value::make_str(rec.source_url);
+    o["installedAt"] = Value::make_int(rec.installed_at);
+    o["updatedAt"] = Value::make_int(rec.updated_at);
+    o["lastRunAt"] = Value::make_int(rec.last_run_at);
+    o["lastStatus"] = Value::make_str(rec.last_status);
+    o["lastError"] = Value::make_str(rec.last_error);
+
+    if (const auto* ss = rec.manifest.get("settingsSchema"); ss && ss->is_arr()) {
+        o["settingsSchema"] = *ss;
+    } else {
+        o["settingsSchema"] = Value::make_arr();
+    }
+
+    Value pub_settings = Value::make_obj();
+    for (const auto& kv : rec.settings) {
+        if (is_secret_setting(rec.manifest, kv.first)) {
+            const std::string sv = kv.second.as_str();
+            pub_settings[kv.first] = Value::make_str(sv.empty() ? "" : "••••");
+        } else {
+            pub_settings[kv.first] = kv.second;
+        }
+    }
+    o["settings"] = std::move(pub_settings);
+
+    Value act_arr = Value::make_arr();
+    if (const auto* acts = rec.manifest.get("actions"); acts && acts->is_arr()) {
+        for (const auto& a : acts->arr_val) {
+            if (!a.is_obj() || !a.get("id")) continue;
+            Value ao = Value::make_obj();
+            ao["id"] = Value::make_str(a.get("id")->as_str());
+            ao["label"] = Value::make_str(a.get("label") ? a.get("label")->as_str() : ao["id"].as_str());
+            if (const auto* inputs = a.get("inputs"); inputs && inputs->is_arr()) {
+                ao["inputs"] = *inputs;
+            }
+            act_arr.push(std::move(ao));
+        }
+    }
+    o["actions"] = std::move(act_arr);
+
+    Value tool_names = Value::make_arr();
+    if (const auto* tools = rec.manifest.get("tools"); tools && tools->is_arr()) {
+        for (const auto& t : tools->arr_val) {
+            if (t.is_obj() && t.get("name")) tool_names.push(Value::make_str(t.get("name")->as_str()));
+        }
+    }
+    o["tools"] = std::move(tool_names);
+    return o;
+}
+
+json::Value PluginManager::get_plugin_json(const std::string& plugin_id) const {
+    json::Value out = json::Value::make_null();
+    std::shared_ptr<INativePlugin> native_ptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.id == plugin_id) {
+                out = serialize_record_locked(rec);
+                native_ptr = rec.native;
+                break;
+            }
+        }
+    }
+    if (native_ptr && out.is_obj()) {
+        out["runtime"] = native_ptr->get_runtime_json();
+    }
+    return out;
+}
+
+json::Value PluginManager::get_plugins_json() const {
+    using json::Value;
+    std::vector<std::pair<Value, std::shared_ptr<INativePlugin>>> items;
+    int enabled_cnt = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        items.reserve(installed_.size());
+        for (const auto& rec : installed_) {
+            if (rec.enabled) ++enabled_cnt;
+            items.emplace_back(serialize_record_locked(rec), rec.native);
+        }
+    }
+    Value arr = Value::make_arr();
+    for (auto& item : items) {
+        if (item.second && item.first.is_obj()) {
+            item.first["runtime"] = item.second->get_runtime_json();
+        }
+        arr.push(std::move(item.first));
+    }
+    Value root = Value::make_obj();
+    root["ok"] = Value::make_bool(true);
+    root["schemaVersion"] = Value::make_int(2);
+    root["installedCount"] = Value::make_int(static_cast<int64_t>(items.size()));
+    root["enabledCount"] = Value::make_int(enabled_cnt);
+    root["plugins"] = std::move(arr);
+    return root;
 }
 
 json::Value PluginManager::get_summary_json() const {
@@ -1530,139 +2017,495 @@ json::Value PluginManager::get_summary_json() const {
         if (rec.enabled) ++enabled_cnt;
     }
     Value out = Value::make_obj();
+    out["schemaVersion"] = Value::make_int(2);
     out["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
     out["enabledCount"] = Value::make_int(enabled_cnt);
-    out["catalogCount"] = Value::make_int(
-        catalog_items_.is_arr() ? static_cast<int64_t>(catalog_items_.arr_val.size()) : 0);
     return out;
 }
 
-json::Value PluginManager::get_marketplace_json(const std::string& repo, const std::string& branch) const {
-    using json::Value;
+bool PluginManager::is_known_permission(const std::string& perm) {
+    return perm == plugin_perm::kAssistantAnnounce || perm == plugin_perm::kAssistantProfile ||
+           perm == plugin_perm::kAssistantPreview || perm == plugin_perm::kLedAnimation ||
+           perm == plugin_perm::kLedIndicator || perm == plugin_perm::kStorageKv ||
+           perm == plugin_perm::kNetOutbound || perm == plugin_perm::kNetLocal ||
+           perm == plugin_perm::kHttpRoute || perm == plugin_perm::kSystemShell;
+}
+
+bool PluginManager::is_json_plugin_permission(const std::string& perm) {
+    return perm == plugin_perm::kStorageKv || perm == plugin_perm::kNetOutbound;
+}
+
+std::string PluginManager::normalize_voice_phrase(const std::string& text) {
+    // ASCII + Russian lower-case (А..П, Р..Я, Ё/ё -> е). Р..Я live in the D1 block, so a
+    // byte "+0x20" there would produce invalid UTF-8 and phrases like "Смени..." never match.
+    std::string s = ascii_and_ru_lower(trim_copy(text));
+    std::string out;
+    out.reserve(s.size());
+    bool prev_space = true;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c < 0x80) {
+            if (std::isalnum(c)) {
+                out.push_back(static_cast<char>(std::tolower(c)));
+                prev_space = false;
+            } else if (std::isspace(c)) {
+                if (!prev_space) out.push_back(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        out.push_back(s[i]);
+        prev_space = false;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool PluginManager::has_permission(const std::string& plugin_id, const char* perm) const {
     std::lock_guard<std::mutex> lk(mu_);
-    const std::string r = repo.empty() ? "Olegu621/OPENSTATION" : repo;
-    const std::string b = branch.empty() ? "main" : branch;
-
-    auto find_installed = [&](const std::string& id) -> const InstalledPluginRecord* {
-        for (const auto& rec : installed_) {
-            if (rec.id == id) return &rec;
-        }
-        return nullptr;
-    };
-
-    auto serialize_installed = [&](const InstalledPluginRecord& rec, const std::string& cat_ver) -> Value {
-        Value o = Value::make_obj();
-        o["id"] = Value::make_str(rec.id);
-        o["name"] = Value::make_str(rec.manifest.get("name") ? rec.manifest.get("name")->as_str() : rec.id);
-        o["version"] = Value::make_str(rec.manifest.get("version") ? rec.manifest.get("version")->as_str() : "1.0.0");
-        o["author"] = Value::make_str(rec.manifest.get("author") ? rec.manifest.get("author")->as_str() : "Community");
-        o["category"] = Value::make_str(rec.manifest.get("category") ? rec.manifest.get("category")->as_str() : "Утилиты");
-        o["icon"] = Value::make_str(rec.manifest.get("icon") ? rec.manifest.get("icon")->as_str() : "🧩");
-        o["description"] = Value::make_str(rec.manifest.get("description") ? rec.manifest.get("description")->as_str() : "");
-        o["homepage"] = Value::make_str(rec.manifest.get("homepage") ? rec.manifest.get("homepage")->as_str() : "");
-        o["installed"] = Value::make_bool(true);
-        o["enabled"] = Value::make_bool(rec.enabled);
-        o["official"] = Value::make_bool(rec.official);
-        o["sourceUrl"] = Value::make_str(rec.source_url);
-        o["installedAt"] = Value::make_int(rec.installed_at);
-        o["updatedAt"] = Value::make_int(rec.updated_at);
-        o["lastRunAt"] = Value::make_int(rec.last_run_at);
-        o["lastStatus"] = Value::make_str(rec.last_status);
-        o["lastError"] = Value::make_str(rec.last_error);
-        const std::string cur_v = o["version"].as_str();
-        o["updateAvailable"] = Value::make_bool(!cat_ver.empty() && cat_ver != cur_v);
-        if (!cat_ver.empty()) o["latestVersion"] = Value::make_str(cat_ver);
-
-        if (const auto* ss = rec.manifest.get("settingsSchema"); ss && ss->is_arr()) {
-            o["settingsSchema"] = *ss;
-        } else {
-            o["settingsSchema"] = Value::make_arr();
-        }
-
-        Value pub_settings = Value::make_obj();
-        for (const auto& kv : rec.settings) {
-            if (is_secret_setting(rec.manifest, kv.first)) {
-                const std::string sv = kv.second.as_str();
-                pub_settings[kv.first] = Value::make_str(sv.empty() ? "" : "••••");
-            } else {
-                pub_settings[kv.first] = kv.second;
-            }
-        }
-        o["settings"] = std::move(pub_settings);
-
-        Value act_arr = Value::make_arr();
-        if (const auto* acts = rec.manifest.get("actions"); acts && acts->is_arr()) {
-            for (const auto& a : acts->arr_val) {
-                if (!a.is_obj() || !a.get("id")) continue;
-                Value ao = Value::make_obj();
-                ao["id"] = Value::make_str(a.get("id")->as_str());
-                ao["label"] = Value::make_str(a.get("label") ? a.get("label")->as_str() : ao["id"].as_str());
-                if (const auto* inputs = a.get("inputs"); inputs && inputs->is_arr()) {
-                    ao["inputs"] = *inputs;
-                }
-                act_arr.push(std::move(ao));
-            }
-        }
-        o["actions"] = std::move(act_arr);
-
-        Value tool_names = Value::make_arr();
-        if (const auto* tools = rec.manifest.get("tools"); tools && tools->is_arr()) {
-            for (const auto& t : tools->arr_val) {
-                if (t.is_obj() && t.get("name")) tool_names.push(Value::make_str(t.get("name")->as_str()));
-            }
-        }
-        o["tools"] = std::move(tool_names);
-        return o;
-    };
-
-    Value installed_arr = Value::make_arr();
-    std::map<std::string, std::string> cat_versions;
-    if (catalog_items_.is_arr()) {
-        for (const auto& ci : catalog_items_.arr_val) {
-            if (ci.is_obj() && ci.get("id") && ci.get("version")) {
-                cat_versions[ci.get("id")->as_str()] = ci.get("version")->as_str();
-            }
-        }
-    }
-    int enabled_cnt = 0;
     for (const auto& rec : installed_) {
-        if (rec.enabled) ++enabled_cnt;
-        installed_arr.push(serialize_installed(rec, cat_versions[rec.id]));
+        if (rec.id != plugin_id) continue;
+        const auto* perms = rec.manifest.get("permissions");
+        if (!perms || !perms->is_arr()) return false;
+        for (const auto& p : perms->arr_val) {
+            if (p.is_str() && p.as_str() == perm) return true;
+        }
+        return false;
     }
+    return false;
+}
 
-    Value cat_arr = Value::make_arr();
-    if (catalog_items_.is_arr()) {
-        for (const auto& ci : catalog_items_.arr_val) {
-            if (!ci.is_obj() || !ci.get("id")) continue;
-            Value entry = ci;
-            const std::string cid = ci.get("id")->as_str();
-            const InstalledPluginRecord* rec = find_installed(cid);
-            entry["installed"] = Value::make_bool(rec != nullptr);
-            entry["enabled"] = Value::make_bool(rec != nullptr && rec->enabled);
-            if (rec) {
-                const std::string cur_v = rec->manifest.get("version") ? rec->manifest.get("version")->as_str() : "";
-                const std::string cat_v = ci.get("version") ? ci.get("version")->as_str() : "";
-                entry["installedVersion"] = Value::make_str(cur_v);
-                entry["updateAvailable"] = Value::make_bool(!cat_v.empty() && cat_v != cur_v);
+bool PluginManager::url_targets_local(const std::string& url) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return true;
+    size_t start = scheme + 3;
+    size_t end = url.find_first_of("/?#", start);
+    std::string authority = url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    const size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    std::string host;
+    if (!authority.empty() && authority[0] == '[') {
+        const size_t close = authority.find(']');
+        host = (close == std::string::npos) ? authority : authority.substr(1, close - 1);
+    } else {
+        const size_t colon = authority.find(':');
+        host = authority.substr(0, colon);
+    }
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (host.empty()) return true;
+    if (host == "localhost" || host == "localhost.localdomain") return true;
+    in_addr a4{};
+    if (::inet_pton(AF_INET, host.c_str(), &a4) == 1) {
+        const uint32_t ip = ntohl(a4.s_addr);
+        const uint32_t top8 = ip >> 24;
+        if (top8 == 127 || top8 == 10 || ip == 0) return true;
+        if (top8 == 169 && ((ip >> 16) & 0xFF) == 254) return true;
+        if (top8 == 192 && ((ip >> 16) & 0xFF) == 168) return true;
+        if (top8 == 172 && ((ip >> 16) & 0xFF) >= 16 && ((ip >> 16) & 0xFF) <= 31) return true;
+        return false;
+    }
+    if (host.find(':') != std::string::npos) {
+        if (host == "::1" || host == "::") return true;
+        if (host.rfind("fe80", 0) == 0 || host.rfind("fc", 0) == 0 || host.rfind("fd", 0) == 0) return true;
+    }
+    return false;
+}
+
+PluginHost PluginManager::make_host(const std::string& plugin_id) {
+    PluginHost h;
+    h.plugin_id = [plugin_id]() { return plugin_id; };
+
+    h.announce = [this, plugin_id](const std::string& text, const std::string& mode) -> bool {
+        if (text.empty()) return false;
+        if (mode != "alert" && mode != "announcement" && mode != "preview") return false;
+        if (!has_permission(plugin_id, plugin_perm::kAssistantAnnounce)) return false;
+        std::function<bool(const std::string&, const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_announce;
+        }
+        return fn ? fn(text, mode) : false;
+    };
+    h.apply_assistant_profile = [this, plugin_id](const AssistantProfile& p) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        std::function<bool(const AssistantProfile&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_apply_profile;
+        }
+        return fn ? fn(p) : false;
+    };
+    h.clear_assistant_profile = [this, plugin_id]() -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        std::function<bool()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_clear_profile;
+        }
+        return fn ? fn() : false;
+    };
+    h.preview_voice = [this, plugin_id](const std::string& voice, const std::string& text) -> bool {
+        if (voice.empty() || text.empty()) return false;
+        if (!has_permission(plugin_id, plugin_perm::kAssistantPreview)) return false;
+        std::function<bool(const std::string&, const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_preview;
+        }
+        return fn ? fn(voice, text) : false;
+    };
+    h.greet = [this, plugin_id](const std::string& greeting) -> bool {
+        if (greeting.empty()) return false;
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_greet;
+        }
+        return fn ? fn(greeting) : false;
+    };
+    h.assistant_state = [this, plugin_id]() -> json::Value {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return json::Value::make_obj();
+        std::function<json::Value()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_state;
+        }
+        return fn ? fn() : json::Value::make_obj();
+    };
+
+    h.play_chime = [this, plugin_id]() -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantAnnounce)) return false;
+        std::function<bool()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.play_alert_chime;
+        }
+        return fn ? fn() : false;
+    };
+
+    h.led_animation = [this, plugin_id](const std::string& kind, int duration_ms) -> bool {        if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
+        static const char* const kKinds[] = {"bpla", "rocket", "wind", "sea_storm", "clear"};
+        bool ok = kind.rfind("face_", 0) == 0 && is_known_face_style(kind.substr(5));
+        for (const auto* k : kKinds) {
+            if (kind == k) ok = true;
+        }
+        if (!ok) return false;
+        std::function<bool(const std::string&, int)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_animation;
+        }
+        return fn ? fn(kind, std::clamp(duration_ms, 500, 30000)) : false;
+    };
+    h.face_style = [this, plugin_id](const std::string& style) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
+        if (!style.empty() && !is_known_face_style(style)) return false;
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_face_style;
+        }
+        return fn ? fn(style) : false;
+    };
+    h.led_indicator = [this, plugin_id](const std::string& kind) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kLedIndicator)) return false;
+        static const char* const kKinds[] = {"", "bpla", "rocket", "wind", "sea_storm"};
+        bool ok = false;
+        for (const auto* k : kKinds) {
+            if (kind == k) ok = true;
+        }
+        if (!ok) return false;
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_indicator;
+        }
+        return fn ? fn(kind) : false;
+    };
+
+    h.kv_get = [this, plugin_id](const std::string& key, json::Value& out) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kStorageKv)) return false;
+        json::Value all;
+        {
+            std::lock_guard<std::mutex> lk(kv_mu_);
+            if (!kv_read_locked_path(plugin_id, all)) return false;
+        }
+        const auto* v = all.get(key);
+        if (!v) return false;
+        out = *v;
+        return true;
+    };
+    h.kv_set = [this, plugin_id](const std::string& key, const json::Value& value) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kStorageKv)) return false;
+        if (key.empty() || key.size() > 128) return false;
+        if (value.dump(-1).size() > 64 * 1024) return false;
+        std::lock_guard<std::mutex> lk(kv_mu_);
+        json::Value all = json::Value::make_obj();
+        kv_read_locked_path(plugin_id, all);
+        all[key] = value;
+        if (all.dump(-1).size() > 512 * 1024) return false;
+        return kv_write_path(plugin_id, all);
+    };
+
+    h.http = [this, plugin_id](const HttpClientRequest& in) -> HttpClientResponse {
+        HttpClientResponse r;
+        if (!has_permission(plugin_id, plugin_perm::kNetOutbound)) {
+            r.error = "permission net.outbound is not granted";
+            return r;
+        }
+        const std::string url = in.url;
+        if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+            r.error = "unsupported URL scheme";
+            return r;
+        }
+        if (url_targets_local(url) && !has_permission(plugin_id, plugin_perm::kNetLocal)) {
+            r.error = "local network access requires net.local permission";
+            return r;
+        }
+        bool is_builtin = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& rec : installed_) {
+                if (rec.id == plugin_id) {
+                    is_builtin = rec.builtin;
+                    break;
+                }
             }
-            cat_arr.push(std::move(entry));
+        }
+        if (!is_builtin) {
+            std::lock_guard<std::mutex> lk(http_rate_mu_);
+            auto& stamps = http_rate_[plugin_id];
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            stamps.erase(std::remove_if(stamps.begin(), stamps.end(), [&](int64_t t) { return now - t > 60; }),
+                         stamps.end());
+            if (stamps.size() >= 10) {
+                r.error = "rate limit exceeded (10 requests/min)";
+                return r;
+            }
+            stamps.push_back(now);
+        }
+        HttpClientRequest req = in;
+        req.timeout_ms = std::clamp(in.timeout_ms, 1500, 15000);
+        req.max_redirects = std::clamp(in.max_redirects, 0, 5);
+        req.max_body_bytes = std::clamp<size_t>(in.max_body_bytes, 4096, 1024 * 1024);
+        req.verify_tls = true;
+        req.abort_req = &stopping_;
+        return perform_http(req);
+    };
+    h.location = [this]() -> json::Value {
+        std::function<json::Value()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.location;
+        }
+        return fn ? fn() : json::Value::make_obj();
+    };
+
+    h.register_http = [this, plugin_id](const std::string& method, const std::string& path,
+                                        PluginHost::HttpHandler handler) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kHttpRoute)) return false;
+        if (!handler) return false;
+        std::string m = method;
+        for (char& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (m != "GET" && m != "POST") return false;
+        const std::string prefix = "/api/plugins/" + plugin_id + "/";
+        if (path.rfind(prefix, 0) != 0) return false;
+        if (path.find("..") != std::string::npos || path.find('\\') != std::string::npos) return false;
+        if (path.find('?') != std::string::npos) return false;
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (auto& rt : http_routes_) {
+            if (rt.method == m && rt.path == path) {
+                rt.plugin_id = plugin_id;
+                rt.handler = std::move(handler);
+                return true;
+            }
+        }
+        http_routes_.push_back(HttpRoute{plugin_id, m, path, std::move(handler)});
+        return true;
+    };
+
+    h.emit_event = [this](const std::string& event, const json::Value& payload) {
+        std::function<void(const std::string&, const json::Value&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.broadcast_event;
+        }
+        if (fn) fn(event, payload);
+    };
+    h.subscribe = [this, plugin_id](const std::string& event,
+                                    std::function<void(const json::Value&)> handler) -> bool {
+        if (event.empty() || !handler) return false;
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (auto& s : event_subs_) {
+            if (s.plugin_id == plugin_id && s.event == event) {
+                s.handler = std::move(handler);
+                return true;
+            }
+        }
+        event_subs_.push_back(EventSub{plugin_id, event, std::move(handler)});
+        return true;
+    };
+    return h;
+}
+
+bool PluginManager::kv_read_locked_path(const std::string& plugin_id, json::Value& out) const {
+    out = json::Value::make_obj();
+    if (base_dir_.empty() || !is_valid_plugin_id(plugin_id)) return false;
+    std::string raw;
+    if (!read_text_file(base_dir_ + "/" + plugin_id + "/kv.json", raw) || raw.empty()) return false;
+    json::Value parsed;
+    if (!json::Parser::parse(raw, parsed) || !parsed.is_obj()) return false;
+    out = std::move(parsed);
+    return true;
+}
+
+bool PluginManager::kv_write_path(const std::string& plugin_id, const json::Value& obj) const {
+    if (base_dir_.empty() || !is_valid_plugin_id(plugin_id)) return false;
+    const std::string dir = base_dir_ + "/" + plugin_id;
+    if (!ensure_dir_p(dir)) return false;
+    return write_text_atomic(dir + "/kv.json", obj.dump(2) + "\n", 0600);
+}
+
+bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
+    HttpRoute route;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (const auto& rt : http_routes_) {
+            if (rt.method == req.method && rt.path == req.path) {
+                route = rt;
+                found = true;
+                break;
+            }
         }
     }
+    if (!found) return false;
 
-    Value root = Value::make_obj();
-    root["ok"] = Value::make_bool(true);
-    root["repo"] = Value::make_str(r);
-    root["branch"] = Value::make_str(b);
-    root["submitUrl"] = Value::make_str(kDefaultSubmitUrl);
-    root["catalogFetchedAt"] = Value::make_int(catalog_fetched_at_);
-    root["catalogSource"] = Value::make_str(catalog_source_);
-    root["catalogError"] = Value::make_str(catalog_error_);
-    root["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
-    root["enabledCount"] = Value::make_int(enabled_cnt);
-    root["catalogCount"] = Value::make_int(static_cast<int64_t>(cat_arr.arr_val.size()));
-    root["installed"] = std::move(installed_arr);
-    root["catalog"] = std::move(cat_arr);
-    return root;
+    // Routes stay registered for the daemon's lifetime; a disabled plugin must not act on them.
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.id == route.plugin_id) {
+                enabled = rec.enabled;
+                break;
+            }
+        }
+    }
+    if (!enabled) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin is disabled\"}", 409);
+        return true;
+    }
+
+    // Same-origin policy mirrors /api/plugins/* POST endpoints.
+    if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"cross-origin request blocked\"}", 403);
+        return true;
+    }
+    if (req.body.size() > 64 * 1024) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"body too large (max 64 KiB)\"}", 413);
+        return true;
+    }
+
+    struct Task {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        HttpResponse res;
+    };
+    // Each call runs on its own thread so a slow handler cannot stall the HTTP server; handlers
+    // that overran their budget are detached, so cap how many may still be running and track them for stop().
+    {
+        std::lock_guard<std::mutex> hlk(http_handlers_mu_);
+        if (stopping_.load() || http_handlers_in_flight_ >= 4) {
+            out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin handlers busy\"}", 503);
+            return true;
+        }
+        ++http_handlers_in_flight_;
+    }
+    auto task = std::make_shared<Task>();
+    PluginHost::HttpHandler handler = route.handler;
+    std::thread th([this, task, handler, req]() {
+        HttpResponse r;
+        try {
+            r = handler(req);
+        } catch (const std::exception& e) {
+            json::Value err = json::Value::make_obj();
+            err["ok"] = json::Value::make_bool(false);
+            err["error"] = json::Value::make_str(std::string("plugin exception: ") + e.what());
+            r = HttpResponse::json(err.dump(-1), 500);
+        } catch (...) {
+            r = HttpResponse::json("{\"ok\":false,\"error\":\"plugin exception\"}", 500);
+        }
+        {
+            std::lock_guard<std::mutex> lk(task->mu);
+            task->res = std::move(r);
+            task->done = true;
+            task->cv.notify_all();
+        }
+        {
+            std::lock_guard<std::mutex> hlk(http_handlers_mu_);
+            --http_handlers_in_flight_;
+            if (http_handlers_in_flight_ <= 0) http_handlers_cv_.notify_all();
+        }
+    });
+    bool ok = false;
+    {
+        std::unique_lock<std::mutex> lk(task->mu);
+        ok = task->cv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return task->done; });
+        if (ok) out = task->res;
+    }
+    if (th.joinable()) {
+        if (ok) {
+            th.join();
+        } else {
+            // Handler exceeded the 2 s budget: detach and answer 504. The plugin worker may finish later.
+            th.detach();
+            out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin handler timeout\"}", 504);
+            LOGW("Plugins", "HTTP handler for %s exceeded 2 s", route.path.c_str());
+        }
+    }
+    return true;
+}
+
+void PluginManager::tick_natives(int64_t now_ms) {
+    {
+        std::lock_guard<std::mutex> lk(tick_mu_);
+        if (last_native_tick_ms_ != 0 && now_ms - last_native_tick_ms_ < 1000) return;
+        last_native_tick_ms_ = now_ms;
+    }
+    std::vector<std::shared_ptr<INativePlugin>> natives;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.enabled && rec.native) natives.push_back(rec.native);
+        }
+    }
+    for (const auto& n : natives) {
+        try {
+            n->on_tick(now_ms);
+        } catch (...) {
+            LOGW("Plugins", "Native plugin tick threw (id=%s)", n->id().c_str());
+        }
+    }
+}
+
+void PluginManager::dispatch_event(const std::string& event, const json::Value& payload) {
+    std::vector<EventHandler> handlers;
+    {
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (const auto& s : event_subs_) {
+            if (s.event == event) handlers.push_back(s.handler);
+        }
+    }
+    for (const auto& fn : handlers) {
+        try {
+            fn(payload);
+        } catch (...) {
+            LOGW("Plugins", "Event subscriber threw for %s", event.c_str());
+        }
+    }
 }
 
 } // namespace openstation

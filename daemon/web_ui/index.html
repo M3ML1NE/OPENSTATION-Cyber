@@ -3,48 +3,46 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CyberStation Max — Панель управления</title>
+  <title>OpenStation Max — Панель управления</title>
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+  <link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/panel.css" />
+  <link rel="stylesheet" href="/house.css" />
+  <link rel="stylesheet" href="/settings.css" />
 </head>
 <body>
-  <!-- SVG LIQUID GLASS DISPLACEMENT FILTER (from Petr Knoll / FreeFrontend) -->
-  <svg style="display: none">
-    <filter id="lg-dist" x="0%" y="0%" width="100%" height="100%">
-      <feTurbulence type="fractalNoise" baseFrequency="0.008 0.008" numOctaves="2" seed="92" result="noise" />
-      <feGaussianBlur in="noise" stdDeviation="2" result="blurred" />
-      <feDisplacementMap in="SourceGraphic" in2="blurred" scale="70" xChannelSelector="R" yChannelSelector="G" />
-    </filter>
-  </svg>
   <div class="app">
     <aside class="sidebar">
       <div class="brand">
-        <div class="logo-dot"></div>
-        <div class="brand-text">
-          <h1>CyberStation Max</h1>
-          <div class="sub" id="sysSubtitle">Подключение...</div>
-        </div>
+        <img src="/apple-touch-icon.png" alt="" width="36" height="36" style="border-radius:10px;display:block;flex-shrink:0;" />
+        <span>OpenStation <strong>Max</strong></span>
       </div>
 
       <nav class="side-nav" id="tabNav" aria-label="Разделы">
-        <button class="tab active" data-tab="music" data-title="Музыка">
+        <div class="nav-group-title">Управление</div>
+        <button class="tab active" data-tab="overview" data-title="Моя станция"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg><span>Главная</span></button>
+        <button class="tab" data-tab="music" data-title="Музыка и таймеры">
           <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>
-          <span>Музыка</span>
+          <span>Музыка и таймеры</span>
         </button>
-        <button class="tab" data-tab="remote" data-title="Пульт и Приложения">
+        <button class="tab" data-tab="remote" data-title="Пульт и приложения">
           <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="8.5" r="2.5"/><path d="M10 15h4M10 18h4"/></svg>
           <span>Пульт</span>
         </button>
         <button class="tab" data-tab="alice" data-title="Алиса" id="sideTabAlice">
-          <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>
+          <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 11v2m4-6v10m4-14v18m4-12v6m4-10v14m4-9v4" stroke-width="2.6"/></svg>
           <span class="js-ast-name">Алиса</span>
         </button>
-        <button class="tab" data-tab="sound" data-title="Звук и Подсветка">
+        <button class="tab" data-tab="home" data-title="Устройства и сценарии">
+          <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+          <span>Устройства и сценарии</span>
+        </button>
+        <div class="nav-group-title">Настройки</div>
+        <button class="tab" data-tab="sound" data-title="Звук и подсветка">
           <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v16M12 4v16M19 4v16M3 14h4M10 8h4M17 16h4"/></svg>
           <span>Звук и подсветка</span>
-        </button>
-        <button class="tab" data-tab="home" data-title="Умный дом">
-          <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
-          <span>Умный дом</span>
         </button>
         <button class="tab" data-tab="plugins" data-title="Плагины">
           <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l3 3h4v4l3 3-3 3v4h-4l-3 3-3-3H5v-4l-3-3 3-3V5h4z"/></svg>
@@ -57,33 +55,54 @@
       </nav>
 
       <div class="mini-player mini-side">
-        <img class="mini-cover" data-mini="cover" src="https://images.unsplash.com/photo-1619983081593-e2ba5b543168?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=400" alt="" />
-        <div class="mini-meta">
+        <img class="mini-cover" data-mini="cover" src="/sprites/vinyl.png" alt="" title="Открыть плеер" />
+        <div class="mini-meta" title="Открыть плеер">
           <span class="mini-title" data-mini="title">Моя волна</span>
           <span class="mini-artist" data-mini="artist">Яндекс Музыка</span>
         </div>
         <div class="mini-progress"><div data-mini="progress"></div></div>
         <div class="mini-ctrls">
-              <button class="icon-btn" data-mini-cmd="btnMusicPrev" aria-label="Предыдущий трек"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h2v14H7zM20 5v14L10 12z"/></svg></button>
+          <button class="icon-btn" data-mini-cmd="btnMusicLike" data-mini="like" aria-label="Мне нравится" title="Мне нравится"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button>
+          <button class="icon-btn" data-mini-cmd="btnMusicPrev" aria-label="Предыдущий трек"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h2v14H7zM20 5v14L10 12z"/></svg></button>
           <button class="icon-btn mini-play" data-mini-cmd="btnMusicPlayPause" data-mini="play" aria-label="Пауза или воспроизведение"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg></button>
           <button class="icon-btn" data-mini-cmd="btnMusicNext" aria-label="Следующий трек"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M15 5h2v14h-2zM4 5v14l10-7z"/></svg></button>
+          <button class="icon-btn" data-mini-cmd="btnMusicShuffle" data-mini="shuffle" aria-label="Перемешать" title="Перемешать" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg></button>
         </div>
       </div>
     </aside>
 
     <div class="main">
       <header class="appbar">
-        <h1 class="page-title" id="pageTitle">Музыка</h1>
-        <div class="badges">
-          <span class="badge" id="badgeVol">Громкость: --%</span>
-          <button class="btn btn-sm btn-danger" id="btnQuickMute">Микрофон: ВКЛ</button>
-          <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)">ᛒ Bluetooth: ВЫКЛ</button>
-          <button class="btn btn-sm" id="btnQuickAirplay" title="Приёмник AirPlay 2 (включить / выключить)">📡 AirPlay: …</button>
-          <button class="btn btn-sm btn-accent" id="btnQuickAlice">Алиса: Спит</button>
-          <button class="btn btn-sm" id="btnQuickMusic">🌊 Моя волна</button>
-          <button class="btn btn-sm btn-ota" id="badgeOtaUpdate" style="display:none;">⬇ Обновление</button>
-          <button class="btn btn-sm btn-accent" id="btnOpenWizard">✨ Мастер</button>
-        </div>
+        <h1 class="page-title" id="pageTitle">Моя станция</h1>
+        <button type="button" class="bar-action" id="findSettings" aria-label="Найти настройку" aria-haspopup="dialog">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+          <span>Найти настройку</span>
+        </button>
+        <button type="button" class="bar-action" id="badgeOtaUpdate" style="display:none;" aria-label="Доступно обновление" title="Доступно обновление"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Обновление</button>
+        <details id="quickMenu">
+          <summary class="bar-action" aria-label="Управление">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
+            <span>Управление</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="quick-menu">
+            <div class="nav-group-title" id="modeTitle">Какие настройки показывать</div>
+            <div class="seg-group" id="panelMode" role="group" aria-labelledby="modeTitle">
+              <button type="button" class="seg" data-level="simple">Основные</button>
+              <button type="button" class="seg" data-level="full">Все настройки</button>
+            </div>
+            <div class="nav-group-title">Быстрые действия</div>
+            <div class="badges">
+              <button type="button" class="btn btn-sm" id="badgeVol" aria-haspopup="dialog" aria-controls="volumeDialog" disabled>Громкость —</button>
+              <button type="button" class="btn btn-sm" id="btnQuickMute">Микрофон</button>
+              <button type="button" class="btn btn-sm" id="btnQuickBt" title="Подключить телефон по Bluetooth">Bluetooth</button>
+              <button type="button" class="btn btn-sm" id="btnQuickAlice">Алиса</button>
+              <button type="button" class="btn btn-sm" id="btnQuickMusic">Моя волна</button>
+              <button type="button" class="btn btn-sm btn-newyear" id="btnQuickNewYear" title="Снег на экране, гирлянда, рассказ Алисы и праздничная музыка">Новый год</button>
+              <button type="button" class="btn btn-sm" id="btnOpenWizard">Мастер настройки <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+            </div>
+          </div>
+        </details>
       </header>
 
       <div class="conn-banner" id="connBanner" role="status" hidden>
@@ -98,10 +117,91 @@
 
       <main class="content">
       <!-- TAB 1: MUSIC & TIMERS -->
-      <section class="panel active" id="tab-music">
+      <section class="panel active" id="tab-overview">
+        <div class="dash-top">
+          <span id="dashDevice" role="status">Подключение…</span>
+          <button class="btn btn-sm" id="dashEdit"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m10 11 8.5-8.5a2.1 2.1 0 0 1 3 3L13 14l-4 1Z"/></svg>Настроить</button>
+        </div>
+        <nav class="dash-links" aria-label="Быстрый доступ">
+          <button type="button" data-goto="home" data-target="houseDevices"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10V6l8-4 8 4v4"/><rect x="3" y="13" width="7" height="8" rx="2"/><rect x="14" y="13" width="7" height="8" rx="2"/></svg>Устройства</button>
+          <button type="button" data-goto="home" data-target="housePresets"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="6"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke-width="1"/></svg>Сценарии</button>
+          <button type="button" data-goto="sound" data-target="ringModes"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17c0-3-4-3-4-8a7 7 0 0 1 14 0c0 5-4 5-4 8ZM10 21h4"/></svg>Подсветка</button>
+        </nav>
+        <div id="dashGrid">
+          <article data-widget="music" class="dash-tile dash-music">
+            <button id="dashCover" data-goto="music" aria-label="Открыть музыку"><img id="dashArt" hidden alt=""></button>
+            <div class="dash-meta">
+              <small id="dashSource">Яндекс Музыка</small>
+              <strong data-mini="title">Моя волна</strong>
+              <span data-mini="artist">Яндекс Музыка</span>
+              <div class="dash-track"><div data-mini="progress"></div></div>
+              <div class="dash-controls">
+                <button data-fire="btnMusicPrev" aria-label="Предыдущий трек"><svg viewBox="0 0 24 24"><path d="M7 5h2v14H7zM20 5v14L10 12z"/></svg></button>
+                <button data-fire="btnMusicPlayPause" data-mini="play" aria-label="Играть или приостановить"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg></button>
+                <button data-fire="btnMusicNext" aria-label="Следующий трек"><svg viewBox="0 0 24 24"><path d="M15 5h2v14h-2zM4 5v14l10-7z"/></svg></button>
+              </div>
+            </div>
+          </article>
+          <article data-widget="volume" class="dash-tile dash-volume">
+            <div class="row-between"><label for="dashVol">Громкость</label><button id="dashMute" type="button" data-fire="volSilence" aria-label="Выключить звук" disabled><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="sound-waves" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5a10 10 0 0 1 0 14"/><path class="sound-off" d="m16 9 6 6m-6 0 6-6"/></svg><span id="dashMuteLabel">Без звука</span></button></div>
+            <button type="button" id="dashPercent" aria-haspopup="dialog" aria-controls="volumeDialog" disabled>—</button>
+            <div class="dash-fader"><button data-step="-5" aria-label="Тише">−</button><input id="dashVol" type="range" min="0" max="100" value="0"><button data-step="5" aria-label="Громче">+</button></div>
+          </article>
+          <div data-widget="quick" class="dash-four">
+            <button data-fire="btnQuickMute"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-3 0h6"/></svg>Микрофон<small id="dashMic">—</small></button>
+            <button data-fire="btnQuickBt"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12-6 4V2l6 4L6 18"/></svg>Bluetooth<small id="dashBt">—</small></button>
+            <button data-fire="btnQuickAlice"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 11v2m4-6v10m4-14v18m4-12v6m4-10v14m4-9v4" stroke-width="2.6"/></svg><span class="js-ast-name">Алиса</span><small id="dashTalk">Спросить</small></button>
+            <button data-goto="music" data-target="tmKind"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="14" r="8"/><path d="M12 6V2m-3 0h6m4 6 2-2m-9 8 3-3"/></svg>Таймер<small>Создать</small></button>
+          </div>
+          <article data-widget="tv" class="dash-tile dash-tv">
+            <small>Телевизор</small>
+            <button data-open="tvLayout"><span>Главный экран ТВ</span> <b>›</b></button>
+            <button data-open="tvMarket"><span>Магазин приложений</span> <b>›</b></button>
+            <button data-goto="remote"><span>Открыть пульт</span> <b>›</b></button>
+          </article>
+          <button data-widget="screen" class="dash-tile dash-screen" data-goto="sound" data-target="faceStudio">
+            <span><small>Экран станции</small><strong id="dashScreenMode">Часы</strong><span>Настроить ›</span></span>
+            <canvas width="300" height="192" id="dashMatrix" aria-label="Пример экрана"></canvas>
+          </button>
+        </div>
+      </section>
+      <dialog id="dashDialog" class="panel-sheet"><div class="row-between"><h2>Главный экран</h2><button class="btn" data-close>Готово</button></div>
+        <p class="hint">Выберите, что показывать на главной. Стрелками можно менять порядок. Изменения сохраняются в этом браузере.</p><div id="widgetList"></div>
+        <button class="btn" id="resetWidgets">Сбросить расположение</button>
+      </dialog>
+      <dialog id="morePanel" class="panel-sheet"><div class="row-between"><h2>Ещё</h2><button class="btn" data-close>Закрыть</button></div><div id="moreButtons"></div></dialog>
+      <dialog id="tvLayout" class="panel-sheet">
+        <div class="row-between"><h2>Главный экран ТВ</h2><button class="btn" data-close>Закрыть</button></div>
+        <p id="layoutMsg" role="status"></p>
+        <div id="tvForm" hidden>
+          <div class="tv-scroll">
+          <label for="tvTheme">Обои</label><select id="tvTheme"></select>
+          <div id="tvMock"><div id="tvLeft"></div><strong>12:48</strong><div id="tvRight"></div></div>
+          <div id="tvWidgets"></div>
+          <h3>Приложения</h3><p class="hint">Маркет всегда первый. Выберите порядок остальных и отключите ненужные плитки.</p>
+          <div id="tvApps"></div>
+          </div>
+          <button class="btn btn-accent sheet-save" id="tvApply">Применить на ТВ</button>
+        </div>
+      </dialog>
+      <dialog id="tvMarket" class="panel-sheet">
+        <div class="row-between"><h2>Магазин</h2><button class="btn" data-close>Закрыть</button></div>
+        <div class="shop-head"><input type="search" id="marketSearch" placeholder="Поиск приложений" aria-label="Поиск приложений">
+          <button class="btn" id="marketRefresh">Проверить</button></div>
+        <div class="seg-group" id="marketFilter"><button class="seg active" data-filter="all">Все</button><button class="seg" data-filter="update">Обновления</button><button class="seg" data-filter="installed">Мои</button></div>
+        <p id="marketMsg" class="hint"></p><p id="marketProgress" role="status"></p><div id="marketList"></div>
+      </dialog>
+      <section class="panel" id="tab-music">
+        <div class="tv-tools">
+          <a class="btn btn-accent" href="/connect.html">OpenStation Connect</a>
+          <a class="btn" href="/connect.html#station">Приём и ночь</a>
+          <a class="btn" href="/connect.html?guest">Гостевая очередь</a>
+        </div>
         <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Музыкальный сервис">
           <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
+          <button class="seg" type="button" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
           <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
+          <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
         </div>
         <div id="musicYandexLogin">
         <div class="card login-card" id="musicLoginCard" hidden style="margin-bottom:18px;">
@@ -109,7 +209,7 @@
           <h2>Подключите Яндекс Музыку</h2>
           <p class="hint">Откройте вход по QR-коду на ТВ-экране станции или вставьте OAuth-токен — Моя волна, лайки и треки появятся здесь и на телевизоре.</p>
           <div class="btn-row center-row" style="margin-bottom:12px;">
-            <button class="btn btn-accent" id="btnMusicTvLogin" type="button">📺 Открыть вход на ТВ (QR)</button>
+            <button class="btn btn-accent" id="btnMusicTvLogin" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Открыть вход на ТВ (QR)</button>
           </div>
           <div class="input-send-row" style="width:100%;">
             <input type="password" id="musicLoginOAuthInput" placeholder="Или вставьте OAuth-токен (y0_...) / ссылку" autocomplete="off" />
@@ -126,18 +226,79 @@
             </div>
           </div>
         </div>
+        <div class="card" id="musicPlugin" hidden></div>
         <iframe id="musicSpotify" title="Плеер и каталог Spotify" hidden></iframe>
+        <iframe id="musicSoundCloud" title="Плеер и каталог SoundCloud" hidden></iframe>
+        <div id="musicRadio" hidden>
+          <div class="card radio-card">
+            <div class="radio-hero-head">
+              <div style="min-width:0;flex:1 1 14rem;overflow-wrap:anywhere;">
+                <h2 class="radio-now-title" id="radioNowStation">Интернет-радио</h2>
+                <div class="radio-now-sub" id="radioNowTrack">Выберите станцию из списка или найдите в мире</div>
+              </div>
+              <div class="radio-transport">
+                <button class="btn btn-sm" id="btnRadioPrev" type="button" title="Предыдущая станция"><img class="sp-ico" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+                <button class="btn btn-sm btn-accent" id="btnRadioToggle" type="button"><img class="sp-ico" src="/sprites/play.svg" alt="" aria-hidden="true" /> Играть</button>
+                <button class="btn btn-sm" id="btnRadioStop" type="button">Стоп</button>
+                <button class="btn btn-sm" id="btnRadioNext" type="button" title="Следующая станция"><img class="sp-ico" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
+                <button class="btn btn-sm" id="btnRadioFav" type="button" title="В избранное">☆</button>
+                <button class="btn btn-sm" id="btnRadioTv" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> ТВ</button>
+              </div>
+            </div>
+            <div class="status-banner" id="radioStatusBanner">Выберите радиостанцию · «Алиса, включи радио Маяк»</div>
+
+            <div class="seg-group radio-pills" id="radioGenreFilter" aria-label="Жанры радио">
+              <button class="seg active" type="button" data-genre="all">Все</button>
+              <button class="seg" type="button" data-genre="fav">★ Избранное</button>
+              <button class="seg" type="button" data-genre="Поп">Поп</button>
+              <button class="seg" type="button" data-genre="Рок">Рок</button>
+              <button class="seg" type="button" data-genre="Электроника">Электроника</button>
+              <button class="seg" type="button" data-genre="Джаз">Джаз</button>
+              <button class="seg" type="button" data-genre="Чилл">Чилл</button>
+              <button class="seg" type="button" data-genre="Ретро">Ретро</button>
+              <button class="seg" type="button" data-genre="Шансон">Шансон</button>
+              <button class="seg" type="button" data-genre="Новости">Новости</button>
+              <button class="seg" type="button" data-genre="Свои">Свои</button>
+              <button class="seg" type="button" data-genre="online"><img class="sp-ico" src="/sprites/globe.svg" alt="" aria-hidden="true" /> Мир (поиск)</button>
+            </div>
+
+            <div class="input-send-row" style="margin-bottom: 12px;">
+              <input type="text" id="radioSearchInput" placeholder="Фильтр по названию или поиск в каталоге Radio-Browser..." />
+              <button class="btn btn-sm btn-accent" id="btnRadioOnlineSearch" type="button"><img class="sp-ico" src="/sprites/search.svg" alt="" aria-hidden="true" /> Найти в мире</button>
+            </div>
+
+            <div class="radio-list" id="radioStationList">
+              <div class="hint">Загрузка каталога радиостанций...</div>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;">
+              <span class="hint" id="radioCatalogMeta"></span>
+              <button class="btn btn-sm" id="btnRadioResetDefaults" type="button" hidden>Вернуть скрытые встроенные</button>
+            </div>
+
+            <details class="adv-details" style="margin-top: 12px;">
+              <summary>+ Добавить свою радиостанцию / поток (HTTP / HTTPS / M3U / PLS / M3U8)</summary>
+              <div class="adv-details-body">
+                <div class="grid-2-tight">
+                  <div class="form-row"><label for="radioAddName">Название</label><input type="text" id="radioAddName" placeholder="Моё радио" maxlength="96" /></div>
+                  <div class="form-row"><label for="radioAddGenre">Жанр (необязательно)</label><input type="text" id="radioAddGenre" placeholder="Чилл" maxlength="40" /></div>
+                </div>
+                <div class="input-send-row with-actions" style="margin-top: 8px;">
+                  <input type="url" id="radioAddUrl" placeholder="https://example.org/stream.mp3" />
+                  <button class="btn btn-sm btn-accent" id="btnRadioAdd" type="button">Добавить</button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
         <div class="grid-2" id="musicYandexGrid">
           <div class="stack" id="musicMain">
-            <!-- LIQUID GLASS MUSIC PLAYER -->
+            <!-- Music player -->
             <div class="glass-container glass-container--rounded glass-container--large player-glass-card">
-              <div class="glass-filter"></div>
-              <div class="glass-overlay"></div>
-              <div class="glass-specular"></div>
               <div class="glass-content glass-content--inline">
                 <div class="player">
                   <div class="player__thumb">
-                    <img class="player__img" id="playerCoverImg" src="https://images.unsplash.com/photo-1619983081593-e2ba5b543168?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=400" alt="Track Cover" />
+                    <img class="player__img" id="playerCoverImg" src="/sprites/vinyl.png" alt="Обложка" />
                     <div class="player__legend">
                       <h3 class="player__legend__title" id="playerTrackTitle">Моя волна</h3>
                       <span class="player__legend__sub-title" id="playerTrackArtist">Яндекс Музыка</span>
@@ -168,6 +329,16 @@
                         <path d="M500.5 231.4l-192-160C287.9 54.2 256 68.6 256 96v82.9L80 32.2C59.4 15 27.5 29.4 27.5 56.8v402.4c0 27.4 31.9 41.8 52.5 24.6L256 333.1V416c0 27.4 31.9 41.8 52.5 24.6l192-160c15.3-12.8 15.3-36.4 0-49.2z"/>
                       </svg>
                     </div>
+
+                    <button class="player__btn" id="btnMusicShuffle" type="button" title="Перемешать" aria-label="Перемешать" aria-pressed="false">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="16 3 21 3 21 8"/>
+                        <line x1="4" y1="20" x2="21" y2="3"/>
+                        <polyline points="21 16 21 21 16 21"/>
+                        <line x1="15" y1="15" x2="21" y2="21"/>
+                        <line x1="4" y1="4" x2="9" y2="9"/>
+                      </svg>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -177,12 +348,12 @@
             <div class="card">
               <div class="status-banner" id="musicStatusBanner">Ожидание состояния плеера...</div>
               <div class="btn-row" style="margin-bottom: 12px; margin-top: 10px;">
-                <button class="btn btn-sm btn-accent" id="btnMusicWave">🌊 Моя волна</button>
-                <button class="btn btn-sm" id="btnWaveEnergetic">🔥 Бодрая</button>
-                <button class="btn btn-sm" id="btnWaveJoy">😊 Весёлая</button>
-                <button class="btn btn-sm" id="btnWaveCalm">🌙 Спокойная</button>
-                <button class="btn btn-sm" id="btnWaveSad">🌧 Грустная</button>
-                <button class="btn btn-sm" id="btnMusicLikedList">♥ Лайки</button>
+                <button class="btn btn-sm btn-accent" id="btnMusicWave"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Моя волна</button>
+                <button class="btn btn-sm" id="btnWaveEnergetic"><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Бодрая</button>
+                <button class="btn btn-sm" id="btnWaveJoy"><img class="sp-ico" src="/sprites/joy.svg" alt="" aria-hidden="true" /> Весёлая</button>
+                <button class="btn btn-sm" id="btnWaveCalm"><img class="sp-ico" src="/sprites/moon.svg" alt="" aria-hidden="true" /> Спокойная</button>
+                <button class="btn btn-sm" id="btnWaveSad"><img class="sp-ico" src="/sprites/rain.svg" alt="" aria-hidden="true" /> Грустная</button>
+                <button class="btn btn-sm" id="btnMusicLikedList"><img class="sp-ico" src="/sprites/heart_fill.svg" alt="" aria-hidden="true" /> Лайки</button>
                 <button class="btn btn-sm" id="btnLaunchMusic" style="margin-left: auto;">Экран ТВ</button>
               </div>
               <div class="input-send-row">
@@ -219,14 +390,17 @@
                 <div id="tmAlarmFields" hidden>
                   <div class="grid-2-tight">
                     <div class="form-row"><label for="alTime">Время</label><input type="time" id="alTime" value="07:30" /></div>
-                    <div class="form-row"><label for="alSound">Звук</label><select id="alSound"><option value="wave">Моя волна</option><option value="calm">Спокойная волна</option><option value="chime">Мелодия станции</option></select></div>
+                    <div class="form-row"><label for="alSound">Звук</label><select id="alSound"><option value="wave">Моя волна</option><option value="calm">Спокойная волна</option><option value="chime">Мелодия станции</option><option value="music">Музыка или радио</option></select></div>
                   </div>
+                  <div class="form-row" id="alMusicRow" hidden><label for="alMusicQuery">Музыка / радио</label><input type="text" id="alMusicQuery" placeholder="Например: Европа Плюс или Би-2" /></div>
                   <div class="days" id="alDays">
                     <button class="seg active" data-day="0" type="button">Пн</button><button class="seg active" data-day="1" type="button">Вт</button><button class="seg active" data-day="2" type="button">Ср</button><button class="seg active" data-day="3" type="button">Чт</button><button class="seg active" data-day="4" type="button">Пт</button><button class="seg" data-day="5" type="button">Сб</button><button class="seg" data-day="6" type="button">Вс</button>
                   </div>
+                  <div class="form-row toggle-row"><label for="alMorning">Плавное пробуждение</label><input type="checkbox" id="alMorning" /></div>
+                  <p class="hint" style="margin-top:-4px; margin-bottom:12px;">Тёплый свет нарастает 45 секунд. На экране станции появятся планы из названия и погода, если она обновлялась за последние два часа.</p>
                   <div class="form-row"><label for="alLabel">Название</label><input type="text" id="alLabel" placeholder="Подъём" /></div>
                 </div>
-                <button class="btn btn-accent" id="btnTmAdd" type="button">Добавить</button>
+                <button class="btn btn-accent" id="btnTmAdd" type="button">Запустить таймер</button>
                 <p class="hint" id="tmVoiceHint">Или голосом: «Алиса, разбуди меня в 7:30 по будням».</p>
               </div>
             </div>
@@ -236,6 +410,7 @@
 
       <!-- TAB 2: TV REMOTE & APPS -->
       <section class="panel" id="tab-remote">
+        <div class="tv-tools"><button class="btn" data-open="tvLayout">Главный экран ТВ</button><button class="btn btn-accent" data-open="tvMarket">Магазин приложений</button></div>
         <div class="grid-2">
           <div class="stack">
             <div class="card">
@@ -255,9 +430,10 @@
               <div class="apps-grid" id="appsGrid">Загрузка...</div>
 
               <div class="apk-installer">
-                <input type="file" id="apkFileInput" accept=".apk,application/vnd.android.package-archive" style="display:none;" />
+                <!-- iOS Files may disable APKs when filtered by MIME/extension. Validate after selection. -->
+                <input type="file" id="apkFileInput" style="display:none;" />
                 <div class="apk-dropzone" id="apkDropzone" tabindex="0" role="button" aria-label="Установить APK на станцию">
-                  <div class="apk-dropzone-icon">📦</div>
+                  <div class="apk-dropzone-icon"><img class="sp-ico sp-ico-lg" src="/sprites/apk.svg" alt="" aria-hidden="true" /></div>
                   <div class="apk-dropzone-meta">
                     <div class="apk-dropzone-title">Установить приложение (.apk)</div>
                     <div class="hint">Перетащите файл сюда или выберите APK с устройства (до 160 МБ)</div>
@@ -287,13 +463,13 @@
             <div id="remoteDpadWrap">
               <div class="dpad">
                 <div></div>
-                <button class="btn dpad-btn" data-key="up">▲</button>
+                <button class="btn dpad-btn" data-key="up" aria-label="Вверх"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_up.svg" alt="" aria-hidden="true" /></button>
                 <div></div>
-                <button class="btn dpad-btn" data-key="left">◀</button>
+                <button class="btn dpad-btn" data-key="left" aria-label="Влево"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_left.svg" alt="" aria-hidden="true" /></button>
                 <button class="btn dpad-btn btn-accent" data-key="center">OK</button>
-                <button class="btn dpad-btn" data-key="right">▶</button>
+                <button class="btn dpad-btn" data-key="right" aria-label="Вправо"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_right.svg" alt="" aria-hidden="true" /></button>
                 <div></div>
-                <button class="btn dpad-btn" data-key="down">▼</button>
+                <button class="btn dpad-btn" data-key="down" aria-label="Вниз"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_down.svg" alt="" aria-hidden="true" /></button>
                 <div></div>
               </div>
             </div>
@@ -302,7 +478,7 @@
               <div class="touchpad-surface" id="touchpadSurface">
                 <div class="touchpad-cursor-badge" id="touchpadStateBadge">Готов</div>
                 <div class="touchpad-hint">
-                  <div class="touchpad-hint-title">🖱 Сенсорная панель (Мышь ТВ)</div>
+                  <div class="touchpad-hint-title"><img class="sp-ico" src="/sprites/touchpad.svg" alt="" aria-hidden="true" /> Сенсорная панель (Мышь ТВ)</div>
                   <div class="hint">Проведите для курсора · Тап — ЛКМ · 2 пальца — ПКМ / скролл</div>
                 </div>
               </div>
@@ -310,8 +486,8 @@
                 <button class="btn btn-sm" id="btnMouseLeft" type="button">ЛКМ</button>
                 <button class="btn btn-sm" id="btnMouseDouble" type="button">2×ЛКМ</button>
                 <button class="btn btn-sm" id="btnMouseRight" type="button">ПКМ</button>
-                <button class="btn btn-sm" id="btnScrollUp" type="button">↑ Скролл</button>
-                <button class="btn btn-sm" id="btnScrollDown" type="button">↓ Скролл</button>
+                <button class="btn btn-sm" id="btnScrollUp" type="button"><img class="sp-ico" src="/sprites/arrow_up.svg" alt="" aria-hidden="true" /> Скролл</button>
+                <button class="btn btn-sm" id="btnScrollDown" type="button"><img class="sp-ico" src="/sprites/arrow_down.svg" alt="" aria-hidden="true" /> Скролл</button>
               </div>
               <div class="form-row" style="margin-top: 10px; margin-bottom: 8px;">
                 <label>Чувствительность курсора <span id="lblTouchSens">1.5×</span></label>
@@ -326,24 +502,23 @@
               <button class="btn btn-sm" data-key="search">Поиск</button>
             </div>
             <div class="btn-row center-row">
-              <button class="btn btn-sm" data-key="prev">⏮</button>
-              <button class="btn btn-sm" data-key="play_pause">⏯ Пауза</button>
-              <button class="btn btn-sm" data-key="next">⏭</button>
+              <button class="btn btn-sm" data-key="prev" aria-label="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+              <button class="btn btn-sm" data-key="play_pause"><img class="sp-ico" src="/sprites/play_pause.svg" alt="" aria-hidden="true" /> Пауза</button>
+              <button class="btn btn-sm" data-key="next" aria-label="Следующий трек"><img class="sp-ico sp-ico-btn" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
             </div>
             <div class="btn-row center-row">
               <button class="btn btn-sm" data-key="vol_down">Громк −</button>
               <button class="btn btn-sm" data-key="mute">Без звука</button>
               <button class="btn btn-sm" data-key="vol_up">Громк +</button>
-              <button class="btn btn-sm btn-danger" data-cec="standby" type="button">Выключить ТВ</button>
+              <button class="btn btn-sm btn-danger" data-key="power" type="button"><img class="sp-ico" src="/sprites/power.svg" alt="" aria-hidden="true" /> Сон / Вкл</button>
             </div>
 
-            <h3>Штатный BLE-пульт (YNDX) и Bluetooth</h3>
+            <h3>Пульт станции и Bluetooth</h3>
             <div class="btn-row">
-              <button class="btn btn-sm" id="btnPairBleRemote" type="button">🔗 Поиск / переподключение</button>
-              <button class="btn btn-sm" id="btnForgetBleRemote" type="button">🧹 Сбросить память</button>
-              <button class="btn btn-sm btn-accent" id="btnFindBleRemote" type="button">🔊 Найти пульт (Зуммер)</button>
-              <button class="btn btn-sm" id="btnRemoteBtToggle" type="button">ᛒ BT-колонка</button>
-              <button class="btn btn-sm" id="btnRemoteAirplayToggle" type="button">📡 AirPlay 2</button>
+              <button class="btn btn-sm" id="btnPairBleRemote" type="button"><img class="sp-ico" src="/sprites/link.svg" alt="" aria-hidden="true" /> Поиск / переподключение</button>
+              <button class="btn btn-sm" id="btnForgetBleRemote" type="button"><img class="sp-ico" src="/sprites/broom.svg" alt="" aria-hidden="true" /> Сбросить память</button>
+              <button class="btn btn-sm btn-accent" id="btnFindBleRemote" type="button"><img class="sp-ico" src="/sprites/speaker.svg" alt="" aria-hidden="true" /> Найти пульт (Зуммер)</button>
+              <button class="btn btn-sm" id="btnRemoteBtToggle" type="button"><img class="sp-ico" src="/sprites/bluetooth.svg" alt="" aria-hidden="true" /> BT-колонка</button>
             </div>
 
             <h3>Управление телевизором (HDMI)</h3>
@@ -366,24 +541,27 @@
               <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                 <span class="badge" id="badgeAgentMode">Агент: выкл</span>
                 <span class="badge" id="badgeWakeWord">Голос: --</span>
+                <span class="badge" id="badgeSpeakerProfile">Собеседник: --</span>
               </div>
             </div>
-            <div class="status-banner" id="aliceStatusBanner">Инициализация...</div>
+            <div class="status-banner" id="aliceStatusBanner">Подключение…</div>
+            <button type="button" class="btn btn-accent" id="goToVoiceKey" hidden>Ввести ключ</button>
 
             <div class="btn-row">
               <button class="btn btn-accent" id="btnAliceTrigger">Разбудить Алису</button>
+              <button class="btn btn-newyear" id="btnNewYearMood" type="button">❄ Новогоднее настроение</button>
               <button class="btn btn-danger" id="btnAliceStop">Остановить диалог</button>
             </div>
 
             <div class="input-send-row" style="margin-top: 12px;">
-              <input type="text" id="aliceTextPrompt" placeholder="Написать Алисе текстом (ответит голосом)..." />
+              <input type="text" id="aliceTextPrompt" aria-label="Сообщение ассистенту" placeholder="Написать Алисе текстом (ответит голосом)..." />
               <button class="btn btn-accent" id="btnAliceSendText">Отправить</button>
             </div>
 
             <!-- LIVE MIC & VQE DSP MONITOR -->
             <div class="mic-diag-box" style="margin-top: 16px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
-                <span style="font-weight: 600; font-size: 0.88rem; color: #f1f5f9;">🎙 Захват звука</span>
+                <span style="font-weight: 600; font-size: 0.88rem; color: #f1f5f9;"><img class="sp-ico" src="/sprites/mic.svg" alt="" aria-hidden="true" /> Звук с микрофона</span>
                 <span class="badge badge-accent" id="badgeMicDsp">Ожидание</span>
               </div>
               <div class="vu-meter-wrap">
@@ -392,9 +570,9 @@
                   <div class="vu-meter-peak" id="vuMeterPeak" style="left: 12%;"></div>
                 </div>
                 <div class="vu-labels">
-                  <span>Тишина (~50)</span>
-                  <span>Разговорная речь (300-800)</span>
-                  <span>Пик (&gt;2k)</span>
+                  <span>Тишина (~150)</span>
+                  <span>Разговорная речь (800-3k)</span>
+                  <span>Пик (&gt;8k)</span>
                 </div>
               </div>
               <div class="grid-3-tight" style="margin-top:8px;">
@@ -412,9 +590,14 @@
                 </div>
               </div>
               <div class="hint" id="micDiagHint" style="display:none; margin-top:8px; color:#f87171;"></div>
+              <div class="input-send-row" id="micDiagActions" style="display:none; margin-top:8px; flex-wrap:wrap;">
+                <button class="btn btn-sm btn-accent" id="btnRecoverAudio" type="button">Перезапустить аудиослужбу Android</button>
+                <button class="btn btn-sm" id="btnSwitchDirectAlsa" type="button">Переключить на прямой ALSA</button>
+              </div>
             </div>
 
             <h3>История общения</h3>
+            <div class="dialog-box" id="searchSources" hidden aria-live="polite"></div>
             <div class="alice-live-box" id="aliceLiveBox" style="display:none;">
               <div class="live-line user" id="aliceLiveUser"></div>
               <div class="live-line model" id="aliceLiveModel"></div>
@@ -424,16 +607,107 @@
             </div>
           </div>
 
+          <div class="card" id="assistantRoute">
+            <h2>Обработка запросов</h2>
+            <div class="form-row">
+              <label for="astRouting">Режим встроенного ассистента</label>
+              <select id="astRouting">
+                <option value="live">Gemini Live (прямой голосовой ИИ)</option>
+                <option value="pc">Локальный ИИ на домашнем ПК (облачное распознавание речи)</option>
+                <option value="cloud">Сторонняя облачная модель (DeepSeek / GLM / Qwen / OpenAI)</option>
+              </select>
+            </div>
+            <p class="hint" id="astRouteHint"></p>
+            <div id="astPcFields" hidden>
+              <div class="form-row">
+                <label for="astPcAddress">Адрес ПК и порт</label>
+                <input type="text" id="astPcAddress" placeholder="192.168.1.20:1234" autocomplete="off" />
+              </div>
+              <div class="form-row">
+                <label for="astPcModel">Название модели на ПК</label>
+                <input type="text" id="astPcModel" placeholder="Имя из списка моделей сервера" autocomplete="off" />
+              </div>
+              <p class="hint">Нужен сервер с API OpenAI по HTTP в доверенной домашней сети. Станция добавит /v1/chat/completions. Текст передаётся без шифрования.</p>
+            </div>
+            <div id="astCloudFields" hidden>
+              <div class="form-row">
+                <label for="astCloudProvider">Провайдер</label>
+                <select id="astCloudProvider">
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="glm">GLM (Z.ai)</option>
+                  <option value="qwen">Qwen (Alibaba Cloud)</option>
+                  <option value="openai">OpenAI</option>
+                </select>
+              </div>
+              <div id="astWorkspaceRow" hidden>
+                <div class="form-row">
+                  <label for="astCloudWorkspace">ID пространства и регион</label>
+                  <input id="astCloudWorkspace" maxlength="96" placeholder="ws-abc.ap-southeast-1" autocomplete="off" />
+                </div>
+                <p class="hint">Скопируйте часть адреса перед .maas.aliyuncs.com из кабинета Model Studio.</p>
+              </div>
+              <div class="form-row">
+                <label for="astCloudModel">ID модели</label>
+                <input id="astCloudModel" maxlength="128" placeholder="Из кабинета провайдера" autocomplete="off" />
+              </div>
+              <div class="form-row">
+                <label for="astCloudKey">Ключ API</label>
+                <input id="astCloudKey" type="password" maxlength="512" autocomplete="new-password" />
+              </div>
+              <p class="hint">Используйте доверенную сеть. Панель передаёт ключ на колонку по HTTP. Запросы к провайдеру идут по HTTPS и могут быть платными. При смене провайдера или пространства укажите новый ключ.</p>
+              <button type="button" class="btn primary" id="astCloudSave">Сохранить модель и ключ</button>
+              <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
+            </div>
+            <p class="hint" id="astRouteStatus" role="status"></p>
+            <h2>Семейные профили</h2>
+            <p class="hint">Выбирайте профиль вручную. У каждого свой голос Gemini и заметки. Профили доступны всем, у кого есть доступ к панели.</p>
+            <div class="form-row">
+              <label for="listenerPick">Активный профиль</label>
+              <select id="listenerPick"><option>Общий</option></select>
+            </div>
+            <button type="button" class="btn btn-sm" id="listenerAdd">Создать профиль</button>
+            <div id="listenerDelete"></div>
+          </div>
+
           <div class="card">
             <h2 id="astSettingsTitle">Настройки Алисы</h2>
+            <div class="hint">Поиск использует OpenAI, если указан его ключ. Без него — Google с ключом Gemini. Доступность зависит от квоты поискового сервиса.</div>
             <div class="form-row">
-              <input type="hidden" id="astName" value="Алиса" />
-              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
-                <label style="margin:0;">Слово активации и обучение (WakeWord)</label>
-                <a class="btn btn-sm" id="btnOpenWakewordTab" href="#" target="_blank" rel="noopener">Открыть отдельно (:8780) ↗</a>
+              <label for="astName">Имя и слово активации</label>
+              <div class="input-send-row">
+                <input type="text" id="astName" maxlength="32" placeholder="Алиса" value="Алиса" />
+                <button class="btn btn-sm btn-accent" id="btnApplyAstName" type="button">Применить</button>
               </div>
-              <iframe id="wakewordFrame" title="WakeWord" style="width:100%; height:640px; border:1px solid rgba(255,255,255,0.14); border-radius:14px; background:#0f172a;"></iframe>
-              <div class="hint" style="margin-top:6px;">Запись, обучение, порог и история срабатываний (кнопки «Правильное» / «Ложное») работают прямо здесь.</div>
+              <div class="seg-group" id="astNamePresets" style="margin-top:8px;">
+                <button class="seg active" type="button" data-aname="Алиса" data-gender="female">Алиса</button>
+                <button class="seg" type="button" data-aname="Джарвис" data-gender="male">Джарвис</button>
+                <button class="seg" type="button" data-aname="Пятница" data-gender="female">Пятница</button>
+                <button class="seg" type="button" data-aname="Макс" data-gender="male">Макс</button>
+              </div>
+              <div class="hint" id="astNameHint">Ассистент сразу переключает фразу активации, голос и подачу ответов.</div>
+            </div>
+
+            <div class="form-row" id="astWakePhraseRow">
+              <label>Слово активации (штатный споттер)</label>
+              <div class="seg-group" id="astWakePhrasePresets">
+                <button class="seg active" type="button" data-wphrase="alisa">Алиса</button>
+                <button class="seg" type="button" data-wphrase="yandex">Яндекс</button>
+              </div>
+              <div class="hint">Одновременно работает только выбранное слово. Доступно для имени «Алиса».</div>
+            </div>
+
+            <div class="form-row">
+              <label>Голос ответа</label>
+              <select id="astVoice">
+                <option value="Aoede">Aoede (женский, мягкий)</option>
+                <option value="Kore">Kore (женский, яркий)</option>
+                <option value="Leda">Leda (женский, живой)</option>
+                <option value="Zephyr">Zephyr (лёгкий)</option>
+                <option value="Puck">Puck (мужской, бодрый)</option>
+                <option value="Charon">Charon (мужской, глубокий)</option>
+                <option value="Fenrir">Fenrir (мужской, энергичный)</option>
+                <option value="Orus">Orus (мужской, ровный)</option>
+              </select>
             </div>
 
             <div class="form-row">
@@ -443,11 +717,58 @@
             </div>
 
             <div class="form-row">
+              <label for="captureMode">Режим захвата микрофона</label>
+              <select id="captureMode">
+                <option value="aaudio">Авто / AAudio VQE + WebRTC NS (по умолчанию)</option>
+                <option value="alsa_16ch">ALSA 16ch + WebRTC AEC3 + NS (прямой захват)</option>
+                <option value="alsa_pcm1">ALSA 16ch + WebRTC AEC3 (принудительно pcmC0D1c)</option>
+              </select>
+              <div class="hint">В AAudio аппаратный VQE и WebRTC AEC3 подавляют эхо голоса станции. В ALSA 16ch AEC3 получает звук динамиков через обратный канал.</div>
+            </div>
+
+            <div class="grid-2-tight">
+              <div class="toggle-row">
+                <label for="nsEnable">Шумоподавление WebRTC NS2<div class="hint">Снижает гул и шипение. На частотах, где слышна речь, фильтр работает мягче.</div></label>
+                <input type="checkbox" id="nsEnable" checked />
+              </div>
+              <div class="toggle-row">
+                <label for="aecEnable">Эхоподавление WebRTC AEC3<div class="hint">В AAudio подстраивается под задержку звука OpenStation. В ALSA использует обратный канал динамиков, если он доступен.</div></label>
+                <input type="checkbox" id="aecEnable" checked />
+              </div>
+            </div>
+
+            <div class="grid-2-tight">
+              <div class="form-row">
+                <label for="pdmGain">Усиление PDM микрофонов (аппаратное)</label>
+                <select id="pdmGain">
+                  <option value="0">0 (0 дБ · минимальное)</option>
+                  <option value="1">1 (+6 дБ · очень тихо)</option>
+                  <option value="2">2 (+12 дБ · заводское)</option>
+                  <option value="3">3 (+18 дБ · оптимально без перегруза)</option>
+                  <option value="4">4 (+24 дБ · высокое, риск перегруза)</option>
+                  <option value="5">5 (+30 дБ · очень высокое)</option>
+                  <option value="6">6 (+36 дБ · максимум)</option>
+                </select>
+                <div class="hint">Значение 3 удваивает полезный сигнал по всем 7 микрофонам без клиппинга.</div>
+              </div>
+              <div class="form-row">
+                <label for="pdmFilter">PDM-фильтр НЧ</label>
+                <select id="pdmFilter">
+                  <option value="0">0 — Стандарт (широкий)</option>
+                  <option value="1">1 — Лёгкий срез гула</option>
+                  <option value="2">2 — Речевой диапазон</option>
+                  <option value="3">3 — Сильный срез НЧ</option>
+                  <option value="4">4 — Узкий (шумная комната)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
               <label>Местоположение (для прогноза погоды)</label>
-              <div class="input-send-row">
+              <div class="input-send-row with-actions">
                 <input type="text" id="locCity" placeholder="Автоопределение по IP..." />
-                <button class="btn btn-sm" id="btnDetectLocation" type="button">📍 По IP</button>
-                <button class="btn btn-sm" id="btnTestWeather" type="button">☀️ Погода</button>
+                <button class="btn btn-sm" id="btnDetectLocation" type="button"><img class="sp-ico" src="/sprites/pin.svg" alt="" aria-hidden="true" /> По IP</button>
+                <button class="btn btn-sm" id="btnTestWeather" type="button"><img class="sp-ico" src="/sprites/sun.svg" alt="" aria-hidden="true" /> Погода</button>
               </div>
               <div class="hint" id="weatherTestResult" style="margin-top:4px;"></div>
               <div class="hint">Часовой пояс: откройте на ТВ «Настройки → Дата и время». В автоматическом режиме он определяется по IP (VPN может повлиять на результат); для ручного выбора выключите автоматический часовой пояс.</div>
@@ -461,6 +782,9 @@
               <div class="input-send-row" style="margin-top:8px;">
                 <input type="text" id="newMemoryNote" placeholder="Добавить факт («Любимый чай: зелёный»)..." />
                 <button class="btn btn-sm btn-accent" id="btnAddMemoryNote" type="button">+ Запомнить</button>
+              </div>
+              <div>
+                <button class="btn btn-sm" id="clearMemoryNotes" type="button">Очистить память профиля</button>
               </div>
             </div>
 
@@ -479,40 +803,60 @@
             <div class="hint" id="aliceTestResult" style="margin-top:6px;"></div>
 
             <details class="adv-details">
-              <summary>Инженерные параметры OpenAI / Omniroute</summary>
+              <summary>Инженерные параметры ассистента</summary>
               <div class="adv-details-body">
                 <div class="form-row toggle-row">
-                  <label>Включить Алису</label>
+                  <label for="astEnabled">Включить ассистента</label>
                   <input type="checkbox" id="astEnabled" checked />
                 </div>
 
+                <!-- The key field is shared by both backends; app.js sets its label and
+                     placeholder from assistant.providers[] of the active provider. -->
                 <div class="form-row">
-                  <label>Характер и инструкции (системный промпт Omniroute)</label>
+                  <label for="astApiKey" id="astApiKeyLabel">Gemini API Key</label>
+                  <div class="input-send-row">
+                    <input type="password" id="astApiKey" placeholder="AIza... или AQ.Ab8..." autocomplete="off" />
+                    <button class="btn btn-sm" id="btnToggleKeyVis" type="button">Показать</button>
+                  </div>
+                  <span id="astOpenAiWarning" class="hint warn" hidden style="margin-top:4px; color:#fde68a;"></span>
+                </div>
+
+                <div class="form-row">
+                  <label>Характер и инструкции (системный промпт)</label>
                   <div class="seg-group" id="astPromptPresets" style="margin-bottom:8px;">
                     <button class="seg" type="button" data-preset="universal">Универсальная</button>
                     <button class="seg" type="button" data-preset="concise">Краткая и чёткая</button>
                     <button class="seg" type="button" data-preset="witty">Дружелюбная с юмором</button>
                   </div>
-                  <textarea id="astPrompt" rows="4"></textarea>
+                  <textarea id="astPrompt" rows="3"></textarea>
                 </div>
 
                 <div class="grid-2-tight">
                   <div class="form-row toggle-row">
-                    <label>Откликаться на «<span class="js-ast-name">Алиса</span>»</label>
+                    <label for="astWakeEn">Откликаться на «<span class="js-ast-name">Алиса</span>»</label>
                     <input type="checkbox" id="astWakeEn" checked />
                   </div>
                   <div class="form-row toggle-row">
-                    <label>Звуковой отклик</label>
+                    <label for="astChime">Звуковой отклик</label>
                     <input type="checkbox" id="astChime" checked />
                   </div>
                 </div>
 
                 <div class="form-row toggle-row">
                   <div>
-                    <label for="astQuickCommands">Команды без обращения</label>
-                    <div class="hint">Громче, тише, на паузу, продолжи, следующий трек, открой YouTube.</div>
+                    <label for="astQuickMusic">Команды без имени во время музыки</label>
+                    <div class="hint">«Стоп» и «Следующая» при включённом голосовом отклике.</div>
                   </div>
-                  <input type="checkbox" id="astQuickCommands" checked />
+                  <input type="checkbox" id="astQuickMusic" checked />
+                </div>
+
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astWakeGuard">Защита от ложных пробуждений</label>
+                    <div class="hint">В режиме KWS реже реагирует на похожие слова и упоминания имени в разговоре. Чувствительность команды «стоп» сохраняется.</div>
+                    <div class="hint" id="astWakeStats"></div>
+                  </div>
+                  <input type="checkbox" id="astWakeGuard" checked />
                 </div>
 
                 <div class="form-row toggle-row">
@@ -523,74 +867,64 @@
                   <input type="checkbox" id="astQuietWhisper" />
                 </div>
 
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astSpeakerRecognition">Распознавание голоса (М / Ж / ребёнок)</label>
+                    <div class="hint">Локально определяет мужской, женский или детский голос для адаптации тона.</div>
+                  </div>
+                  <input type="checkbox" id="astSpeakerRecognition" checked />
+                </div>
+
                 <div class="grid-2-tight">
                   <div class="form-row">
-                    <label>Режим ассистента</label>
+                    <label for="astMode">Режим ассистента</label>
                     <select id="astMode">
-                      <option value="gemini">Gemini Live (WebSocket + Wyoming TTS)</option>
-                      <option value="omniroute">Omniroute (OpenAI-compatible + Wyoming TTS)</option>
+                      <option value="gemini">Встроенный ассистент</option>
+                      <option value="openai">ChatGPT (OpenAI Realtime)</option>
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
+                    <div class="hint" id="astModeHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
                   </div>
                   <div class="form-row">
-                    <label>Голос синтеза речи (TTS)</label>
-                    <div class="status-banner ok" style="margin:0; padding:8px 10px;">alena_piper_ep119 (фиксирован)</div>
+                    <label for="astModel" id="astModelLabel">Модель Gemini Live</label>
+                    <input type="text" id="astModel" value="gemini-3.8-live" />
+                    <div class="hint" id="astModelHint">Идентификатор модели Gemini Live; доступность зависит от выбранного API.</div>
                   </div>
                 </div>
 
-                <div id="geminiSettings" hidden>
+                <!-- Blocks marked data-provider are shown by app.js only for the active
+                     backend (gemini | openai). -->
+                <div data-provider="openai" style="display:none;">
                   <div class="form-row">
-                    <label>Gemini API Key</label>
-                    <div class="input-send-row">
-                      <input type="password" id="astGeminiKey" placeholder="AIza..." autocomplete="off" />
-                      <button class="btn btn-sm" id="btnToggleGeminiKeyVis" type="button">Показать</button>
-                    </div>
+                    <label for="astOpenAiModel">Выбрать модель</label>
+                    <select id="astOpenAiModel">
+                      <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini</option>
+                      <option value="gpt-realtime-2.1">gpt-realtime-2.1</option>
+                    </select>
+                    <div class="hint">Подставляет имя модели в поле «Модель OpenAI Realtime» выше; свою модель можно ввести вручную. Список моделей приходит от станции.</div>
                   </div>
-                  <div class="form-row">
-                    <label>Модель Gemini Live</label>
-                    <input type="text" id="astGeminiModel" placeholder="gemini-3.8-live" value="gemini-3.8-live" />
+                  <div class="form-row toggle-row">
+                    <div>
+                      <label for="astOpenAiTranscription">Транскрипция реплик</label>
+                      <div class="hint">Текст вашей речи и ответа в истории диалога. Отключите, чтобы не тратить токены на расшифровку.</div>
+                    </div>
+                    <input type="checkbox" id="astOpenAiTranscription" checked />
+                  </div>
+                  <!-- Hidden until the daemon reports providers[].routeSupported === true:
+                       otherwise the user would configure a relay the daemon ignores. -->
+                  <div class="form-row" id="astOpenAiProxyRow" style="display:none;">
+                    <label for="astOpenAiProxyHost" id="astOpenAiProxyLabel">Соединение с OpenAI (свой SNI-прокси)</label>
+                    <input type="text" id="astOpenAiProxyHost" placeholder="host:port" value="" autocomplete="off" />
+                    <div class="hint" id="astOpenAiProxyHint"></div>
                   </div>
                 </div>
 
-                <div id="omnirouteSettings">
+                <div data-provider="gemini">
                   <div class="form-row">
-                    <label>Omniroute Base URL (/v1)</label>
-                    <input type="text" id="astOmniUrl" placeholder="http://192.168.1.10:4040/v1" />
-                  </div>
-                  <div class="form-row">
-                    <label>Omniroute API Key</label>
-                    <div class="input-send-row">
-                      <input type="password" id="astOmniKey" placeholder="Bearer API key (опционально для прокси)" autocomplete="off" />
-                      <button class="btn btn-sm" id="btnToggleOmniKeyVis" type="button">Показать</button>
-                    </div>
-                  </div>
-                  <div class="grid-2-tight">
-                    <div class="form-row">
-                      <label>Модель Omniroute</label>
-                      <div class="input-send-row">
-                        <input type="text" id="astOmniModel" list="astOmniModelList" placeholder="nvidia/nvidia/nemotron-3-ultra-550b-a55b" style="flex:1;" />
-                        <datalist id="astOmniModelList"></datalist>
-                        <button class="btn btn-sm" id="btnRefreshOmniModels" type="button">Список</button>
-                      </div>
-                    </div>
-                    <div class="form-row">
-                      <label>Макс. токенов ответа</label>
-                      <input type="number" id="astOmniMaxTokens" min="32" max="4096" value="320" />
-                    </div>
-                  </div>
-                </div>
-
-                <div id="ttsSharedSettings">
-                  <div class="grid-2-tight">
-                    <div class="form-row">
-                      <label>Wyoming TTS Host (mTLS)</label>
-                      <input type="text" id="astTtsHost" placeholder="192.168.1.10" />
-                    </div>
-                    <div class="form-row">
-                      <label>Wyoming TTS Port</label>
-                      <input type="number" id="astTtsPort" min="1" max="65535" value="10200" />
-                    </div>
+                    <label for="astProxyHost" id="astProxyLabel">Соединение с Gemini</label>
+                    <input type="text" id="astProxyHost" placeholder="smart-auto" value="smart-auto" />
+                    <div class="hint">smart-auto — автоматический выбор адреса через Smart DNS. Можно указать свой сервер; пустое поле отключает запасной маршрут.</div>
                   </div>
                 </div>
 
@@ -607,12 +941,26 @@
 
                 <div class="grid-2-tight">
                   <div class="form-row toggle-row">
-                    <label>Защита от эха (и перебивание по VQE)</label>
+                    <div>
+                      <label for="astEchoGuard">Защита от эха</label>
+                      <div class="hint">Подавляет эхо ответа станции; способ перебивания выбирается отдельно.</div>
+                    </div>
                     <input type="checkbox" id="astEchoGuard" checked />
                   </div>
-                  <div class="form-row toggle-row">
-                    <label>Поиск Google (платный тариф)</label>
-                    <input type="checkbox" id="astSearch" />
+                  <div class="form-row">
+                    <label for="astVoiceBargeIn">Голосовое перебивание агента</label>
+                    <select id="astVoiceBargeIn" aria-describedby="astVoiceBargeInHint">
+                      <option value="full">Полное</option>
+                      <option value="commands" selected>По командам</option>
+                      <option value="off">Выкл.</option>
+                    </select>
+                    <div class="hint" id="astVoiceBargeInHint" aria-live="polite">Обращение по выбранному имени прерывает ответ; имя + «стоп» завершает диалог. Произвольная речь ответ не прерывает.</div>
+                  </div>
+                  <div data-provider="gemini">
+                    <div class="form-row toggle-row">
+                      <label>Поиск Google (платный тариф)</label>
+                      <input type="checkbox" id="astSearch" />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -661,8 +1009,20 @@
             </div>
 
             <div class="form-row">
-              <label>Усиление баса (Bass Boost) <span id="lblBassBoost">20%</span></label>
+              <label>Бас <span id="lblBassBoost">20%</span></label>
               <input type="range" id="bassBoost" min="0" max="100" step="5" value="20" />
+            </div>
+
+            <div class="form-row">
+              <label>Стартовая громкость (%)</label>
+              <input type="number" id="startupVolume" min="0" max="100" step="1" value="2" />
+              <div class="hint">Громкость после включения станции или перезапуска демона; при первом звуке плавно нарастает до последней установленной. Применяется при следующем запуске демона.</div>
+            </div>
+
+            <div class="form-row">
+              <label>Не громче при включении (%)</label>
+              <input type="number" id="startupMaxVolume" min="1" max="100" step="1" value="30" />
+              <div class="hint">После включения станции громкость не поднимется выше этого значения, даже если перед выключением было громче. Дальше её можно прибавить как обычно.</div>
             </div>
 
             <details class="adv-details" id="detailsEq10">
@@ -702,7 +1062,7 @@
             </details>
 
             <details class="adv-details" id="detailsSpeakerTest">
-              <summary>🔊 Проверка динамиков (Тестовые тоны)</summary>
+              <summary><span><img class="sp-ico" src="/sprites/speaker.svg" alt="" aria-hidden="true" /> Проверка динамиков (Тестовые тоны)</span></summary>
               <div class="adv-details-body">
                 <p class="hint">Проверка работоспособности каждого усилителя и динамика станции (сабвуфер, СЧ-динамики, твитеры).</p>
                 <div class="btn-row" style="margin-top: 8px;">
@@ -710,7 +1070,7 @@
                   <button class="btn btn-sm" id="btnTestSpeech" type="button">СЧ Речь (1000 Гц)</button>
                   <button class="btn btn-sm" id="btnTestHigh" type="button">ВЧ Твитеры (8000 Гц)</button>
                   <button class="btn btn-sm" id="btnTestSweep" type="button">Свип (20-15k Гц)</button>
-                  <button class="btn btn-sm btn-accent" id="btnTestChime" type="button">🔔 Чайм Алисы</button>
+                  <button class="btn btn-sm btn-accent" id="btnTestChime" type="button"><img class="sp-ico" src="/sprites/bell.svg" alt="" aria-hidden="true" /> Чайм Алисы</button>
                 </div>
                 <div class="hint" id="toneStatusText" style="margin-top:6px;"></div>
               </div>
@@ -738,6 +1098,7 @@
                   <button class="seg" data-mode="music">Музыка</button>
                   <button class="seg" data-mode="off">Выкл</button>
                 </div>
+                <p class="hint" id="ringOffHint" style="margin-top:8px;">В режиме «Выкл» кольцо не светится в покое, но загорается при активации Алисы, громкости, Bluetooth и уведомлениях.</p>
               </div>
 
               <div class="grid-2-tight">
@@ -759,42 +1120,6 @@
               <div class="form-row toggle-row">
                 <label>Автояркость по освещению</label>
                 <input type="checkbox" id="ringAutoBrightness" checked />
-              </div>
-
-              <div class="form-row toggle-row">
-                <label>Ночной режим</label>
-                <input type="checkbox" id="nightModeEnabled" />
-              </div>
-
-              <div id="nightModeSettings" hidden style="padding-left:10px; border-left:2px solid rgba(255,255,255,.12); margin-bottom:10px;">
-                <div class="form-row toggle-row">
-                  <label>Гасить верхнее кольцо ночью</label>
-                  <input type="checkbox" id="nightDisableRing" checked />
-                </div>
-                <div class="form-row toggle-row">
-                  <label>Включать по датчику света (люкс)</label>
-                  <input type="checkbox" id="nightUseLux" checked />
-                </div>
-                <div class="grid-2-tight">
-                  <div class="form-row">
-                    <label>Начало ночи</label>
-                    <input type="time" id="nightStartTime" value="23:00" />
-                  </div>
-                  <div class="form-row">
-                    <label>Конец ночи</label>
-                    <input type="time" id="nightEndTime" value="07:00" />
-                  </div>
-                </div>
-                <div class="grid-2-tight">
-                  <div class="form-row">
-                    <label>Яркость экрана ночью (%)</label>
-                    <input type="number" id="nightScreenBri" min="1" max="100" value="18" />
-                  </div>
-                  <div class="form-row">
-                    <label>Макс. громкость ассистента (%)</label>
-                    <input type="number" id="nightMaxVol" min="10" max="100" value="28" />
-                  </div>
-                </div>
               </div>
 
               <details class="adv-details">
@@ -819,16 +1144,17 @@
             </div>
 
             <div class="card">
-              <h2>Передний экранчик</h2>
+              <h2>Экран станции</h2>
               <div class="row-between" style="gap:10px; margin-bottom:14px; flex-wrap:wrap;">
-                <div class="status-banner" id="fb5StatusBanner" style="margin:0; flex:1;">Проверка экранчика...</div>
-                <button class="btn btn-sm" id="btnRecoverScreen" type="button" title="Принудительно переинициализировать матрицу (fb5)">🔧 Восстановить (fb5)</button>
+                <div class="status-banner" id="fb5StatusBanner" style="margin:0; flex:1;">Проверяем экран…</div>
+                <button class="btn btn-sm" id="btnRecoverScreen" type="button" title="Перезапустить экран станции"><img class="sp-ico" src="/sprites/wrench.svg" alt="" aria-hidden="true" /> Восстановить (fb5)</button>
               </div>
 
               <div class="form-row">
                 <label>Что показывать</label>
                 <select id="scrMode">
                   <option value="clock">Часы (ЧЧ:ММ)</option>
+                  <option value="face">Лицо Алисы</option>
                   <option value="text">Бегущая строка</option>
                   <option value="spectrum">Аудио-спектр</option>
                   <option value="snake">Змейка</option>
@@ -836,6 +1162,27 @@
                 </select>
               </div>
 
+              <div id="faceStudio" class="panel-box">
+                <div class="row-between"><strong>Предпросмотр экрана</strong><button class="btn btn-sm" id="previewPause">Пауза</button></div>
+                <canvas width="300" height="192" id="faceMatrix" aria-label="Предпросмотр экрана 25 на 16"></canvas>
+                <div class="seg-group"><button class="seg active" id="previewScene">Экран</button><button class="seg" id="previewFace">Диалог</button></div>
+                <p class="hint" id="previewHint"></p>
+                <a class="btn" href="/connect.html#editor">Редактор персонажей</a>
+                <label for="scrFace">Лицо на экране и в диалогах</label>
+                <select id="scrFace">
+                  <option value="auto">Из профиля персонажа</option><option value="pixels">Мой рисунок</option><option value="classic">Классика</option>
+                  <option value="humanoid">Гуманоид</option><option value="cyber_demon">Кибердемон</option>
+                  <option value="symbiote">Симбиот</option><option value="cat">Кот</option>
+                  <option value="robot">Робот</option><option value="kawaii">Каваи</option>
+                </select>
+                <div class="face-checks">
+                  <label><input id="scrBackground" type="checkbox" checked>Фон симбиота</label>
+                  <label><input id="scrGlitches" type="checkbox" checked>Помехи кибердемона</label>
+                  <label><input id="scrEmotions" type="checkbox" checked>Эмоции</label>
+                  <label><input id="scrEffects" type="checkbox" checked>Эффекты</label>
+                </div>
+                <p class="hint">Настройки лиц сохраняются сразу. Для постоянного показа выберите «Лицо» в поле выше.</p>
+              </div>
               <div class="grid-2-tight">
                 <div class="form-row">
                   <label>Стиль часов</label>
@@ -876,9 +1223,47 @@
                 <input type="checkbox" id="autoMusicVisualizer" checked />
               </div>
 
+              <div class="form-row toggle-row">
+                <label>Показывать часы в спящем режиме</label>
+                <input type="checkbox" id="scrSleepClock" checked />
+              </div>
+
+              <div class="form-row toggle-row">
+                <label>Показывать таймер на экране</label>
+                <input type="checkbox" id="scrTimerCountdown" checked />
+              </div>
+
+              <div id="nightScheduleBox">
+                <div class="form-row toggle-row">
+                  <label for="nightEnabled">Не беспокоить по расписанию</label>
+                  <input type="checkbox" id="nightEnabled" />
+                </div>
+                <div class="grid-2-tight">
+                  <div class="form-row">
+                    <label for="nightStart">Начало</label>
+                    <input type="time" id="nightStart" value="23:00" />
+                  </div>
+                  <div class="form-row">
+                    <label for="nightEnd">Окончание</label>
+                    <input type="time" id="nightEnd" value="06:00" />
+                  </div>
+                </div>
+                <div class="grid-2-tight">
+                  <div class="form-row">
+                    <label for="nightLight">Яркость часов и кольца (%)</label>
+                    <input type="number" id="nightLight" min="0" max="100" value="0" />
+                  </div>
+                  <div class="form-row">
+                    <label for="nightVolume">Предел громкости (%)</label>
+                    <input type="number" id="nightVolume" min="1" max="100" value="25" />
+                  </div>
+                </div>
+                <p class="hint">По часам станции. 0% полностью выключает часы и подсветку в выбранное время; при обращении к Алисе и таймерах экран ненадолго загорается.</p>
+              </div>
+
               <div class="form-row">
                 <label>Текст для бегущей строки</label>
-                <div class="input-send-row">
+                <div class="input-send-row with-actions">
                   <input type="text" id="scrText" maxlength="80" value="OPEN STATION MAX" />
                   <button class="btn btn-sm btn-accent" id="btnFlashScreenText" type="button">Показать</button>
                   <button class="btn btn-sm" id="btnScreenPixelTest" type="button" title="Залить весь экран для проверки диодов">Тест диодов</button>
@@ -897,7 +1282,7 @@
               </div>
 
               <details class="adv-details">
-                <summary>Дополнительные параметры экранчика</summary>
+                <summary>Другие настройки экрана</summary>
                 <div class="adv-details-body">
                   <div class="form-row toggle-row">
                     <label>Автояркость по освещению</label>
@@ -916,6 +1301,104 @@
 
       <!-- TAB 5: SMART HOME (HOME ASSISTANT) -->
       <section class="panel" id="tab-home">
+        <div id="homeStudio">
+          <div class="card house-block">
+            <div class="row-between"><h2>Сценарии дома</h2><button class="btn btn-sm" id="houseRefresh">Обновить</button></div>
+            <div class="house-presets" id="housePresets"></div>
+            <div class="hint" id="houseHint">Настройте действия для каждого сценария. После сохранения его можно запустить кнопкой или голосом.</div>
+            <div id="houseError" role="alert"></div>
+          </div>
+          <div class="house-columns">
+            <div class="card house-block">
+              <div class="row-between"><h2>Автоматизации</h2><button id="ruleNew" class="btn btn-accent">+ Создать</button></div>
+              <p class="hint">Правила выполняются на станции, даже когда браузер закрыт.</p>
+              <div id="rulesList"></div>
+              <details id="ruleLog"><summary>Последние запуски</summary><div id="houseLog"></div></details>
+            </div>
+            <div class="card house-block">
+              <div class="row-between"><h2>Датчики</h2><select id="houseRange" aria-label="Период"><option value="24">Сутки</option><option value="168">Неделя</option></select></div>
+              <p class="hint" id="houseEmpty">Показания появятся после первого отчёта Zigbee или синхронизации с Home Assistant.</p>
+              <div id="sensorBox" hidden>
+                <select id="houseSensor" aria-label="Датчик" aria-describedby="sensorName"></select>
+                <div id="sensorName" class="hint" hidden></div>
+                <div class="row-between"><strong id="sensorValue"></strong><span id="sensorAge" class="hint"></span></div>
+                <div id="chartArea"><svg id="houseChart" viewBox="0 0 360 156" role="img" aria-label="История показаний"></svg>
+                  <div class="hint" id="chartCaption"></div></div>
+                <div class="house-buttons"><button id="sensorDisplay" class="btn">На экран станции</button><button id="sensorRule" class="btn">+ Правило</button></div>
+              </div>
+            </div>
+          </div>
+          <h2 id="houseDevices">Устройства дома</h2>
+          <div class="card house-block" id="houseXiaomi">
+            <div class="row-between"><h2>Xiaomi и Aqara</h2><span class="badge" id="miCount">—</span></div>
+            <p class="hint">Подключите устройство через Zigbee или добавьте интеграцию Xiaomi или Aqara в Home Assistant.</p>
+            <label class="house-toggle"><input type="checkbox" id="houseHA">Использовать устройства Home Assistant в правилах и графиках</label>
+            <div id="houseHAStatus" class="hint"></div><div id="miList"></div>
+          </div>
+          <dialog id="ruleDialog" class="panel-sheet">
+            <div class="row-between"><h2 id="editorTitle">Новое правило</h2><button id="ruleClose" class="btn">Отмена</button></div>
+            <form id="ruleForm">
+              <div class="rule-body">
+                <label>Название<input id="ruleName" type="text" maxlength="40" placeholder="Например, свет в прихожей" required></label>
+                <label>Когда запускать<select id="ruleTrigger">
+                  <option value="manual">Кнопкой или голосом</option><option value="time">По времени</option>
+                  <option value="sensor">По показанию датчика</option>
+                </select></label>
+                <div id="ruleSchedule" hidden><label>По часам станции<input id="ruleTime" type="time" value="21:00"></label><div id="weekdays"></div></div>
+                <div id="ruleCondition" hidden>
+                  <label>Источник<select id="ruleSource"></select></label>
+                  <div class="house-buttons"><select aria-label="Условие" id="ruleTest"></select><input id="ruleThreshold" aria-label="Порог" type="number" step="any" value="25"></div>
+                  <p class="hint" id="ruleSensorHint"></p>
+                </div>
+                <p id="triggerHint" class="hint"></p>
+                <h3>Действия</h3><div id="ruleSteps"></div>
+                <button type="button" class="btn btn-sm" id="stepAdd">+ Действие</button>
+                <label class="house-toggle"><input id="ruleEnabled" type="checkbox" checked>Правило включено</label>
+              </div>
+              <p id="ruleError" role="alert"></p>
+              <button type="submit" class="btn btn-accent" id="ruleSave">Сохранить</button>
+            </form>
+            <datalist id="presetSpeech"><option value="Добро пожаловать домой"></option><option value="Спокойной ночи"></option><option value="Режим кино включён"></option><option value="Дверь открыта"></option><option value="Обнаружено движение"></option><option value="В комнате жарко"></option><option value="В комнате прохладно"></option><option value="Высокая влажность"></option><option value="Высокая потребляемая мощность"></option></datalist>
+          </dialog>
+        </div>
+        <div class="card" id="zigbeeCard" style="margin-bottom:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <h2>Встроенный Zigbee 3.0 хаб</h2>
+            <span class="badge" id="zbBadge">Проверка...</span>
+          </div>
+          <p class="hint" id="zbMetaHint" style="margin-bottom:10px;">Поиск встроенного радиомодуля Zigbee...</p>
+          <div class="btn-row" id="zbControlsRow" style="margin-top:0; align-items:center; flex-wrap:wrap; gap:8px;">
+            <button class="btn btn-sm btn-accent" id="btnZbPermitJoin" type="button">Поиск устройств (120с)</button>
+            <label for="zbChannelSelect" style="font-size:0.82rem; color:#94a3b8; margin-left:6px;">Канал:</label>
+            <select id="zbChannelSelect" style="width:auto; min-width:84px;">
+              <option value="11">11</option>
+              <option value="15" selected>15</option>
+              <option value="20">20</option>
+              <option value="25">25</option>
+              <option value="26">26</option>
+            </select>
+            <button class="btn btn-sm" id="btnZbRefresh" type="button">Обновить</button>
+          </div>
+          <div class="device-grid" id="zbDevicesGrid" style="margin-top:12px;"></div>
+          <p class="hint" id="zbEmptyHint" style="margin-top:10px;">Нажмите «Поиск устройств» и переведите Zigbee-лампу, розетку или датчик в режим сопряжения.</p>
+        </div>
+
+        <div class="card" id="haLocalCard" hidden>
+          <h2>Home Assistant на колонке</h2>
+          <p class="hint" id="haLocalStatus" role="status"></p>
+          <p class="hint" id="haLocalVersion"></p>
+          <p class="hint" id="haLocalError" role="alert"></p>
+          <p class="ha-warn" id="haLocalOnboarding" role="alert" hidden>Сразу откройте Home Assistant и создайте учётную запись владельца: пока её нет, это может сделать любой в вашей сети.</p>
+          <p class="hint" id="haLocalAuto" hidden>Запускается автоматически при включении станции и после сбоев.</p>
+          <p class="hint" id="haLocalNote">Займёт 2–3 ГБ на станции (для установки нужно 4 ГБ свободных) и 300–500 МБ памяти. Скачивание и распаковка могут идти до часа — в это время станция может работать медленнее.<span id="haLocalFree"></span></p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" id="haLocalAction" hidden></button>
+            <button type="button" class="btn btn-sm" id="haLocalCheck" data-action="check" hidden>Проверить обновления</button>
+            <button type="button" class="btn btn-sm" id="haLocalUpdate" data-action="update" hidden>Обновить</button>
+            <a class="btn btn-sm" id="haLocalSetup" target="_blank" rel="noopener" hidden>Открыть Home Assistant</a>
+          </div>
+        </div>
+
         <div class="card" id="haSetupCard" hidden>
           <h2>Подключите Home Assistant</h2>
           <p class="hint">Адрес сервера и долгоживущий токен (Профиль → Безопасность → Долгоживущие токены). Токен хранится только на станции и не возвращается обратно.</p>
@@ -949,25 +1432,113 @@
       <section class="panel" id="tab-system">
         <div class="grid-2">
           <div class="stack">
+            <div class="card" id="healthCard">
+              <div class="row-between">
+                <h2>Состояние станции</h2>
+                <button type="button" class="btn btn-sm" id="healthRefresh">Проверить</button>
+              </div>
+              <p class="hint" id="healthBoard">Определяем ревизию платы…</p>
+              <details id="healthDetails">
+                <summary id="healthSummary" aria-live="polite">Проверяем компоненты…</summary>
+                <div id="healthRows"></div>
+                <p class="hint" id="healthRetries"></p>
+              </details>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="healthDownload">Скачать отчёт</button>
+              </div>
+              <p class="hint">Отчёт для поддержки не содержит адресов, имён устройств, настроек и записей звука.</p>
+              <div class="btn-row">
+                <a class="btn btn-sm" id="logDownload" href="/api/logs/download" download="OpenStation-Max.log">Скачать лог · 1 МБ</a>
+              </div>
+              <p class="hint">Последние события службы. Лог может содержать личные данные. Проверьте его перед отправкой.</p>
+              <div class="settings-copy">
+                <h3>Копия настроек</h3>
+                <p class="hint">Звук, подсветка, экран, кнопки, параметры голоса и будильники. Аккаунты, ключи, сеть и состояние микрофона не переносятся.</p>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm btn-accent" id="settingsDownload">Сохранить в файл</button>
+                  <button type="button" class="btn btn-sm" id="settingsChoose">Восстановить</button>
+                  <input id="settingsFile" type="file" accept=".json,application/json" hidden />
+                </div>
+                <div id="settingsUndo" hidden>
+                  <p class="hint">До закрытия страницы можно вернуть прежние настройки.</p>
+                  <button type="button" class="btn btn-sm" id="settingsUndoBtn">Отменить восстановление</button>
+                </div>
+              </div>
+              <div class="settings-copy" id="stationTimeCard" style="margin-top:12px;">
+                <div class="row-between">
+                  <h3>Время и часовой пояс</h3>
+                  <span class="badge" id="stationTimeBadge">--:--</span>
+                </div>
+                <div class="status-banner" id="stationTimeBanner">Синхронизация часов станции...</div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm btn-accent" id="btnSyncTimeNtp">Синхронизировать (NTP)</button>
+                  <button type="button" class="btn btn-sm" id="btnSyncTimeBrowser">Взять с этого устройства</button>
+                </div>
+              </div>
+            </div>
             <div class="card" id="otaCard">
               <div class="row-between">
-                <h2>Заставка при включении (Bootanimation)</h2>
-                <span class="badge" id="bootanimModeBadge">--</span>
+                <h2>Обновления прошивки</h2>
+                <span class="badge ok" id="otaVersionBadge">—</span>
               </div>
-              <div class="status-banner" id="bootanimStatusBanner">Проверка текущей заставки...</div>
-              <input type="file" id="bootanimFileInput" accept=".zip" style="display:none;" />
+              <div class="status-banner" id="otaStatusBanner">Проверка версии прошивки...</div>
+              <div class="ota-progress-wrap" id="otaProgressWrap" style="display:none;">
+                <div class="ota-progress-bar">
+                  <div class="ota-progress-fill" id="otaProgressFill" style="width:0%"></div>
+                </div>
+                <div class="hint" id="otaProgressLabel" style="margin-top:4px;">0%</div>
+              </div>
+              <div class="hint" id="otaChangelogBox" style="display:none; margin-bottom:10px;"></div>
+              <div class="form-row toggle-row">
+                <label>Автоматически проверять обновления</label>
+                <input type="checkbox" id="otaAutoCheck" checked />
+              </div>
               <div class="btn-row">
-                <button class="btn btn-sm btn-accent" id="btnBootanimOta" type="button">⬇ OpenStation</button>
-                <button class="btn btn-sm" id="btnBootanimUpload" type="button">📁 Загрузить (.zip)</button>
-                <button class="btn btn-sm" id="btnBootanimRestore" type="button">↩ Оригинал</button>
-                <button class="btn btn-sm" id="btnBootanimPreview" type="button">▶ Тест 5 сек</button>
+                <button class="btn btn-sm" id="btnOtaCheck" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Проверить обновления</button>
+                <button class="btn btn-sm btn-accent" id="btnOtaInstall" type="button" style="display:none;"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Установить обновление</button>
+                <button class="btn btn-sm" id="btnOtaReinstall" type="button">Переустановить</button>
               </div>
+
+              <details class="adv-details" id="bootanimCard">
+                <summary>Заставка при включении <span class="badge" id="bootanimModeBadge">--</span></summary>
+                <div class="adv-details-body">
+                  <div class="status-banner" id="bootanimStatusBanner">Проверка текущей заставки...</div>
+                  <input type="file" id="bootanimFileInput" accept=".zip" style="display:none;" />
+                  <div class="btn-row">
+                    <button class="btn btn-sm btn-accent" id="btnBootanimOta" type="button"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> OpenStation</button>
+                    <button class="btn btn-sm" id="btnBootanimUpload" type="button"><img class="sp-ico" src="/sprites/folder.svg" alt="" aria-hidden="true" /> Загрузить (.zip)</button>
+                    <button class="btn btn-sm" id="btnBootanimRestore" type="button"><img class="sp-ico" src="/sprites/undo.svg" alt="" aria-hidden="true" /> Оригинал</button>
+                    <button class="btn btn-sm" id="btnBootanimPreview" type="button"><img class="sp-ico" src="/sprites/play.svg" alt="" aria-hidden="true" /> Тест 5 сек</button>
+                  </div>
+                  <div class="form-row toggle-row" style="margin-top:10px;">
+                    <label>Синхронизировать заставку при OTA</label>
+                    <input type="checkbox" id="otaSyncBootanim" checked />
+                  </div>
+                </div>
+              </details>
+
+              <details class="adv-details">
+                <summary>Репозиторий OTA</summary>
+                <div class="adv-details-body">
+                  <div class="grid-2-tight">
+                    <div class="form-row">
+                      <label>GitHub репозиторий</label>
+                      <input type="text" id="otaRepo" value="Olegu621/OPENSTATION" />
+                    </div>
+                    <div class="form-row">
+                      <label>Ветка</label>
+                      <input type="text" id="otaBranch" value="main" />
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
 
           <div class="stack">
             <div class="card">
               <h2>Устройство и сеть</h2>
+              <div class="hint" id="sysSubtitle">Подключение…</div>
               <p class="hint" id="sysAutoInfo">Станция работает автономно без подключения к компьютеру.</p>
               <div class="form-row">
                 <label>Имя в локальной сети (.local)</label>
@@ -976,6 +1547,10 @@
               <div class="form-row">
                 <label for="sysDnsChoice">Защищённый DNS</label>
                 <select id="sysDnsChoice">
+                  <option value="free.pereval.top">Перевал Smart DNS</option>
+                  <option value="dns.malw.link">Malw DNS</option>
+                  <option value="xbox-dns.ru">Xbox DNS</option>
+                  <option value="dns.geohide.ru">GeoHide DNS</option>
                   <option value="dns.comss.one">Comss DNS</option>
                   <option value="one.one.one.one">Cloudflare</option>
                   <option value="dns.google">Google</option>
@@ -985,23 +1560,28 @@
                   <option value="off">Выключить защищённый DNS</option>
                 </select>
                 <p class="hint" id="dnsCurrent">Текущая настройка: загрузка…</p>
-                <p class="hint">Пинг измеряется от станции. Автовыбор проверяет серверы и выбирает самый быстрый; доступность сервисов может отличаться. Без защищённого DNS используется DNS сети.</p>
+                <p class="hint">Проверяет пинг и реальную доступность Gemini от станции; при автовыборе переключается на рабочий DNS с минимальным пингом.</p>
+                <div class="form-row toggle-row" style="margin:6px 0;">
+                  <label for="sysAutoDns">Автосмена на рабочий DNS с мин. пингом (Gemini)</label>
+                  <input type="checkbox" id="sysAutoDns" checked />
+                </div>
                 <input type="text" id="sysDnsHost" placeholder="Адрес другого DNS-сервера" hidden />
                 <div class="btn-row">
                   <button class="btn btn-sm" id="btnApplyDns" type="button">Применить</button>
-                  <button class="btn btn-sm" id="btnTestDns" type="button">Проверить пинг</button>
-                  <button class="btn btn-sm" id="btnFastestDns" type="button">Выбрать самый быстрый</button>
+                  <button class="btn btn-sm" id="btnTestDns" type="button">Проверить</button>
+                  <button class="btn btn-sm btn-accent" id="btnFastestDns" type="button">Автоподбор (Gemini)</button>
                 </div>
                 <p class="hint" id="dnsProbeInfo" aria-live="polite"></p>
               </div>
               <div class="btn-row">
                 <button class="btn btn-accent" id="btnSaveAll">Применить и сохранить</button>
-                <button class="btn btn-sm" id="btnSmartOpenWizard" type="button">✨ Мастер настройки</button>
-                <button class="btn btn-sm" id="btnStartupShow" type="button">🎇 Стартовое шоу</button>
-                <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button">⏻ Перезагрузить</button>
+                <button class="btn btn-sm" id="btnSmartOpenWizard" type="button"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Мастер настройки</button>
+                <button class="btn btn-sm" id="btnActivateIme" type="button">Клавиатура ТВ</button>
+                <button class="btn btn-sm" id="btnStartupShow" type="button"><img class="sp-ico" src="/sprites/rocket.svg" alt="" aria-hidden="true" /> Стартовое шоу</button>
+                <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button"><img class="sp-ico" src="/sprites/power.svg" alt="" aria-hidden="true" /> Перезагрузить</button>
               </div>
               <details class="adv-details">
-                <summary>Кнопки, пульт (вслепую) и сервис</summary>
+                <summary>Кнопки, пульт и сервис (misc)</summary>
                 <div class="adv-details-body">
                   <div class="grid-2-tight">
                     <div class="form-row">
@@ -1033,30 +1613,28 @@
                       <select id="remotePlayDouble" class="js-input-act"></select>
                     </div>
                   </div>
-                  <div class="grid-3-tight">
+                  <div class="grid-2-tight">
                     <div class="form-row">
-                      <label for="remoteLeftLong">Пульт: ◄ (удержание)</label>
+                      <label for="remoteLeftLong" style="justify-content:flex-start; align-items:center; gap:5px;">Пульт: <img class="sp-ico" src="/sprites/arrow_left.svg" alt="Влево" /> (удержание)</label>
                       <select id="remoteLeftLong" class="js-input-act"></select>
                     </div>
                     <div class="form-row">
-                      <label for="remoteRightLong">Пульт: ► (удержание)</label>
+                      <label for="remoteRightLong" style="justify-content:flex-start; align-items:center; gap:5px;">Пульт: <img class="sp-ico" src="/sprites/arrow_right.svg" alt="Вправо" /> (удержание)</label>
                       <select id="remoteRightLong" class="js-input-act"></select>
                     </div>
-                    <div class="form-row">
-                      <label for="remoteBackLong">Пульт: Назад (удержание)</label>
-                      <select id="remoteBackLong" class="js-input-act"></select>
-                    </div>
+                  </div>
+                  <div class="form-row">
+                    <label for="remoteBackLong">Пульт: Назад (удержание)</label>
+                    <select id="remoteBackLong" class="js-input-act"></select>
                   </div>
                   <p class="hint">Удержания и двойные клики срабатывают в фоне даже при выключенном ТВ; любое нажатие также глушит звонящий таймер/будильник.</p>
-                  <div class="grid-2-tight">
-                    <div class="form-row toggle-row">
-                      <label>Инвертировать кольцо громкости</label>
-                      <input type="checkbox" id="rotaryInvert" />
-                    </div>
-                    <div class="form-row">
-                      <label>Шаг громкости (1..5)</label>
-                      <input type="number" id="rotaryStep" min="1" max="5" value="1" />
-                    </div>
+                  <div class="form-row toggle-row">
+                    <label for="rotaryInvert">Инвертировать кольцо громкости</label>
+                    <input type="checkbox" id="rotaryInvert" />
+                  </div>
+                  <div class="form-row">
+                    <label for="rotaryStep">Шаг громкости (1..5)</label>
+                    <input type="number" id="rotaryStep" min="1" max="5" value="1" />
                   </div>
                   <hr class="adv-divider" />
                   <div class="row-between" style="margin-bottom:8px;">
@@ -1076,16 +1654,17 @@
                     </div>
                   </div>
                   <div class="btn-row">
-                    <button class="btn btn-sm" id="btnRestartWifiAdb" type="button">↻ Перезапустить ADB</button>
-                    <button class="btn btn-sm" id="btnRestartDaemon" type="button">↻ Перезапустить сервис</button>
-                    <button class="btn btn-sm" id="btnOpenMiscModal" type="button">🛠 Wi-Fi / BT (misc)</button>
+                    <button class="btn btn-sm" id="btnRestartWifiAdb" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Перезапустить ADB</button>
+                    <button class="btn btn-sm" id="btnRestartDaemon" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Перезапустить сервис</button>
+                    <button class="btn btn-sm" id="btnOpenMiscModal" type="button"><img class="sp-ico" src="/sprites/wrench.svg" alt="" aria-hidden="true" /> Wi-Fi / BT (misc)</button>
+                    <button class="btn btn-sm" id="btnOpenMiscRestore" type="button">Вернуть заводской misc</button>
                   </div>
                   <div class="hint" id="miscStatusHint" style="margin-top:6px;">Ревизия беспроводного модуля: проверка...</div>
                 </div>
               </details>
             </div>
 
-            <div class="card">
+            <div class="card advanced-only">
               <details class="adv-details" style="margin-top:0; border:none; background:transparent;">
                 <summary style="padding:0; font-size:1.05rem; color:#fff;">Умный дом: Home Assistant (Wyoming и MQTT)</summary>
                 <div class="adv-details-body" style="padding:14px 0 0 0;">
@@ -1138,6 +1717,15 @@
                     <label>Базовый топик</label>
                     <input type="text" id="mqttTopic" value="openstation/station_max" />
                   </div>
+                  <div class="form-row toggle-row">
+                    <label for="mqttZbMirror">Зеркало Zigbee в zigbee2mqtt/&lt;имя&gt;</label>
+                    <input type="checkbox" id="mqttZbMirror" />
+                  </div>
+                  <p class="hint">Включайте только при свободном префиксе zigbee2mqtt. Устройствам нужны уникальные имена без /, + и #.</p>
+                  <div class="form-row toggle-row">
+                    <label for="mqttZbPairing">Разрешить поиск устройств Zigbee через MQTT и Home Assistant</label>
+                    <input type="checkbox" id="mqttZbPairing" />
+                  </div>
                   <div class="btn-row">
                     <button class="btn btn-sm btn-accent" id="btnSaveSmartHome" type="button">Сохранить настройки Умного дома</button>
                   </div>
@@ -1148,67 +1736,55 @@
         </div>
       </section>
 
-      <!-- TAB 7: PLUGIN MARKETPLACE -->
+      <!-- TAB 7: PLUGINS & AUDIO DSP STUDIO -->
       <section class="panel" id="tab-plugins">
         <div class="card pl-hero">
           <div class="pl-hero-top">
             <div>
-              <h2>Маркетплейс плагинов OpenStation</h2>
-              <p class="hint" id="plStatsLine">Устанавливайте расширения сообщества, включайте или отключайте их в 1 клик и выкладывайте свои плагины.</p>
+              <h2>Плагины OpenStation Max</h2>
+              <p class="hint" id="plStatsLine">Модульная система расширений и встроенный аудиопроцессор DSP.</p>
             </div>
-            <div class="btn-row" style="margin-top:0;">
-              <button class="btn btn-sm" id="btnPluginsRefresh" type="button">↻ Обновить каталог</button>
-              <button class="btn btn-sm" id="btnPluginCustomOpen" type="button">+ По URL / JSON</button>
-              <button class="btn btn-sm btn-accent" id="btnPluginSubmitOpen" type="button">📤 Выложить плагин</button>
-            </div>
-          </div>
-          <div class="pl-toolbar">
-            <input type="text" id="pluginSearchInput" placeholder="Поиск плагинов (Telegram, Wake-on-LAN, курсы, кино...)" autocomplete="off" />
-            <div class="pl-filters" id="pluginFilterChips">
-              <button class="seg active" type="button" data-plcat="all">Все</button>
-              <button class="seg" type="button" data-plcat="installed">Установленные</button>
-              <button class="seg" type="button" data-plcat="Алиса">Алиса</button>
-              <button class="seg" type="button" data-plcat="Умный дом">Умный дом</button>
-              <button class="seg" type="button" data-plcat="Подсветка">Подсветка</button>
-              <button class="seg" type="button" data-plcat="Утилиты">Утилиты</button>
+            <div class="btn-row" style="margin-top:0; align-items:center;">
+              <span class="badge" id="plDspQuickBadge">DSP: загрузка...</span>
+              <button class="btn btn-sm" id="btnPluginImportOpen" type="button">+ Добавить плагин</button>
             </div>
           </div>
-          <div class="status-banner" id="pluginCatalogBanner" style="display:none; margin-top:10px;"></div>
         </div>
 
-        <div id="pluginInstalledSection" style="display:none; margin-top:16px;">
-          <h3 class="pl-section-title">Установленные на станции</h3>
-          <div class="pl-grid" id="pluginInstalledGrid"></div>
-        </div>
+        <div id="plRootMount" class="pl-root-mount"></div>
 
-        <div style="margin-top:16px;">
-          <h3 class="pl-section-title">Каталог сообщества</h3>
-          <div class="pl-grid" id="pluginCatalogGrid"></div>
+        <div id="plCustomSection" style="display:none; margin-top:16px;">
+          <h3 class="pl-section-title">Другие модули</h3>
+          <div class="pl-grid" id="plCustomGrid"></div>
         </div>
       </section>
       </main>
     </div>
 
     <div class="mini-player mini-bottom">
-      <img class="mini-cover" data-mini="cover" src="https://images.unsplash.com/photo-1619983081593-e2ba5b543168?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=400" alt="" />
-      <div class="mini-meta">
+      <img class="mini-cover" data-mini="cover" src="/sprites/vinyl.png" alt="" title="Открыть плеер" />
+      <div class="mini-meta" title="Открыть плеер">
         <span class="mini-title" data-mini="title">Моя волна</span>
         <span class="mini-artist" data-mini="artist">Яндекс Музыка</span>
       </div>
       <div class="mini-progress"><div data-mini="progress"></div></div>
       <div class="mini-ctrls">
-        <button class="icon-btn hide-mobile" data-mini-cmd="btnMusicPrev" aria-label="Предыдущий трек"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h2v14H7zM20 5v14L10 12z"/></svg></button>
+        <button class="icon-btn" data-mini-cmd="btnMusicLike" data-mini="like" aria-label="Мне нравится" title="Мне нравится"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button>
+        <button class="icon-btn" data-mini-cmd="btnMusicPrev" aria-label="Предыдущий трек"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h2v14H7zM20 5v14L10 12z"/></svg></button>
         <button class="icon-btn mini-play" data-mini-cmd="btnMusicPlayPause" data-mini="play" aria-label="Пауза или воспроизведение"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg></button>
         <button class="icon-btn" data-mini-cmd="btnMusicNext" aria-label="Следующий трек"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M15 5h2v14h-2zM4 5v14l10-7z"/></svg></button>
+        <button class="icon-btn" data-mini-cmd="btnMusicShuffle" data-mini="shuffle" aria-label="Перемешать" title="Перемешать" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg></button>
       </div>
     </div>
 
     <nav class="bottom-nav" aria-label="Разделы">
-      <button class="tab active" data-tab="music" data-title="Музыка"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></span><span>Музыка</span></button>
+      <button class="tab active" data-tab="overview" data-title="Моя станция"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg></span><span>Главная</span></button>
+      <button class="tab" data-tab="music" data-title="Музыка и таймеры"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></span><span>Музыка</span></button>
+      <button class="tab" data-tab="alice" data-title="Алиса" id="mobTabAlice"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 11v2m4-6v10m4-14v18m4-12v6m4-10v14m4-9v4" stroke-width="2.6"/></svg></span><span class="js-ast-name">Алиса</span></button>
       <button class="tab" data-tab="remote" data-title="Пульт"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="8.5" r="2.5"/><path d="M10 15h4M10 18h4"/></svg></span><span>Пульт</span></button>
-      <button class="tab" data-tab="alice" data-title="Алиса" id="mobTabAlice"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg></span><span class="js-ast-name">Алиса</span></button>
+      <button id="dashMore" class="more-tab" type="button" aria-label="Ещё"><span class="pill"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="20" cy="12" r="2"/></svg></span>Ещё</button>
       <button class="tab" data-tab="sound" data-title="Звук и подсветка"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v16M12 4v16M19 4v16M3 14h4M10 8h4M17 16h4"/></svg></span><span>Звук</span></button>
-      <button class="tab" data-tab="home" data-title="Умный дом"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></span><span>Дом</span></button>
+      <button class="tab" data-tab="home" data-title="Устройства и сценарии"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></span><span>Дом</span></button>
       <button class="tab" data-tab="plugins" data-title="Плагины"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l3 3h4v4l3 3-3 3v4h-4l-3 3-3-3H5v-4l-3-3 3-3V5h4z"/></svg></span><span>Плагины</span></button>
       <button class="tab" data-tab="system" data-title="Система"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></span><span>Система</span></button>
     </nav>
@@ -1226,22 +1802,22 @@
             </div>
             <div>
               <div class="wiz-title-row">
-                <h2 id="wizTitle">Мастер настройки CyberStation Max</h2>
-                <span class="badge live" id="wizOtaBadge" style="display:none;">MAX</span>
+                <h2 id="wizTitle">Мастер настройки OpenStation Max</h2>
+                <span class="badge live" id="wizOtaBadge" style="display:none;">OTA</span>
               </div>
               <div class="sub" id="wizSubtitle">Автономная настройка и живая синхронизация с ТВ</div>
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v1.6.3</span>
-            <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер">✕</button>
+            <span class="badge ok" id="wizFwBadge">v2.0.9</span>
+            <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
 
         <div class="wizard-steps" id="wizStepsNav">
           <button class="wiz-step-pill active" data-step="1" type="button">1. Пульт</button>
           <button class="wiz-step-pill" data-step="2" type="button">2. Wi-Fi</button>
-          <button class="wiz-step-pill" data-step="3" type="button">3. Система</button>
+          <button class="wiz-step-pill" data-step="3" type="button">3. OTA</button>
           <button class="wiz-step-pill" data-step="4" type="button">4. <span class="js-ast-name">Алиса</span></button>
           <button class="wiz-step-pill" data-step="5" type="button">5. Музыка</button>
           <button class="wiz-step-pill" data-step="6" type="button">6. Свет 24</button>
@@ -1262,11 +1838,11 @@
                 <div class="wiz-sprite-sub">Поиск стартует сам без нажатия кнопок. Удерживайте <b>«Домой» и «Громкость −»</b> на пульте ~5 сек до мигания индикатора.</div>
               </div>
             </div>
-            <div class="status-banner live">📡 Идёт автоматическое сканирование Bluetooth LE — поднесите пульт к станции.</div>
+            <div class="status-banner live"><img class="sp-ico" src="/sprites/antenna.svg" alt="" aria-hidden="true" /> Идёт автоматическое сканирование Bluetooth LE — поднесите пульт к станции.</div>
             <div class="btn-row" style="margin:12px 0;">
-              <button class="btn btn-accent" id="btnWizFindBle" type="button">🔔 Позвонить на пульт (Зуммер)</button>
-              <button class="btn" id="btnWizPairBle" type="button">🔄 Повторить BLE-поиск</button>
-              <button class="btn" id="btnWizForgetBle" type="button">🧹 Забыть и искать заново</button>
+              <button class="btn btn-accent" id="btnWizFindBle" type="button"><img class="sp-ico" src="/sprites/bell.svg" alt="" aria-hidden="true" /> Позвонить на пульт (Зуммер)</button>
+              <button class="btn" id="btnWizPairBle" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Повторить BLE-поиск</button>
+              <button class="btn" id="btnWizForgetBle" type="button"><img class="sp-ico" src="/sprites/broom.svg" alt="" aria-hidden="true" /> Забыть и искать заново</button>
             </div>
             <p class="hint">Пока пульт не привязан, вы всегда можете управлять ТВ прямо с вкладки «Пульт» на телефоне.</p>
           </div>
@@ -1282,46 +1858,50 @@
                 <div class="wiz-sprite-sub">Локальный доступ по Wi-Fi/RJ45, защита DNS и root-управление станцией.</div>
               </div>
             </div>
-            <div class="status-banner ok" id="wizNetBanner">✓ Станция в сети (компьютер больше не нужен).</div>
+            <div class="status-banner ok" id="wizNetBanner"><img class="sp-ico" src="/sprites/check.svg" alt="" aria-hidden="true" /> Станция в сети (компьютер больше не нужен).</div>
             <div class="wiz-diag-grid">
               <div class="wiz-diag-card">
-                <div class="k">🌐 Локальный адрес</div>
+                <div class="k"><img class="sp-ico" src="/sprites/globe.svg" alt="" aria-hidden="true" /> Локальный адрес</div>
                 <div class="v" id="wizDiagIp">--</div>
               </div>
               <div class="wiz-diag-card">
-                <div class="k">🔗 Имя в сети</div>
+                <div class="k"><img class="sp-ico" src="/sprites/link.svg" alt="" aria-hidden="true" /> Имя в сети</div>
                 <div class="v" id="wizDiagMdns">station-max.local</div>
               </div>
             </div>
             <div class="form-row" style="margin-top:12px;">
               <label for="wizDnsHost"><span>Private DNS (для стабильной работы <span class="js-ast-name">Алисы</span>)</span></label>
               <div class="input-send-row">
-                <input type="text" id="wizDnsHost" placeholder="dns.comss.one (пусто = авто)" value="dns.comss.one" />
+                <input type="text" id="wizDnsHost" placeholder="free.pereval.top (пусто = авто)" value="free.pereval.top" />
                 <button class="btn btn-sm" id="btnWizApplyDns" type="button">Сохранить DNS</button>
               </div>
             </div>
             <div class="wiz-agent-card">
               <div>
-                <div style="font-weight:600; color:#f8fafc;">🤖 Агент ADB (Root) — активен по стоку</div>
+                <div style="font-weight:600; color:#f8fafc;"><img class="sp-ico" src="/sprites/bot.svg" alt="" aria-hidden="true" /> Агент ADB (Root) — активен по стоку</div>
                 <div class="hint" id="wizAgentHint">Ассистент управляет ТВ/ADB и может сам перезагружать демон.</div>
               </div>
               <input type="checkbox" id="wizAgentStep1" checked />
             </div>
           </div>
 
-          <!-- STEP 3: SYSTEM -->
+          <!-- STEP 3: OTA -->
           <div class="wiz-pane" id="wizStep3">
             <div class="wiz-sprite-hero">
               <div class="wiz-sprite-stage gold">
-                <img src="/sprites/ota.png" alt="Система" class="wiz-sprite-img wiz-anim-float" />
+                <img src="/sprites/ota.png" alt="OTA" class="wiz-sprite-img wiz-anim-float" />
               </div>
               <div class="wiz-sprite-copy">
-                <div class="wiz-sprite-title">Система CyberStation Max</div>
-                <div class="wiz-sprite-sub">Локальная автономная работа демона openstationd и сервисов станции.</div>
+                <div class="wiz-sprite-title">Обновление системы OpenStation Max</div>
+                <div class="wiz-sprite-sub">Проверка релизов GitHub и безопасное обновление демона и лаунчера.</div>
               </div>
             </div>
-            <div class="status-banner ok" id="wizOtaLiveText">Локальная прошивка CyberStation Max активна.</div>
-            <p class="hint" style="margin-top:10px;">Заставку при включении (Bootanimation) можно выбрать на вкладке «Система».</p>
+            <div class="status-banner" id="wizOtaLiveText">Текущая версия прошивки проверяется...</div>
+            <div class="btn-row" style="margin-top:14px;">
+              <button class="btn btn-accent" id="btnWizOtaCheck" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Проверить обновления</button>
+              <button class="btn btn-ota" id="btnWizOtaInstall" type="button" style="display:none;"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Установить обновление</button>
+            </div>
+            <p class="hint" style="margin-top:10px;">После будущих OTA-обновлений этот мастер автоматически откроется, чтобы показать новые функции.</p>
           </div>
 
           <!-- STEP 4: ALICE -->
@@ -1332,10 +1912,10 @@
               </div>
               <div class="wiz-sprite-copy">
                 <div class="wiz-sprite-title">Голосовой ассистент «<span class="js-ast-name">Алиса</span>»</div>
-                <div class="wiz-sprite-sub">OpenAI / Omniroute с быстрым пробуждением по голосу и Wyoming TTS (alena_piper_ep119).</div>
+                <div class="wiz-sprite-sub">Выберите встроенного ассистента или ChatGPT (OpenAI Realtime). Для местных команд доступен встроенный ассистент.</div>
               </div>
             </div>
-            <div class="status-banner" id="wizGeminiBanner">Укажите адрес и ключ OpenAI / Omniroute для голосовых ответов.</div>
+            <div class="status-banner" id="wizGeminiBanner">Для местных команд ключ не нужен. Для прямого диалога с Gemini Live или ChatGPT укажите ключ выбранного сервиса.</div>
             <div class="form-row">
               <label for="wizName">Имя и слово активации</label>
               <input type="text" id="wizName" maxlength="32" placeholder="Алиса" value="Алиса" />
@@ -1355,14 +1935,41 @@
               <div class="hint">Только одно слово одновременно; доступно для имени «Алиса».</div>
             </div>
             <div class="form-row">
-              <label for="wizOmnirouteUrl">Omniroute Base URL (/v1)</label>
-              <input type="text" id="wizOmnirouteUrl" placeholder="http://192.168.1.10:4040/v1" />
+              <label for="wizProvider">Бэкенд ассистента</label>
+              <select id="wizProvider">
+                <option value="gemini">Встроенный ассистент (включая Gemini Live)</option>
+                <option value="openai">ChatGPT (OpenAI Realtime)</option>
+              </select>
+              <div class="hint" id="wizProviderHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
             </div>
+            <!-- The key field is shared by both backends; app.js sets its label and
+                 placeholder from assistant.providers[] of the selected provider. -->
             <div class="form-row">
-              <label for="wizApiKey">Omniroute API Key</label>
+              <label for="wizApiKey" id="wizApiKeyLabel">Gemini API Key</label>
               <div class="input-send-row">
-                <input type="password" id="wizApiKey" placeholder="sk-... (оставьте пустым чтобы не менять)" autocomplete="off" />
+                <input type="password" id="wizApiKey" placeholder="AIza... или AQ.Ab8..." autocomplete="off" />
                 <button class="btn btn-sm" id="btnWizToggleKey" type="button">Показать</button>
+              </div>
+              <span id="wizOpenAiWarning" class="hint warn" hidden style="margin-top:4px; color:#fde68a;"></span>
+            </div>
+            <div class="grid-2-tight">
+              <div class="form-row" data-provider="gemini">
+                <label for="wizProxyHost" id="wizProxyLabel">Соединение с Gemini</label>
+                <input type="text" id="wizProxyHost" placeholder="smart-auto" value="smart-auto" />
+                <div class="hint">smart-auto — автоматический выбор адреса.</div>
+              </div>
+              <div class="form-row">
+                <label id="wizVoiceLabel">Голос ассистента</label>
+                <select id="wizVoice">
+                  <option value="Aoede">Aoede (женский, мягкий)</option>
+                  <option value="Kore">Kore (женский, яркий)</option>
+                  <option value="Leda">Leda (женский, живой)</option>
+                  <option value="Zephyr">Zephyr (лёгкий)</option>
+                  <option value="Puck">Puck (мужской, бодрый)</option>
+                  <option value="Charon">Charon (мужской, глубокий)</option>
+                  <option value="Fenrir">Fenrir (мужской, энергичный)</option>
+                  <option value="Orus">Orus (мужской, ровный)</option>
+                </select>
               </div>
             </div>
             <div class="form-row">
@@ -1375,7 +1982,7 @@
             </div>
             <div class="grid-2-tight">
               <div class="form-row toggle-row">
-                <label id="wizWakeLabel">Откликаться на слово «Алиса»</label>
+                <label id="wizWakeLabel" for="wizWakeEn">Откликаться на слово «Алиса»</label>
                 <input type="checkbox" id="wizWakeEn" checked />
               </div>
               <div class="form-row toggle-row">
@@ -1391,8 +1998,8 @@
               <canvas id="wizMicWaveCanvas" height="36"></canvas>
             </div>
             <div class="btn-row">
-              <button class="btn btn-accent" id="btnWizTestGemini" type="button">⚡ Сохранить и проверить Omniroute</button>
-              <button class="btn" id="btnWizTestSay" type="button">🎤 Разбудить</button>
+              <button class="btn btn-accent" id="btnWizTestGemini" type="button"><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Сохранить и проверить связь</button>
+              <button class="btn" id="btnWizTestSay" type="button"><img class="sp-ico" src="/sprites/mic.svg" alt="" aria-hidden="true" /> Разбудить</button>
             </div>
           </div>
 
@@ -1410,11 +2017,11 @@
             </div>
             <div class="status-banner" id="wizMusicBanner">Яндекс Музыка: проверка статуса...</div>
             <div class="status-banner ok" style="margin-bottom:12px;">
-              📺 Авторизация Яндекс Музыки выполняется <b>прямо на экране ТВ</b> — откроется страница входа с полным QR-кодом.
+              <img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Авторизация Яндекс Музыки выполняется <b>прямо на экране ТВ</b> — откроется страница входа с полным QR-кодом.
             </div>
             <div class="btn-row" style="margin-bottom:14px;">
-              <button class="btn btn-accent" id="btnWizYmTv" type="button">📺 Открыть вход на ТВ</button>
-              <button class="btn" id="btnWizYmWave" type="button">🌊 Проверить «Мою волну»</button>
+              <button class="btn btn-accent" id="btnWizYmTv" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Открыть вход на ТВ</button>
+              <button class="btn" id="btnWizYmWave" type="button"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Проверить «Мою волну»</button>
             </div>
             <div class="grid-2-tight">
               <div class="form-row">
@@ -1469,6 +2076,7 @@
                 <label>Подсветка кольца</label>
                 <select id="wizRingMode">
                   <option value="music">Светомузыка (спектр)</option>
+                  <option value="voice">Реакция на голос</option>
                   <option value="rainbow">Радуга</option>
                   <option value="solid">Сплошной цвет</option>
                   <option value="breathe">Дыхание</option>
@@ -1484,7 +2092,7 @@
             <div class="grid-2-tight">
               <div class="form-row">
                 <label>Верхняя кнопка на корпусе</label>
-                <select id="wizActShort">
+                <select id="wizActShort" class="js-input-act">
                   <option value="assistant">Запустить ассистента</option>
                   <option value="wyoming">Home Assistant</option>
                   <option value="play_pause">Пауза / Музыка</option>
@@ -1497,8 +2105,8 @@
               </div>
             </div>
             <div class="btn-row" style="margin-bottom:6px;">
-              <button class="btn btn-sm" id="btnWizCecWake" type="button">📺 Включить ТВ (HDMI)</button>
-              <button class="btn btn-sm" id="btnWizStartupShow" type="button">✨ Стартовое шоу</button>
+              <button class="btn btn-sm" id="btnWizCecWake" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Включить ТВ (HDMI)</button>
+              <button class="btn btn-sm" id="btnWizStartupShow" type="button"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Стартовое шоу</button>
             </div>
           </div>
 
@@ -1507,18 +2115,18 @@
             <div class="wiz-sprite-trio">
               <img src="/sprites/station.png" alt="Станция Макс" class="wiz-sprite-img wiz-anim-float" />
               <img src="/sprites/alice.png" alt="Алиса" class="wiz-sprite-img wiz-anim-spin-slow" />
-              <img src="/sprites/ota.png" alt="v1.6.3" class="wiz-sprite-img wiz-anim-float" />
+              <img src="/sprites/ota.png" alt="OTA" class="wiz-sprite-img wiz-anim-float" />
             </div>
-            <div class="status-banner ok" id="wizStep5Banner">✨ Станция настроена и готова к работе.</div>
-            <h3>Готовность CyberStation Max</h3>
+            <div class="status-banner ok" id="wizStep5Banner"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Станция настроена и готова к работе.</div>
+            <h3>Готовность OpenStation Max</h3>
             <div class="wiz-checklist" id="wizChecklist"></div>
             <div class="wiz-cheats-grid">
               <div class="wiz-cheat-card">
-                <div class="k">🎙 «Алиса, включи мою волну»</div>
+                <div class="k"><img class="sp-ico" src="/sprites/mic.svg" alt="" aria-hidden="true" /> «Алиса, включи мою волну»</div>
                 <div class="v">Поток Яндекс Музыки и цветомузыка 24 LED.</div>
               </div>
               <div class="wiz-cheat-card">
-                <div class="k">🔄 «Алиса, перезагрузи демон»</div>
+                <div class="k"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> «Алиса, перезагрузи демон»</div>
                 <div class="v">Безопасный голосовой рестарт openstationd.</div>
               </div>
             </div>
@@ -1528,7 +2136,7 @@
 
         <div class="wizard-footer">
           <div class="btn-row" style="margin-top:0;">
-            <button class="btn btn-sm" id="btnWizPrev" type="button">← Назад</button>
+            <button class="btn btn-sm" id="btnWizPrev" type="button"><img class="sp-ico" src="/sprites/arrow_left.svg" alt="" aria-hidden="true" /> Назад</button>
             <button class="btn btn-sm" id="btnWizSkip" type="button">Пропустить</button>
           </div>
           <div class="wiz-footer-progress">
@@ -1536,8 +2144,8 @@
             <div class="wiz-footer-bar"><div class="wiz-footer-fill" id="wizFooterFill"></div></div>
           </div>
           <div class="btn-row" style="margin-top:0;">
-            <button class="btn btn-accent" id="btnWizNext" type="button">Далее →</button>
-            <button class="btn btn-accent" id="btnWizFinish" type="button" style="display:none;">✨ Начать работу</button>
+            <button class="btn btn-accent" id="btnWizNext" type="button">Далее <img class="sp-ico" src="/sprites/arrow_right.svg" alt="" aria-hidden="true" /></button>
+            <button class="btn btn-accent" id="btnWizFinish" type="button" style="display:none;"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Начать работу</button>
           </div>
         </div>
       </div>
@@ -1552,28 +2160,47 @@
           <div class="wiz-title-group">
             <div>
               <div class="wiz-title-row">
-                <h2 id="miscModalTitle">Не работает Wi-Fi и Bluetooth?</h2>
+                <h2 id="miscModalTitle">Профиль станции (misc)</h2>
                 <span class="badge warn" id="miscModalBadge">Проверка misc</span>
               </div>
-              <div class="sub">Выберите ревизию вашей Яндекс Станции Макс для прошивки раздела <code>misc</code></div>
+              <div class="sub">Здесь меняется профиль оборудования. Прошивка и пользовательские данные сохраняются.</div>
             </div>
           </div>
           <div class="wizard-header-actions">
-            <button class="btn btn-sm" id="btnMiscClose" type="button" title="Закрыть">✕</button>
+            <button class="btn btn-sm" id="btnMiscClose" type="button" title="Закрыть" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
 
         <div class="misc-modal-body">
           <div class="status-banner" id="miscDiagBanner">Диагностика беспроводных интерфейсов...</div>
+          <div class="status-banner warn" id="miscLegacyBanner" style="display:none; margin-top:8px;">
+            <div id="miscLegacyText"></div>
+            <button class="btn btn-sm" id="btnMiscConvert" type="button" style="margin-top:8px;">Перевести на универсальный misc</button>
+          </div>
 
+          <section class="misc-restore" aria-labelledby="miscRestoreHeading">
+            <h3 id="miscRestoreHeading">Вернуть заводской misc</h3>
+            <p id="miscRestoreHint" role="status">Проверяем сохранённый профиль…</p>
+            <button type="button" class="btn btn-sm" id="btnMiscRestore" disabled>Выбрать сохранённый профиль</button>
+          </section>
+          <h3 class="misc-manual-title">Выбрать профиль вручную</h3>
           <div class="misc-rev-grid" id="miscRevCards">
             <button class="misc-rev-card" type="button" data-rev="0008_00052" id="miscRevCard0008">
               <div class="row-between">
-                <span class="misc-rev-title">Ревизия 0008 / 00052</span>
+                <span class="misc-rev-title">Ревизия 00052 / 0008 (SY6045S)</span>
                 <span class="badge ok" id="miscRec0008" style="display:none;">Рекомендуется</span>
               </div>
               <div class="misc-rev-sub">Intel Wi-Fi/BT · DT <code>g12a_s905x2_rev35f</code></div>
-              <div class="hint">Ранние и основные ревизии платы (0008, 00052).</div>
+              <div class="hint">Для 00052 и 0008 с SY6045S. Выберите для возврата после TI, если раньше работал rev35f.</div>
+            </button>
+
+            <button class="misc-rev-card" type="button" data-rev="0008_ti" id="miscRevCardTi">
+              <div class="row-between">
+                <span class="misc-rev-title">Ранняя 0008 (TI)</span>
+                <span class="badge ok" id="miscRecTi" style="display:none;">Рекомендуется</span>
+              </div>
+              <div class="misc-rev-sub">Усилители TI TAS5825M · DT <code id="miscTiDtLabel">g12a_s905x2_rev3f</code></div>
+              <div class="hint">Только для подтверждённой платы TI. Номер 0008 и отсутствие звука не определяют тип усилителя.</div>
             </button>
 
             <button class="misc-rev-card" type="button" data-rev="00053" id="miscRevCard00053">
@@ -1581,13 +2208,23 @@
                 <span class="misc-rev-title">Ревизия 00053</span>
                 <span class="badge ok" id="miscRec00053" style="display:none;">Рекомендуется</span>
               </div>
-              <div class="misc-rev-sub">Realtek / Unisoc · DT <code>g12a_s905x2_rev375f</code></div>
+              <div class="misc-rev-sub">Realtek / Unisoc · DT <code>g12a_s905x2_rev376f</code></div>
               <div class="hint">Поздние платы ревизии 00053.</div>
             </button>
           </div>
 
+          <div class="form-row" id="miscTiVariantRow" style="display:none;margin-top:8px;">
+            <label for="miscTiVariant">Вариант TI для вашей платы</label>
+            <select id="miscTiVariant">
+              <option value="rev3f">rev3f</option>
+              <option value="rev3">rev3</option>
+              <option value="pvt">pvt</option>
+              <option value="dvt">dvt</option>
+            </select>
+          </div>
+
           <div class="misc-modal-warn">
-            После нажатия кнопки будет прошит раздел <code>misc</code> для выбранной ревизии и станция <b>немедленно перезагрузится</b> для применения Device Tree. Не выключайте питание во время перезагрузки.
+            <b>Можно потерять Wi-Fi, Bluetooth и звук.</b> Подключите Ethernet и убедитесь, что панель доступна по кабелю. Не меняйте профиль удалённо без запасного доступа. После подтверждения станция перезагрузится. Не отключайте питание.
           </div>
 
           <div class="status-banner" id="miscFlashBanner" style="display:none;"></div>
@@ -1595,7 +2232,7 @@
 
         <div class="wizard-footer">
           <button class="btn btn-sm" id="btnMiscDismiss" type="button">Позже</button>
-          <button class="btn btn-accent" id="btnMiscFlashConfirm" type="button" disabled>⚡ Прошить misc и перезагрузить</button>
+          <button class="btn btn-accent" id="btnMiscFlashConfirm" type="button" disabled><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Прошить misc и перезагрузить</button>
         </div>
       </div>
     </div>
@@ -1620,7 +2257,7 @@
               <input type="checkbox" id="plModalEnabledSwitch" />
               <span class="pl-slider"></span>
             </label>
-            <button class="btn btn-sm" id="btnPlDetailClose" type="button">✕</button>
+            <button class="btn btn-sm" id="btnPlDetailClose" type="button" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
         <div class="pl-modal-body">
@@ -1641,83 +2278,65 @@
     </div>
   </div>
 
-  <!-- PLUGIN CUSTOM INSTALL / PUBLISH MODAL -->
-  <div class="wizard-backdrop" id="pluginPublishModal" style="display:none;">
-    <div class="wizard-modal" style="max-width:740px;" role="dialog" aria-modal="true">
+  <!-- LOCAL PLUGIN IMPORT MODAL (v2) -->
+  <div class="wizard-backdrop" id="pluginImportModal" style="display:none;">
+    <div class="wizard-modal" style="max-width:640px;" role="dialog" aria-modal="true">
       <div class="wizard-layer">
         <div class="wizard-header">
           <div class="wiz-title-group">
             <div>
               <div class="wiz-title-row">
-                <h2 id="plPubTitle">Добавить или выложить плагин</h2>
+                <h2>Установить плагин</h2>
               </div>
-              <div class="sub">Тестируйте свой плагин локально и публикуйте его в общий каталог GitHub</div>
+              <div class="sub">Установка по ссылке или из локального описания</div>
             </div>
           </div>
           <div class="wizard-header-actions">
-            <button class="btn btn-sm" id="btnPlPubClose" type="button">✕</button>
+            <button class="btn btn-sm" id="btnPlImportClose" type="button" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
         <div class="pl-modal-body">
-          <div class="seg-group" id="plPubModeTabs" style="margin-bottom:14px;">
-            <button class="seg active" type="button" data-plpub="install">Установить по URL / JSON</button>
-            <button class="seg" type="button" data-plpub="publish">Конструктор и публикация</button>
+          <div class="form-row">
+            <label for="plManifestUrlInput">Ссылка на плагин</label>
+            <input id="plManifestUrlInput" type="url" inputmode="url" autocomplete="off" placeholder="https://example.org/music-assistant/plugin.json" style="width:100%;" />
+            <div class="hint">Адрес файла plugin.json. Файлы плагина загрузятся вместе с ним; настройки сохранятся при обновлении.</div>
+            <button class="btn btn-accent" id="btnPlInstallUrl" type="button" style="margin-top:12px;">Установить по ссылке</button>
           </div>
-
-          <div id="plPubInstallPane">
-            <div class="form-row">
-              <label>URL манифеста <code>plugin.json</code> (GitHub Raw или любой сервер)</label>
-              <div class="input-send-row">
-                <input type="url" id="plCustomUrlInput" placeholder="https://raw.githubusercontent.com/.../plugin.json" />
-                <button class="btn btn-sm btn-accent" id="btnPlInstallUrl" type="button">Установить по URL</button>
-              </div>
-            </div>
-            <div class="form-row" style="margin-top:12px;">
-              <label>Или вставьте JSON манифеста <code>plugin.json</code> напрямую (для локального теста)</label>
-              <textarea id="plCustomJsonInput" rows="8" style="width:100%; font-family:monospace; font-size:0.8rem;" placeholder='{"schemaVersion":1,"id":"my-plugin","name":"Мой плагин","version":"1.0.0","author":"Me","category":"Утилиты","description":"Описание","tools":[]}'></textarea>
-            </div>
-            <div class="btn-row">
-              <button class="btn btn-sm btn-accent" id="btnPlInstallJson" type="button">⚡ Установить JSON локально</button>
-            </div>
+          <details>
+            <summary>Локальный JSON без дополнительных файлов</summary>
+          <div class="form-row">
+            <label for="plCustomJsonInput">Манифест <code>plugin.json</code></label>
+            <textarea id="plCustomJsonInput" rows="10" style="width:100%; font-family:monospace; font-size:0.8rem;" placeholder='{"schemaVersion":2,"id":"my-plugin","name":"Мой модуль","version":"1.0.0","author":"Local","category":"Система","description":"Описание модуля","tools":[],"actions":[]}'></textarea>
           </div>
-
-          <div id="plPubCreatePane" style="display:none;">
-            <div class="grid-2-tight">
-              <div class="form-row"><label>ID (латиница, дефисы)</label><input type="text" id="plGenId" placeholder="my-smart-plugin" /></div>
-              <div class="form-row"><label>Название</label><input type="text" id="plGenName" placeholder="Мой умный плагин" /></div>
-              <div class="form-row"><label>Автор (GitHub)</label><input type="text" id="plGenAuthor" placeholder="username" /></div>
-              <div class="form-row"><label>Категория</label>
-                <select id="plGenCat">
-                  <option value="Утилиты">Утилиты</option>
-                  <option value="Алиса">Алиса</option>
-                  <option value="Умный дом">Умный дом</option>
-                  <option value="Подсветка">Подсветка</option>
-                  <option value="Медиа">Медиа</option>
-                </select>
-              </div>
-              <div class="form-row"><label>Имя инструмента Алисы (<code>a-z0-9_</code>)</label><input type="text" id="plGenTool" placeholder="plugin_my_action" /></div>
-              <div class="form-row"><label>Webhook / HTTP URL</label><input type="url" id="plGenUrl" placeholder="https://api.example.com/hook?q={{args.query}}" /></div>
-            </div>
-            <div class="form-row"><label>Описание для маркетплейса</label><input type="text" id="plGenDesc" placeholder="Что умеет ваш плагин..." /></div>
-            <div class="btn-row">
-              <button class="btn btn-sm" id="btnPlGenBuild" type="button">Сгенерировать plugin.json</button>
-              <button class="btn btn-sm" id="btnPlGenTestInstall" type="button">Протестировать на станции</button>
-              <button class="btn btn-sm" id="btnPlGenDownload" type="button">Скачать plugin.json</button>
-              <a class="btn btn-sm btn-accent" id="btnPlGenGithubIssue" target="_blank" rel="noopener" href="https://github.com/Olegu621/OPENSTATION/issues/new?template=submit-plugin.md">🚀 Выложить на GitHub</a>
-            </div>
-            <textarea id="plGenOutput" rows="7" readonly style="width:100%; margin-top:10px; font-family:monospace; font-size:0.78rem;"></textarea>
-          </div>
-          <div class="status-banner" id="plPubBanner" style="display:none; margin-top:10px;"></div>
+          <button class="btn btn-sm" id="btnPlInstallJson" type="button">Установить JSON</button>
+          </details>
         </div>
         <div class="wizard-footer">
-          <a class="btn btn-sm" target="_blank" rel="noopener" href="https://github.com/Olegu621/OPENSTATION/blob/main/plugins/SCHEMA.md">📘 Документация (PR / Schema)</a>
-          <button class="btn btn-sm" id="btnPlPubCloseFoot" type="button">Закрыть</button>
+          <button class="btn btn-sm" id="btnPlImportCloseFoot" type="button">Закрыть</button>
         </div>
       </div>
     </div>
   </div>
 
+  <dialog id="volumeDialog" aria-labelledby="volumeHeading">
+    <div class="vol-sheet">
+      <div class="vol-title">
+        <h2 id="volumeHeading">Громкость</h2>
+        <button id="volClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <output for="volQuick" id="volReadout">—</output>
+      <div class="vol-track">
+        <input id="volQuick" type="range" min="0" max="100" step="1" value="0" aria-label="Громкость воспроизведения" aria-orientation="vertical">
+      </div>
+      <button id="volSilence" type="button" class="btn" aria-pressed="false">Без звука</button>
+      <div role="status" id="volError" hidden></div>
+    </div>
+  </dialog>
   <div class="toast" id="toast"></div>
+  <script src="/panel.js"></script>
+  <script src="/house.js"></script>
   <script src="/app.js"></script>
+  <script src="/settings.js"></script>
+  <script src="/plugins.js"></script>
 </body>
 </html>

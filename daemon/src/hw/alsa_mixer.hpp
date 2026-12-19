@@ -25,10 +25,19 @@ public:
     AlsaMixer() = default;
     ~AlsaMixer();
 
-    bool init(int card = 0);
+    /**
+     * Opens the ALSA mixer control node. When `card < 0`, scans `/proc/asound/cards`
+     * for the primary hardware audio card (skipping virtual `Loopback` cards).
+     */
+    bool init(int card = -1);
     void close();
     bool is_open() const;
+    bool hw_card_present() const;
+    int card_index() const;
     int hw_revision() const;
+    std::string card_id() const;
+    std::string cards_summary() const;
+    std::string codec_family() const;
 
     bool set_int(const std::string& name, long value, int idx = 0);
     bool get_int(const std::string& name, long& out, int idx = 0);
@@ -46,7 +55,12 @@ public:
 private:
     bool refresh_controls();
     int fd_ = -1;
+    int card_index_ = -1;
     int hw_revision_ = 0;
+    bool hw_card_present_ = false;
+    std::string card_id_;
+    std::string cards_summary_;
+    std::string codec_family_ = "unknown";
     mutable std::mutex mu_;
     std::unordered_map<std::string, MixerControlMeta> controls_;
 };

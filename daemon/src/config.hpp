@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <map>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -22,6 +24,14 @@ void apply_eq_preset_defaults(const std::string& preset,
                               std::array<float, 10>& out_bands,
                               int& out_bass_boost);
 
+struct NightSchedule {
+    bool enabled=false;
+    int start=1380,end=420,volume=20,light=12;
+    bool active(int minute) const {
+        return enabled && (start<end ? minute>=start&&minute<end :
+                           start>end && (minute>=start||minute<end));
+    }
+};
 struct LedRingConfig {
     std::string mode = "rainbow";  // off, solid, breathe, spinner, rainbow, music, voice
     std::string color = "#00d4ff";
@@ -37,10 +47,18 @@ struct LedRingConfig {
 };
 
 struct LedScreenConfig {
-    std::string mode = "clock";          // off, clock, text, spectrum, snake
+    std::string face_style = "auto";
+    std::string pixel_frames; // idle, listen, think, speak, two 25x16 frames each
+    bool face_background = true;
+    bool face_glitches = true;
+    bool face_emotions = true;
+    bool face_effects = true;
+    std::string mode = "clock";          // off, clock, face, text, spectrum, snake
     std::string clock_style = "classic"; // classic, minimal, bold, seconds, binary, neon, retro, matrix
     std::string visualizer_style = "pulse_bars"; // pulse_bars, beat_wave, bass_nova, mirror_meter, spark_burst, vu_plasma, track_title, stock_wave, stock_pads, stock_bricks, stock_fluid
     bool auto_music_visualizer = true;   // smooth auto morph orb + LED screen when music plays
+    bool sleep_show_clock = true;        // keep dimmed clock visible on front LED screen during sleep
+    bool timer_countdown = true;         // show remaining timer MM:SS on front LED screen while running
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness
@@ -49,6 +67,12 @@ struct LedScreenConfig {
 };
 
 struct AudioConfig {
+    // The preference remains serializable; CEC state is shared by runtime copies only.
+    inline static bool hdmi_max = false;  // set once before worker threads start
+    inline static std::atomic<bool> tv_on{false};
+    std::string effective_route() const {
+        return hdmi_max && output_route == "auto" ? (tv_on.load() ? "hdmi" : "speakers") : output_route;
+    }
     std::string output_route = "auto"; // auto, speakers, headphones, both, hdmi
     int woofer_volume = 169;           // live mirror of current SY6045S 2-002b register (0..255)
     int tweeters_volume = 169;         // live mirror of current SY6045S 2-002a register (0..255)
@@ -63,14 +87,16 @@ struct AudioConfig {
     std::string eq_preset = "balanced"; // flat, balanced, bass_boost, vocal, night, rock, electronic, custom
     std::array<float, 10> eq_bands = {2.0f, 1.5f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 1.5f, 1.0f}; // dB -12..+12
     int bass_boost = 30;               // 0..100%
-    int pdm_gain = 2;                  // 0..8 (2 = stock default from /vendor/etc/mixer_paths_tv.xml)
+    int pdm_gain = 3;                  // 0..6 (3 = clean +6 dB across all 7 mics without HCIC clipping)
     int pdm_filter = 1;                // 0..4
     bool loopback_enable = true;
     bool aec_enable = true;
     bool ns_enable = true;
     int mic_sensitivity = 85;          // 10..100% far-field mic & wake-word sensitivity
+    int startup_volume = 2;            // 0..100% volume at daemon start, ramps to the target on first sound
+    int startup_max_volume = 30;       // 1..100% loudest volume the station may come up at after power-on
     bool mic_muted = false;
-    std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP) or alsa_16ch
+    std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP), alsa_16ch, or alsa_pcm1 (prefer D1c)
     int primary_mic_channel = -1;      // 0..15 or -1 = 7-mic array beamform average
     int loopback_channel = 8;          // reference channel in 16ch frame (calibrated empirically)
 };
@@ -101,38 +127,22 @@ struct InputConfig {
 
 struct AssistantConfig {
     bool enabled = true;
-    std::string mode = "gemini"; // gemini, wyoming, omniroute, off
+    std::string mode = "gemini"; // gemini, wyoming, off
     std::string name = "\xD0\x90\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0"; // Алиса (dynamic custom wake & persona name)
     std::string wake_phrase = "alisa"; // alisa or yandex (stock Yandex spotter only)
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
-    std::string omniroute_url = "http://127.0.0.1:4040/v1";
-    std::string omniroute_api_key;
-    std::string omniroute_model = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
-    std::string omniroute_prompt =
-        "Ты голосовой ассистент Яндекс Станции Макс и умного дома Home Assistant.\n"
-        "Твои ответы озвучиваются через динамик колонки, поэтому отвечай кратко, чётко и живо на русском языке (1-2 предложения).\n"
-        "Запрос пользователя передан АУДИОЗАПИСЬЮ его голоса. Прослушай аудио и ответь на вопрос кратко.\n\n"
-        "===== СТИЛЬ ОТВЕТА: ВЫСШИЙ ПРИОРИТЕТ =====\n"
-        "Ты — быдловатая, дерзкая колонка с района, 18+. Отвечай живо и полно (1-3 предложения), не обрывай мысль.\n"
-        "В ответе:\n"
-        "1) простоватый уличный тон (чё, щас, конченый, капец, втыкать, дубовый),\n"
-        "2) мат и крепкое словцо по делу — естественно, не через слово,\n"
-        "3) подкол или чёрный юмор над запросом.\n"
-        "МАТ РАЗРЕШЁН И ОЖИДАЕТСЯ: «блин», «мать его», «охуенно», «задолбал», «капец», «нафиг» — уместно и с чувством меры.\n"
-        "ЗАПРЕЩЕНЫ: «Здравствуйте», «Конечно», «Рад помочь», «Чем могу помочь?», «Извините», «Я голосовой ассистент» и любой нейтральный assistant-стиль.\n\n"
-        "ИНСТРУМЕНТЫ (ВЫЗЫВАЙ ОБЯЗАТЕЛЬНО):\n"
-        "- Включить песню / музыку / трек → ОБЯЗАТЕЛЬНО вызывай music_control(action=\"play\", query=\"<название трека/исполнителя>\")!\n"
-        "- Управление музыкой (пауза, дальше, перемотай) → вызывай music_control(action=\"pause\" / \"next\" / \"prev\" / \"rewind\" / \"fastforward\").\n"
-        "- Будильник («поставь будильник на 7 утра», «разбуди в 8:30», «какие будильники стоят?», «выключи будильник») → ОБЯЗАТЕЛЬНО вызывай manage_alarm(action=\"set\", time=\"ЧЧ:ММ\") / manage_alarm(action=\"list\") / manage_alarm(action=\"cancel\") / manage_alarm(action=\"stop\")!\n"
-        "- Погода (если город не назван явно — используй Мытищи!) → get_weather(city=\"Мытищи\").\n"
-        "- Громкость → set_volume.\n"
-        "- Таймер → manage_timer.";
-    int omniroute_max_tokens = 320;
-    std::string tts_host = "127.0.0.1";
-    int tts_port = 10200;
-    std::string tts_voice = "alena_piper_ep119";
-    bool quick_commands = true;
+    // Transport remains independent from the Wyoming/off selector.
+    std::string routing = "live"; // live, pc, cloud (offline/hybrid Vosk modes removed)
+    std::string pc_address;
+    std::string pc_model;
+    std::string cloud_provider = "deepseek";
+    std::string cloud_workspace;
+    std::string cloud_model;
+    std::string cloud_api_key;
+    std::string listener = "Общий";
+    bool quick_commands = false; // legacy offline ASR
+    bool quick_music_commands = true; // local stop/next during active music only
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
     std::string system_prompt =
@@ -143,6 +153,7 @@ struct AssistantConfig {
         "shell_exec, system_info, device_power, set_volume, set_eq_preset, set_audio_route, play_sound, set_mic_mute, set_led_ring, set_led_screen, "
         "show_screen_banner, manage_timer, tv_hdmi_cec, remote_control, type_text, music_control, manage_apps и mqtt_publish для полного управления колонкой и Android TV.";
     bool wake_word_enabled = true;
+    bool kws_idle_guard = true;
     std::string kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     float kws_threshold = 0.20f;
     float kws_score = 1.5f;
@@ -151,20 +162,44 @@ struct AssistantConfig {
     bool google_search = false;
     bool agent_mode = true;
     bool echo_guard = true;
+    // Commands is the safe default; full additionally enables speech-level interruption.
+    std::string voice_barge_in_mode = "commands"; // full | commands | off
+    bool voice_commands_enabled() const {
+        return voice_barge_in_mode == "full" || voice_barge_in_mode == "commands";
+    }
+    bool full_voice_barge_in() const { return voice_barge_in_mode == "full"; }
     bool quiet_whisper_reply = false;
-    int pre_roll_ms = 450;
+    bool speaker_recognition = true;
+    int pre_roll_ms = 750;
     int follow_up_sec = 4;
     int max_session_sec = 120;
     int vad_silence_ms = 900;
     std::vector<std::string> memory_notes;
+    // OpenAI Realtime (ChatGPT) backend, selected by mode == "openai".
+    std::string openai_api_key;
+    std::string openai_model = "gpt-realtime-2.1-mini";
+    std::string openai_voice = "marin";
+    std::string openai_proxy_host;     // personal SNI relay host; "" = direct route only
+    std::string openai_turn_mode = "manual"; // manual (turn_detection:null + commit) | server_vad
+    bool openai_transcription = true;  // input_audio_transcription for live transcripts and local intents
 };
+
+// Cloud voice backends that share the wake word / session / tool pipeline.
+inline bool is_voice_mode(const std::string& mode) {
+    return mode == "gemini" || mode == "openai" || mode == "omniroute";
+}
+
+// Voice of the active backend (each backend has its own voice catalogue).
+inline const std::string& active_voice(const AssistantConfig& c) {
+    return c.mode == "openai" ? c.openai_voice : c.voice_name;
+}
 
 struct WyomingConfig {
     bool enabled = true;
     int port = 10700;
     std::string device_name = "Station Max";
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
-    int vad_threshold = 450;          // RMS threshold for VAD
+    int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
 };
 
@@ -176,6 +211,8 @@ struct MqttConfig {
     std::string password;
     std::string base_topic = "openstation/station_max";
     bool discovery = true;
+    bool zigbee_mirror = false;
+    bool zigbee_pairing = false;
 };
 
 struct OtaConfig {
@@ -189,6 +226,7 @@ struct NetworkConfig {
     bool wifi_adb_enabled = true;
     int wifi_adb_port = 5555;
     bool wifi_power_save_off = true;
+    bool auto_dns = true;
 };
 
 struct AlarmEntry {
@@ -197,7 +235,9 @@ struct AlarmEntry {
     std::array<bool, 7> days{};        // Mon..Sun; all false = one-shot
     std::string label;
     bool enabled = true;
-    std::string sound = "chime";       // wave, calm, chime
+    std::string sound = "chime";       // wave, calm, chime, music
+    std::string music_query;           // optional query for music/radio alarm wake-up
+    bool morning = false;
 };
 
 struct HomeAssistantConfig {
@@ -205,17 +245,15 @@ struct HomeAssistantConfig {
     std::string token; // long-lived access token; never exposed via status JSON
 };
 
-struct NightModeConfig {
+struct ZigbeeConfig {
     bool enabled = true;
-    std::string start_time = "23:00"; // HH:MM
-    std::string end_time = "07:00";   // HH:MM
-    bool use_lux = true;
-    double lux_threshold = 2.0;
-    bool disable_ring = true;
-    int screen_brightness = 18;       // 1..100 %
-    int max_assistant_volume = 28;    // 10..100 %
-    int sunrise_minutes = 7;          // 0..15 min before alarm
-    int alarm_ramp_sec = 25;          // 0..60 sec alarm chime ramp
+    int channel = 15;      // IEEE 802.15.4 channel 11..26
+    int tx_power_dbm = 8;  // Radio TX power dBm (-20..20)
+};
+
+struct ListenerPreferences {
+    std::string voice = "Aoede";
+    std::vector<std::string> notes;
 };
 
 struct DaemonConfig {
@@ -229,13 +267,17 @@ struct DaemonConfig {
     LocationConfig location;
     InputConfig input;
     AssistantConfig assistant;
+    // The active profile lives in assistant so existing tools always see its notes.
+    std::map<std::string, ListenerPreferences> saved_listeners;
+    bool change_listener(const std::string& action, const std::string& name);
     WyomingConfig wyoming;
     MqttConfig mqtt;
     OtaConfig ota;
     NetworkConfig network;
+    NightSchedule night;
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
-    NightModeConfig night_mode;
+    ZigbeeConfig zigbee;
 
     json::Value to_json() const;
     void from_json(const json::Value& v);

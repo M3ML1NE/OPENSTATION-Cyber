@@ -260,8 +260,12 @@ class HomeEqWidgetController(
                         channelBoxes[next].requestFocus()
                         return true
                     }
+                    if (adjustingChannel >= 0 && chIdx == 0) {
+                        return true // stay cleanly anchored at left edge while adjusting
+                    }
                     if (focused === btnPresetPill || chIdx == 0) {
-                        return true // stay cleanly anchored at left edge of EQ
+                        // Allow parent DPAD_LEFT handler to switch pages or leave widget
+                        return false
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
@@ -358,7 +362,16 @@ class HomeEqWidgetController(
     private fun updateHintText() {
         if (!::tvHint.isInitialized) return
         if (adjustingChannel >= 0) {
-            tvHint.text = "▲▼ Изменить ${channelTitles[adjustingChannel]} · ◄► Полоса · OK готово"
+            tvHint.text = SpriteIcons.makeInlineText(
+                context,
+                listOf(
+                    R.drawable.ic_sp_arrow_up to "",
+                    R.drawable.ic_sp_arrow_down to " Изменить ${channelTitles[adjustingChannel]} · ",
+                    R.drawable.ic_sp_arrow_left to "",
+                    R.drawable.ic_sp_arrow_right to " Полоса · OK готово"
+                ),
+                14
+            )
             tvHint.setTextColor(Color.parseColor("#E8C686"))
         } else {
             tvHint.text = "OK на полосе — настройка уровня · Пресет: ${presetLabels[preset] ?: preset}"

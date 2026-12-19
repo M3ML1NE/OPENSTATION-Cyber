@@ -69,7 +69,7 @@ private:
                                     std::string& out_err,
                                     int progress_start = -1, int progress_end = -1);
     void repair_mismatched_apks_on_boot();
-    void run_check_sync();
+    void run_check_sync(bool auto_startup = false);
     void run_install_sync(bool force);
     void emit_status();
     std::vector<std::string> build_manifest_urls(const std::string& repo, const std::string& branch) const;
@@ -101,6 +101,7 @@ private:
     int progress_pct_ = 0;
     std::string progress_text_;
     std::string error_;
+    std::string last_ota_error_;
     int64_t last_check_epoch_ = 0;
     std::vector<std::string> changed_components_;
 
@@ -116,6 +117,7 @@ private:
     OtaArtifactInfo remote_launcher_;
     OtaArtifactInfo remote_ime_;
     OtaArtifactInfo remote_bootanim_;
+    OtaArtifactInfo remote_bootlogod_;
     std::string remote_manifest_raw_;
 };
 

@@ -1,13 +1,18 @@
 #include "hw/audio_engine.hpp"
+#include "hw/alsa_card_discovery.hpp"
 #include "hw/loopback_channels.hpp"
+#include "hw/playback_gap_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "utils/logger.hpp"
 
 #include <aaudio/AAudio.h>
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sound/asound.h>
@@ -23,6 +28,10 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kVqeRetrySeconds = 30;
+// VQE capture path: AGC gain ceiling while the speaker is playing (and for this long after the
+// last written frame). The idle gain on this path is ~1.35; the speech gain would be 2.75..3.5.
+constexpr float kVqePlaybackGainCap = 1.7f;
+constexpr int64_t kPlaybackCapTailMs = 300;
 
 bool is_android_boot_completed() {
 #if defined(__ANDROID__)
@@ -33,8 +42,75 @@ bool is_android_boot_completed() {
 #endif
 }
 
-bool check_pcm_card_present() {
-    return (access("/dev/snd/pcmC0D1c", F_OK) == 0) || (access("/dev/snd/pcmC0D0p", F_OK) == 0);
+bool check_pcm_card_present(std::string* out_cards_summary = nullptr, int* out_card_idx = nullptr) {
+    const auto probe = hw::probe_live_asound();
+    if (out_cards_summary) *out_cards_summary = probe.cards_summary;
+    if (out_card_idx) *out_card_idx = probe.hw_card_index();
+    return hw::hw_pcm_capture_or_playback_node_exists(probe);
+}
+
+std::string find_alsa_capture_holder(int hw_card_index, int64_t self_pid) {
+    auto describe_pid = [](int64_t pid) -> std::string {
+        const std::string base = "/proc/" + std::to_string(pid);
+        return format_proc_holder_label(
+            hw::read_text_bounded((base + "/comm").c_str(), 128),
+            hw::read_text_bounded((base + "/cmdline").c_str(), 512),
+            pid);
+    };
+
+    if (hw_card_index >= 0) {
+        const std::string card_dir = "/proc/asound/card" + std::to_string(hw_card_index);
+        if (DIR* d = ::opendir(card_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(d)) {
+                const char* n = ent->d_name;
+                if (std::strncmp(n, "pcm", 3) != 0) continue;
+                const size_t len = std::strlen(n);
+                if (len < 5 || n[len - 1] != 'c') continue;
+                const std::string sub_path = card_dir + "/" + n + "/sub0/status";
+                const int64_t owner = parse_proc_asound_owner_pid(hw::read_text_bounded(sub_path.c_str(), 1024));
+                if (owner > 0 && owner != self_pid) {
+                    ::closedir(d);
+                    return describe_pid(owner);
+                }
+            }
+            ::closedir(d);
+        }
+    }
+
+    if (DIR* proc = ::opendir("/proc")) {
+        while (struct dirent* pent = ::readdir(proc)) {
+            if (!std::isdigit(static_cast<unsigned char>(pent->d_name[0]))) continue;
+            bool all_digits = true;
+            for (const char* p = pent->d_name; *p; ++p) {
+                if (!std::isdigit(static_cast<unsigned char>(*p))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (!all_digits) continue;
+            const int64_t pid = std::atoll(pent->d_name);
+            if (pid <= 0 || pid == self_pid) continue;
+            const std::string fd_dir = std::string("/proc/") + pent->d_name + "/fd";
+            DIR* fds = ::opendir(fd_dir.c_str());
+            if (!fds) continue;
+            while (struct dirent* fent = ::readdir(fds)) {
+                if (fent->d_name[0] == '.') continue;
+                char target[256] {};
+                const ssize_t r = ::readlink((fd_dir + "/" + fent->d_name).c_str(), target, sizeof(target) - 1);
+                if (r > 0) {
+                    target[r] = '\0';
+                    if (is_pcm_capture_dev_path(target, hw_card_index)) {
+                        ::closedir(fds);
+                        ::closedir(proc);
+                        return describe_pid(pid);
+                    }
+                }
+            }
+            ::closedir(fds);
+        }
+        ::closedir(proc);
+    }
+    return "";
 }
 
 int64_t steady_now_ms() {
@@ -64,6 +140,7 @@ struct AAudioApi {
     int32_t (*stream_getSampleRate)(AAudioStream*) = nullptr;
     int32_t (*stream_getChannelCount)(AAudioStream*) = nullptr;
     aaudio_format_t (*stream_getFormat)(AAudioStream*) = nullptr;
+    int64_t (*stream_getFramesRead)(AAudioStream*) = nullptr;
     const char* (*convertResultToText)(aaudio_result_t) = nullptr;
 
     bool load() {
@@ -101,6 +178,7 @@ struct AAudioApi {
             load_sym(stream_getFormat, "AAudioStream_getFormat");
         load_sym(builder_setInputPreset, "AAudioStreamBuilder_setInputPreset", false);
         load_sym(convertResultToText, "AAudio_convertResultToText", false);
+        load_sym(stream_getFramesRead, "AAudioStream_getFramesRead", false);
         return ok;
     }
 
@@ -111,10 +189,28 @@ struct AAudioApi {
 
 AAudioApi g_aa;
 
-AAudioStream* open_aaudio_input(int req_ch, int req_rate, int32_t preset) {
-    if (preset >= 0 && !g_aa.builder_setInputPreset) return nullptr;
+std::string format_aaudio_fail(const char* stage, aaudio_result_t r) {
+    char buf[160];
+    const char* s = (g_aa.convertResultToText) ? g_aa.err_str(r) : "AAudioError";
+    snprintf(buf, sizeof(buf), "%s=%d (%s)", stage ? stage : "aaudio", static_cast<int>(r), s ? s : "?");
+    return std::string(buf);
+}
+
+AAudioStream* open_aaudio_input(int req_ch, int req_rate, int32_t preset, std::string* out_err = nullptr) {
+    if (!g_aa.handle) {
+        if (out_err) *out_err = "libaaudio.so not loaded";
+        return nullptr;
+    }
+    if (preset >= 0 && !g_aa.builder_setInputPreset) {
+        if (out_err) *out_err = "setInputPreset unsupported";
+        return nullptr;
+    }
     AAudioStreamBuilder* b = nullptr;
-    if (g_aa.createStreamBuilder(&b) != AAUDIO_OK || !b) return nullptr;
+    aaudio_result_t cb_r = g_aa.createStreamBuilder(&b);
+    if (cb_r != AAUDIO_OK || !b) {
+        if (out_err) *out_err = format_aaudio_fail("createBuilder", cb_r);
+        return nullptr;
+    }
     g_aa.builder_setDirection(b, AAUDIO_DIRECTION_INPUT);
     g_aa.builder_setSampleRate(b, req_rate);
     g_aa.builder_setChannelCount(b, req_ch);
@@ -127,8 +223,13 @@ AAudioStream* open_aaudio_input(int req_ch, int req_rate, int32_t preset) {
     AAudioStream* s = nullptr;
     aaudio_result_t r = g_aa.builder_openStream(b, &s);
     g_aa.builder_delete(b);
-    if (r != AAUDIO_OK || !s) return nullptr;
-    if (g_aa.stream_getFormat(s) != AAUDIO_FORMAT_PCM_I16) {
+    if (r != AAUDIO_OK || !s) {
+        if (out_err) *out_err = format_aaudio_fail("openStream", r);
+        return nullptr;
+    }
+    aaudio_format_t actual_fmt = g_aa.stream_getFormat(s);
+    if (actual_fmt != AAUDIO_FORMAT_PCM_I16) {
+        if (out_err) *out_err = "unexpected format=" + std::to_string(static_cast<int>(actual_fmt));
         g_aa.stream_close(s);
         return nullptr;
     }
@@ -177,8 +278,8 @@ std::array<float, 24> compute_spectrum_16k(const int16_t* samples, size_t count)
         }
         float power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
         float mag = std::sqrt(std::max(0.0f, power)) / static_cast<float>(count);
-        // Log-compress with high dynamic range for lively LED visualizer response
-        float scaled = std::clamp(std::log1p(mag * 450.0f) / 1.8f, 0.0f, 1.0f);
+        // Log-compress for pleasing LED response
+        float scaled = std::clamp(std::log1p(mag * 45.0f) / 2.8f, 0.0f, 1.0f);
         bands[b] = scaled;
     }
     return bands;
@@ -186,33 +287,18 @@ std::array<float, 24> compute_spectrum_16k(const int16_t* samples, size_t count)
 
 void decimate_to_16k(const float* in, size_t frames, int sample_rate,
                      double& resamp_phase,
-                     std::vector<float>& rem48, std::vector<float>& comb_scratch,
+                     SpeechDecimator& decimator,
                      std::vector<float>& out16) {
     out16.clear();
     if (!in || frames == 0 || sample_rate <= 0) return;
 
     if (sample_rate == 16000) {
-        rem48.clear();
         out16.assign(in, in + frames);
     } else if (sample_rate == 48000) {
-        // 3-sample FIR box decimation (anti-aliasing lowpass before /3), preserving trailing remainder
-        comb_scratch.clear();
-        comb_scratch.insert(comb_scratch.end(), rem48.begin(), rem48.end());
-        comb_scratch.insert(comb_scratch.end(), in, in + frames);
-        rem48.clear();
-
-        const size_t total = comb_scratch.size();
-        const size_t usable = (total / 3) * 3;
-        out16.resize(usable / 3);
-        const float* comb = comb_scratch.data();
-        for (size_t i = 0, o = 0; i < usable; i += 3, ++o) {
-            out16[o] = (comb[i] + comb[i + 1] + comb[i + 2]) * (1.0f / 3.0f);
-        }
-        if (usable < total) {
-            rem48.assign(comb + usable, comb + total);
-        }
+        float y = 0.0f;
+        for (size_t i = 0; i < frames; ++i)
+            if (decimator.push(in[i], y)) out16.push_back(y);
     } else {
-        rem48.clear();
         const double ratio = static_cast<double>(sample_rate) / 16000.0;
         while (resamp_phase < static_cast<double>(frames)) {
             const size_t idx = static_cast<size_t>(resamp_phase);
@@ -254,45 +340,43 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
     input_retry_allowed_ = std::move(input_retry_allowed);
     hal_recover_cb_ = std::move(hal_recover_cb);
     hal_recoveries_.store(0);
+    const auto init_probe = hw::probe_live_asound();
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
         capture_backend_ = "initializing";
         capture_error_.clear();
+        capture_error_detail_.clear();
         playback_error_.clear();
-        pcm_card_present_ = true;
+        playback_error_detail_.clear();
+        aaudio_capture_error_.clear();
+        aaudio_playback_error_.clear();
+        cards_summary_ = init_probe.cards_summary;
+        hw_card_index_ = init_probe.hw_card_index();
+        pcm_card_present_ = hw::hw_pcm_capture_or_playback_node_exists(init_probe);
     }
     wav_ring_.assign(kWavRingMax, 0);
-    aec_.reset(true);
-    aec_x_clean_ = true;
-    aec_hangover_ = 0;
-    hp_mic_.reset();
-    hp_ref_.reset();
+    reset_capture_dsp();
     agc_gain_ = 1.0f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
     cap_warmup_frames_ = 24;
     clean_buf_.reserve(1024 * 16);
     f48_buf_.reserve(1024);
-    f48_comb_buf_.reserve(1040);
     f16_batch_buf_.reserve(400);
     ref48_buf_.reserve(1024);
-    ref48_comb_buf_.reserve(1040);
     ref16_batch_buf_.reserve(400);
     mono_buf_.reserve(1024);
     combined_buf_.reserve(1040);
     out_batch_buf_.reserve(400);
+    raw_batch_buf_.reserve(400);
     out16k_acc_.reserve(1024);
+    raw16_acc_.reserve(1024);
     out16k_head_ = 0;
 
     bool ok = g_aa.load();
     aaudio_loaded_.store(ok);
     if (!ok) {
-        {
-            std::lock_guard<std::mutex> lk(stat_mu_);
-            capture_backend_ = "unavailable";
-        }
-        LOGE("AudioEngine", "Failed to initialize AAudio library");
-        return false;
+        LOGW("AudioEngine", "Failed to initialize libaaudio.so; falling back to direct ALSA I/O");
     }
 
     running_.store(true);
@@ -322,20 +406,37 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
         cfg_ = cfg;
     }
     mic_muted_.store(cfg.mic_muted);
+    if (reopen || cfg.mic_muted) room_.cancel();
     if (reopen) {
         reopen_capture_.store(true);
     }
 }
 
 void AudioEngine::set_mic_muted(bool muted) {
-    mic_muted_.store(muted);
-    std::lock_guard<std::mutex> lk(cfg_mu_);
-    cfg_.mic_muted = muted;
+    const bool prev = mic_muted_.exchange(muted);
+    if (muted) room_.cancel();
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_.mic_muted = muted;
+    }
+    if (prev != muted) {
+        reopen_capture_.store(true);
+    }
 }
 
 void AudioEngine::set_capture_enabled(bool enabled) {
     bool prev = capture_enabled_.exchange(enabled);
+    if (!enabled) room_.cancel();
     if (prev != enabled) reopen_capture_.store(true);
+}
+
+void AudioEngine::request_capture_reopen(bool reset_recovery_backoff) {
+    if (reset_recovery_backoff) {
+        manual_recovery_requested_.store(true);
+        hal_recovery_exhausted_.store(false);
+        hal_recovery_gave_up_.store(false);
+    }
+    reopen_capture_.store(true);
 }
 
 void AudioEngine::set_ws_audio_sink(WsAudioCallback cb) {
@@ -362,8 +463,26 @@ void AudioEngine::push_external_spectrum(const std::array<float, 24>& bands) {
     if (need) spec_cb_(bands);
 }
 
+void AudioEngine::reset_capture_dsp() {
+    render_reference_.discard();
+    render_alignment_.reset();
+    mic_decimator_.reset();
+    loopback_decimator_.reset();
+    webrtc_apm_.reset();
+    vqe_floor_guard_ = {};
+    last_erle_db_.store(0.0f);
+    aec_source_.store(0);
+    aec_active_.store(false);
+    aec_aligned_.store(false);
+    aec_delay_ms_.store(0);
+    apm_errors_.store(0);
+    ns_level_.store(-1);
+    aec_hangover_ = 0;
+}
+
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
                                 bool vqe_input) {
+    if (frames > 0) last_capture_ms_.store(steady_now_ms());
     AudioConfig cfg_copy;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -399,43 +518,40 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         }
     }
 
-    // Check if speaker loopback channels have active signal before running 16 kHz NLMS AEC
-    bool use_aec = cfg_copy.aec_enable && tracked_ch >= 10 &&
-                   cfg_copy.loopback_channel >= 0 && cfg_copy.loopback_channel < tracked_ch;
-    const int lb_ch = cfg_copy.loopback_channel;
+    // 0..6 are microphones. Never let a user-selected mic cancel itself.
+    int lb_ch = cfg_copy.loopback_channel;
+    // Max revisions differ: the usual 8/9 pair may be silent while only
+    // the speaker mix on 10/11 is live. Respect explicit other selections.
+    if (tracked_ch >= 12 && lb_ch == 8 && ch_sq[8] + ch_sq[9] < frames * 2.0 &&
+        ch_sq[10] + ch_sq[11] > frames * 50.0) lb_ch = 10;
     const bool has_stereo_lb = is_stereo_loopback(lb_ch, tracked_ch);
-    if (use_aec && frames > 0) {
-        const double lb_sq = has_stereo_lb
-                                 ? 0.5 * (ch_sq[lb_ch] + ch_sq[lb_ch + 1])
-                                 : ch_sq[lb_ch];
-        if (lb_sq > static_cast<double>(frames) * 25.0) {
-            aec_hangover_ = 30; // ~600 ms hangover after playback stops
-            aec_x_clean_ = false;
-        } else if (aec_hangover_ > 0) {
-            --aec_hangover_;
-        } else {
-            if (!aec_x_clean_) {
-                aec_.reset_history();
-                hp_ref_.reset();
-                aec_x_clean_ = true;
-            }
-            use_aec = false;
-        }
+    const bool hardware_ref = tracked_ch >= 10 && cfg_copy.loopback_enable &&
+        lb_ch >= 7 && lb_ch < tracked_ch && cfg_copy.primary_mic_channel != lb_ch &&
+        !(has_stereo_lb && cfg_copy.primary_mic_channel == lb_ch + 1);
+    const bool use_aec = cfg_copy.aec_enable && hardware_ref;
+    if (use_aec && frames) {
+        const double lb_sq = has_stereo_lb ? (ch_sq[lb_ch] + ch_sq[lb_ch + 1]) * 0.5 : ch_sq[lb_ch];
+        if (lb_sq > frames * 25.0) aec_hangover_ = 30;
+        else if (aec_hangover_ > 0) --aec_hangover_;
+    } else {
+        aec_hangover_ = 0;
     }
 
+    const bool measuring = room_.active();
     // 2. Mix/select mono mic channel and aligned loopback reference in float32
     f48_buf_.resize(frames);
     float* f48 = f48_buf_.data();
     float* ref48 = nullptr;
-    if (use_aec) {
+    if (tracked_ch >= 10) {
         ref48_buf_.resize(frames);
         ref48 = ref48_buf_.data();
     }
 
     if (cfg_copy.mic_muted) {
         std::fill(f48_buf_.begin(), f48_buf_.end(), 0.0f);
-        if (use_aec) std::fill(ref48_buf_.begin(), ref48_buf_.end(), 0.0f);
+        if (ref48) std::fill(ref48_buf_.begin(), ref48_buf_.end(), 0.0f);
     } else {
+        const bool fixed_mix = aec_hangover_ || measuring || (cfg_copy.aec_enable && playing_active_.load());
         int best_c = 0;
         if (tracked_ch >= 7) {
             float max_nrms = ch_rms_[0];
@@ -454,17 +570,17 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             } else if (tracked_ch < 7) {
                 mic_f = samp[0]; // beamformer below reads channels 0..6
             } else {
-                // During active speaker playback with NLMS AEC, use stationary omni sum across
+                // During active speaker playback with AEC3, use stationary omni sum across
                 // the 7 symmetric mics: 20 ms best_c hopping shifts phase/delay every frame and
                 // prevents the adaptive FIR from converging. When quiet, favor nearest mic + omni.
                 float omni_s = (samp[0] + samp[1] + samp[2] + samp[3] +
                                 samp[4] + samp[5] + samp[6]) * (1.0f / 7.0f);
-                mic_f = use_aec ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
+                mic_f = fixed_mix ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
             }
             f48[f] = mic_f;
 
-            if (use_aec) {
-                ref48[f] = has_stereo_lb
+            if (ref48) {
+                ref48[f] = !use_aec ? 0.0f : has_stereo_lb
                                ? 0.5f * (samp[lb_ch] + samp[lb_ch + 1])
                                : samp[lb_ch];
             }
@@ -473,45 +589,81 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
     // 3. Downsample mic (and synchronized loopback ref when active) to 16 kHz
     decimate_to_16k(f48_buf_.data(), frames, sample_rate,
-                    resamp_phase_, f48_rem_, f48_comb_buf_, f16_batch_buf_);
-    if (use_aec && !cfg_copy.mic_muted) {
+                    resamp_phase_, mic_decimator_, f16_batch_buf_);
+    if (ref48) {
+        // Clock even silent periods so the two FIR histories never drift.
         decimate_to_16k(ref48_buf_.data(), frames, sample_rate,
-                        ref_resamp_phase_, ref48_rem_, ref48_comb_buf_, ref16_batch_buf_);
+                        ref_resamp_phase_, loopback_decimator_, ref16_batch_buf_);
+    }
+    const size_t n16 = f16_batch_buf_.size();
+    const bool sync_ref = use_aec && ref16_batch_buf_.size() == n16 &&
+        (aec_hangover_ > 0 || !is_playback_or_tail_active(350));
+    if (cfg_copy.aec_enable && !sync_ref && !cfg_copy.mic_muted) {
+        ref16_batch_buf_.resize(n16);
+        const uint64_t epoch = playback_epoch_.load();
+        if (epoch != render_epoch_) {
+            render_alignment_.reset();
+            render_epoch_ = epoch;
+        }
+        if (n16) {
+            render_reference_.read(ref16_batch_buf_.data(), n16, epoch, steady_now_ms());
+            render_alignment_.process(f16_batch_buf_.data(), ref16_batch_buf_.data(), n16);
+        }
     } else {
-        ref48_rem_.assign(f48_rem_.size(), 0.0f);
-        ref_resamp_phase_ = resamp_phase_;
+        render_reference_.discard();
+        render_alignment_.reset();
     }
 
-    // 4. 2-stage 95 Hz High-Pass Filter on mic & ref -> 16 kHz Delay-Aligned NLMS AEC -> Far-Field AGC
+    // Reject a manually selected digital loopback channel for acoustic calibration.
+    if (tracked_ch >= 10 && cfg_copy.primary_mic_channel >= 7) room_.cancel();
+    // Use the pre-AGC/pre-AEC microphone signal, never the loopback reference.
+    if (measuring && !cfg_copy.mic_muted && !mic_muted_.load() && capture_enabled_.load() &&
+        room_.feed(f16_batch_buf_.data(), f16_batch_buf_.size(), steady_now_ms())) return;
+
+    // 4. Matched high-pass filters -> AEC3 -> NS2 -> far-field gain control.
     out_batch_buf_.resize(f16_batch_buf_.size());
     if (cfg_copy.mic_muted || f16_batch_buf_.empty()) {
         std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
+        raw_batch_buf_.assign(f16_batch_buf_.size(), 0.0f);
     } else {
-        const size_t n16 = f16_batch_buf_.size();
-        for (size_t i = 0; i < n16; ++i) {
-            f16_batch_buf_[i] = hp_mic_.process(f16_batch_buf_[i]);
-        }
-        if (use_aec) {
-            const size_t nref = std::min(n16, ref16_batch_buf_.size());
-            for (size_t i = 0; i < nref; ++i) {
-                ref16_batch_buf_[i] = hp_ref_.process(ref16_batch_buf_[i]);
-            }
-            if (nref > 0) {
-                aec_.process_block(f16_batch_buf_.data(), ref16_batch_buf_.data(), nref);
-            }
-        }
+        const int source = !cfg_copy.aec_enable ? 0 : (sync_ref ? 2 : 1);
+        const int previous_source = aec_source_.load();
+        if (source && previous_source && source != previous_source) webrtc_apm_.reset();
+        // APM applies a 100 Hz Butterworth HPF whenever NS is on, and AEC3
+        // does the same on render. Use that single matched pair, including
+        // when noise suppression is toggled, rather than cascading more HPFs.
+        const int ns = 3;
+        webrtc_apm_.configure(source != 0, cfg_copy.ns_enable, ns, true);
+        webrtc_apm_.process(f16_batch_buf_.data(), source ? ref16_batch_buf_.data() : nullptr,
+                            n16, sync_ref ? 6 : (render_alignment_.shift_ms() ?
+                                RenderAlignment::headroom_ms : 60));
+        aec_source_.store(source);
+        aec_active_.store(webrtc_apm_.reference_active());
+        aec_aligned_.store(source == 1 && render_alignment_.settled() &&
+                           webrtc_apm_.reference_active() && webrtc_apm_.healthy());
+        aec_delay_ms_.store(render_alignment_.delay_ms() ? render_alignment_.delay_ms() :
+                            webrtc_apm_.delay_ms());
+        apm_errors_.store(webrtc_apm_.errors());
+        ns_level_.store(cfg_copy.ns_enable ? ns : -1);
+        last_erle_db_.store(webrtc_apm_.last_erle_db());
 
+        // Pre-AGC copy of the block (after HPF/AEC): what the microphone really picked up.
+        raw_batch_buf_.assign(f16_batch_buf_.begin(), f16_batch_buf_.end());
         double raw_sq = 0.0;
+        float raw_peak = 0.0f;
         for (size_t i = 0; i < n16; ++i) {
             const float y2 = f16_batch_buf_[i];
             raw_sq += static_cast<double>(y2) * y2;
+            const float av = std::fabs(y2);
+            if (av > raw_peak) raw_peak = av;
         }
         float raw_rms = static_cast<float>(std::sqrt(raw_sq / static_cast<double>(n16)));
 
-        // Suppress PDM hardware filter startup transient during first ~500 ms after opening capture
+        // Suppress PDM hardware filter startup transient briefly after opening capture
         if (cap_warmup_frames_ > 0) {
             --cap_warmup_frames_;
             std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
+            std::fill(raw_batch_buf_.begin(), raw_batch_buf_.end(), 0.0f);
             if (cap_warmup_frames_ == 1) {
                 agc_noise_floor_ = std::clamp(raw_rms, 18.0f, 350.0f);
             }
@@ -519,51 +671,94 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const float sens_norm = std::clamp(cfg_copy.mic_sensitivity, 10, 100) / 100.0f;
             const bool is_raw_multi = (tracked_ch >= 8);
             const bool is_vqe = (tracked_ch <= 2);
+            const bool pb_tail = is_playback_or_tail_active(500) || webrtc_apm_.reference_active();
             const float min_gain = 0.50f;
-            const float max_gain = is_raw_multi ? (8.0f + sens_norm * 24.0f) :
-                                   is_vqe       ? (0.90f + sens_norm * 0.90f) :
-                                                  (1.8f + sens_norm * 5.0f);
-            const float target_rms = is_vqe ? (850.0f + sens_norm * 350.0f) :
-                                              (1800.0f + sens_norm * 800.0f);
-            const float idle_noise_cap = is_vqe ? (60.0f + sens_norm * 40.0f) :
-                                                  (120.0f + sens_norm * 100.0f);
+            float max_gain = is_raw_multi ? (10.0f + sens_norm * 26.0f) :
+                             is_vqe       ? vqe_max_speech_gain(sens_norm) :
+                                            (2.4f + sens_norm * 6.0f);
+            // VQE capture: the hardware AEC leaves a residual of the station's own voice well
+            // above the speech trigger; keep gain bounded while playing and through tail.
+            if (is_vqe && (playing_active_.load() ||
+                           (steady_now_ms() - last_playback_end_ms_.load()) < kPlaybackCapTailMs)) {
+                max_gain = std::min(max_gain, kVqePlaybackGainCap);
+            }
+            const float target_rms = is_vqe ? vqe_target_rms(sens_norm) :
+                                              (2600.0f + sens_norm * 1400.0f);
+            const float idle_noise_cap = is_vqe ? (75.0f + sens_norm * 55.0f) :
+                                                  (140.0f + sens_norm * 120.0f);
 
-            // Track idle ambient room floor slowly (never chase active speech or playback residual upward)
-            if (raw_rms < agc_noise_floor_ * 2.2f + 15.0f &&
-                (!use_aec || raw_rms < agc_noise_floor_)) {
-                float nf_rate = (raw_rms < agc_noise_floor_) ? 0.08f : 0.015f;
+            // A persistent new noise source (e.g. a fan) can exceed the old
+            // floor several times over. Learn it when VAD reports no speech,
+            // but never learn playback, or a distant voice, as the room floor.
+            const bool vad = cfg_copy.ns_enable && webrtc_apm_.healthy();
+            const bool voiced = vad && webrtc_apm_.voice_detected();
+            const float floor_sample = vqe_floor_guard_.observe(
+                raw_rms, agc_noise_floor_, sens_norm, n16, vqe_input && vad && !pb_tail && !voiced);
+            if (raw_rms < agc_noise_floor_ ||
+                (!pb_tail && !voiced && (vad || raw_rms < agc_noise_floor_ * 2.2f + 15.0f))) {
+                const float nf_rate = raw_rms < agc_noise_floor_ ? 0.08f : (vad ? 0.035f : 0.015f);
                 agc_noise_floor_ = std::clamp(
-                    agc_noise_floor_ * (1.0f - nf_rate) + raw_rms * nf_rate,
+                    agc_noise_floor_ * (1.0f - nf_rate) + floor_sample * nf_rate,
                     15.0f, 1200.0f);
             }
 
             float ready_gain = std::clamp(
                 idle_noise_cap / std::max(agc_noise_floor_, 18.0f),
-                is_raw_multi ? 2.5f : (is_vqe ? 0.85f : 1.2f),
-                max_gain * 0.75f);
+                is_raw_multi ? 3.0f : (is_vqe ? 1.05f : 1.3f),
+                is_vqe ? vqe_idle_gain_cap(sens_norm) : max_gain * 0.70f);
 
-            float speech_trig = agc_noise_floor_ * (is_vqe ? 1.35f : 1.18f - sens_norm * 0.12f) + 5.0f;
-            bool speech_present = (raw_rms > speech_trig);
+            float speech_trig = is_vqe ? vqe_speech_trigger(agc_noise_floor_, sens_norm)
+                                       : agc_noise_floor_ * (1.16f - sens_norm * 0.12f) + 5.0f;
+            float peak_trig = std::max(speech_trig * 2.8f, 320.0f);
+            // VAD only steers gain. Never gate mic samples on a VAD decision:
+            // a quiet first consonant must reach the wake detector and ASR.
+            const bool onset = raw_rms > speech_trig * 1.6f && raw_peak > peak_trig;
+            const bool speech_present = (!vad || voiced || onset) &&
+                                        (raw_rms > speech_trig || raw_peak > peak_trig);
+            if (vad && !voiced && !onset) {
+                ready_gain = std::min(ready_gain, std::max(min_gain,
+                    idle_noise_cap / std::max(agc_noise_floor_, 18.0f)));
+            }
 
             float prev_gain = agc_gain_;
-            if (speech_present) {
+            if (is_vqe && pb_tail) {
+                // During playback + echo tail, let verified speech still boost cleanly (capped below
+                // full far-field max) while decaying gently on idle frames.
+                if (speech_present) {
+                    const float pb_max = std::max(ready_gain, max_gain * 0.65f);
+                    float desired = std::clamp(target_rms / std::max(raw_rms, 25.0f), min_gain, pb_max);
+                    float alpha = (desired < agc_gain_) ? 0.45f : 0.35f;
+                    agc_gain_ = agc_gain_ * (1.0f - alpha) + desired * alpha;
+                    agc_hold_frames_ = 22;
+                } else if (agc_hold_frames_ > 0) {
+                    --agc_hold_frames_;
+                    agc_gain_ = agc_gain_ * 0.96f + ready_gain * 0.04f;
+                } else {
+                    agc_gain_ = agc_gain_ * 0.88f + ready_gain * 0.12f;
+                }
+            } else if (speech_present) {
                 float desired = std::clamp(target_rms / std::max(raw_rms, 25.0f), min_gain, max_gain);
-                float alpha = (desired < agc_gain_) ? 0.45f : 0.40f; // fast responsive attack
+                float alpha = (desired < agc_gain_) ? 0.45f : 0.48f; // fast syllable-onset attack
                 agc_gain_ = agc_gain_ * (1.0f - alpha) + desired * alpha;
-                agc_hold_frames_ = 25; // ~500 ms hold across syllable/word gaps
+                agc_hold_frames_ = 30; // ~600 ms hold across natural pauses
             } else if (agc_hold_frames_ > 0) {
                 --agc_hold_frames_;
-                agc_gain_ = agc_gain_ * 0.98f + ready_gain * 0.02f;
+                const float release = vad && !voiced ? 0.12f : 0.015f;
+                agc_gain_ += release * (ready_gain - agc_gain_);
             } else {
-                agc_gain_ = agc_gain_ * 0.91f + ready_gain * 0.09f;
+                agc_gain_ = agc_gain_ * 0.92f + ready_gain * 0.08f;
             }
+            // Avoid re-amplifying residual noise or saturating on a close
+            // speaker. Keep the existing soft limiter for the leading edge.
+            if (vad && raw_peak > 1.0f)
+                max_gain = std::clamp(28000.0f / raw_peak, min_gain, max_gain);
             agc_gain_ = std::clamp(agc_gain_, min_gain, max_gain);
 
-            // Gentle sub-floor expander ONLY in true idle silence well below speech trig
+            // Gentle sub-floor expander ONLY well below the ambient noise floor (never clips soft speech onsets)
             float ns_mul = 1.0f;
-            if (cfg_copy.ns_enable && !speech_present && agc_hold_frames_ == 0) {
-                float ratio = raw_rms / std::max(agc_noise_floor_ * 1.15f, 15.0f);
-                ns_mul = std::clamp(0.80f + 0.20f * ratio, 0.80f, 1.0f);
+            if (cfg_copy.ns_enable && !speech_present && agc_hold_frames_ == 0 && raw_rms < agc_noise_floor_ * 0.92f) {
+                float ratio = raw_rms / std::max(agc_noise_floor_ * 0.92f, 15.0f);
+                ns_mul = std::clamp(0.84f + 0.16f * ratio, 0.84f, 1.0f);
             }
 
             const float start_g = prev_gain * ns_mul;
@@ -587,6 +782,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     }
 
     out16k_acc_.insert(out16k_acc_.end(), out_batch_buf_.begin(), out_batch_buf_.end());
+    raw16_acc_.insert(raw16_acc_.end(), raw_batch_buf_.begin(), raw_batch_buf_.end());
 
     // Emit fixed 320-sample (20 ms @ 16 kHz) frames downstream
     bool need_spec = static_cast<bool>(spec_cb_);
@@ -597,12 +793,16 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
     while (out16k_acc_.size() - out16k_head_ >= 320) {
         const int16_t* frame16 = out16k_acc_.data() + out16k_head_;
+        const float* frame_raw = raw16_acc_.data() + out16k_head_;
         double sq = 0.0;
+        double raw_sq_frame = 0.0;
         for (size_t i = 0; i < 320; ++i) {
             double v = frame16[i];
             sq += v * v;
+            raw_sq_frame += static_cast<double>(frame_raw[i]) * frame_raw[i];
         }
         float rms = static_cast<float>(std::sqrt(sq / 320.0));
+        float raw_rms = static_cast<float>(std::sqrt(raw_sq_frame / 320.0));
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             mono_rms_ = mono_rms_ * 0.5f + rms * 0.5f;
@@ -619,12 +819,15 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         }
 
         if (pcm_cb_) {
-            pcm_cb_(frame16, 320, rms, vqe_input);
+            pcm_cb_(frame16, 320, rms, vqe_input, raw_rms,
+                    cfg_copy.mic_muted ? 0.0f : std::clamp(agc_noise_floor_, 15.0f, 1200.0f));
         }
+        WsAudioCallback ws_cb_copy;
         {
             std::lock_guard<std::mutex> lk(ws_cb_mu_);
-            if (ws_audio_cb_) ws_audio_cb_(frame16, 320);
+            ws_cb_copy = ws_audio_cb_;
         }
+        if (ws_cb_copy) ws_cb_copy(frame16, 320);
 
         // Internal audio visualizer spectrum: never react to room mic sound; only reset to zero
         // once an external Android Visualizer (UDP 8087) stream stops sending while TTS is idle.
@@ -649,22 +852,46 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     size_t rem16 = out16k_acc_.size() - out16k_head_;
     if (rem16 == 0) {
         out16k_acc_.clear();
+        raw16_acc_.clear();
     } else if (out16k_head_ > 0) {
         std::memmove(out16k_acc_.data(), out16k_acc_.data() + out16k_head_, rem16 * sizeof(int16_t));
         out16k_acc_.resize(rem16);
+        std::memmove(raw16_acc_.data(), raw16_acc_.data() + out16k_head_, rem16 * sizeof(float));
+        raw16_acc_.resize(rem16);
     }
     out16k_head_ = 0;
 }
 
-static int open_alsa_pcm(const char* dev, bool is_capture, unsigned int rate, unsigned int channels,
-                         unsigned int period_frames, unsigned int periods,
-                         unsigned int* out_period_frames = nullptr) {
-    // Must pass O_NONBLOCK so snd_pcm_open returns -EBUSY immediately if audioserver holds the substream.
-    int fd = open(dev, O_RDWR | O_NONBLOCK);
-    if (fd < 0 && is_capture && errno != EBUSY && errno != EAGAIN) {
-        fd = open(dev, O_RDONLY | O_NONBLOCK);
+static std::string format_alsa_stage_err(const char* dev, const char* stage, int err, unsigned int rate = 0, unsigned int ch = 0, int fmt = -1) {
+    char buf[256];
+    const char* fmt_name = (fmt == SNDRV_PCM_FORMAT_S32_LE) ? "S32" :
+                           (fmt == SNDRV_PCM_FORMAT_S16_LE) ? "S16" : "";
+    if (rate > 0 && ch > 0 && *fmt_name) {
+        snprintf(buf, sizeof(buf), "%s %s(%uHz/%uch/%s): %s (errno=%d)",
+                 dev ? dev : "?", stage ? stage : "alsa", rate, ch, fmt_name, strerror(err), err);
+    } else {
+        snprintf(buf, sizeof(buf), "%s %s: %s (errno=%d)",
+                 dev ? dev : "?", stage ? stage : "alsa", strerror(err), err);
     }
-    if (fd < 0) return -1;
+    return std::string(buf);
+}
+
+static int open_alsa_pcm(const char* dev, bool is_capture, unsigned int rate, unsigned int channels,
+                         int pcm_format, unsigned int period_frames, unsigned int periods,
+                         unsigned int* out_period_frames = nullptr,
+                         std::string* out_stage_err = nullptr) {
+    if (out_stage_err) out_stage_err->clear();
+    // Must pass O_NONBLOCK so snd_pcm_open returns -EBUSY immediately if audioserver holds the substream.
+    int fd = open(dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && is_capture && errno != EBUSY && errno != EAGAIN) {
+        fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        int e = errno;
+        if (out_stage_err) *out_stage_err = format_alsa_stage_err(dev, "open", e);
+        errno = e;
+        return -1;
+    }
 
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) {
@@ -702,7 +929,7 @@ static int open_alsa_pcm(const char* dev, bool is_capture, unsigned int rate, un
     };
 
     set_mask_bit(SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-    set_mask_bit(SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+    set_mask_bit(SNDRV_PCM_HW_PARAM_FORMAT, pcm_format);
     set_mask_bit(SNDRV_PCM_HW_PARAM_SUBFORMAT, 0);
     set_interval(SNDRV_PCM_HW_PARAM_CHANNELS, channels, channels);
     set_interval(SNDRV_PCM_HW_PARAM_RATE, rate, rate);
@@ -721,8 +948,9 @@ static int open_alsa_pcm(const char* dev, bool is_capture, unsigned int rate, un
 
     if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
         int e = errno;
-        LOGW("AudioEngine", "ALSA HW_PARAMS failed on %s (rate=%u ch=%u per=%u..%u): %s",
-             dev, rate, channels,
+        if (out_stage_err) *out_stage_err = format_alsa_stage_err(dev, "hw_params", e, rate, channels, pcm_format);
+        LOGW("AudioEngine", "ALSA HW_PARAMS failed on %s (rate=%u ch=%u fmt=%d per=%u..%u): %s",
+             dev, rate, channels, pcm_format,
              get_interval(SNDRV_PCM_HW_PARAM_PERIOD_SIZE).min,
              get_interval(SNDRV_PCM_HW_PARAM_PERIOD_SIZE).max,
              strerror(e));
@@ -746,6 +974,7 @@ static int open_alsa_pcm(const char* dev, bool is_capture, unsigned int rate, un
     sw.stop_threshold = actual_buf;
     if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0) {
         int e = errno;
+        if (out_stage_err) *out_stage_err = format_alsa_stage_err(dev, "sw_params", e, rate, channels, pcm_format);
         LOGW("AudioEngine", "ALSA SW_PARAMS failed on %s: %s", dev, strerror(e));
         ::close(fd);
         errno = e;
@@ -754,12 +983,14 @@ static int open_alsa_pcm(const char* dev, bool is_capture, unsigned int rate, un
 
     if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
         int e = errno;
+        if (out_stage_err) *out_stage_err = format_alsa_stage_err(dev, "prepare", e, rate, channels, pcm_format);
         ::close(fd);
         errno = e;
         return -1;
     }
     if (is_capture && ioctl(fd, SNDRV_PCM_IOCTL_START) < 0) {
         int e = errno;
+        if (out_stage_err) *out_stage_err = format_alsa_stage_err(dev, "start", e, rate, channels, pcm_format);
         ::close(fd);
         errno = e;
         return -1;
@@ -771,101 +1002,346 @@ bool AudioEngine::input_retry_allowed() const {
     return !input_retry_allowed_ || input_retry_allowed_();
 }
 
-bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_errno) {
-    const unsigned int rate = 48000;
-    const unsigned int ch = 16;
-    unsigned int period = 1024; // ~21.3 ms, power-of-2 for Amlogic AXG PDM DMA
-    int fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true, rate, ch, period, 4, &period);
+bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_errno, const std::string& aaudio_err,
+                                             const std::string& capture_mode, bool* out_live_audio) {
+    if (out_live_audio) *out_live_audio = false;
+    const auto asound_probe = hw::probe_live_asound();
+    if (!asound_probe.has_hw_card()) {
+        if (out_errno) *out_errno = ENOENT;
+        {
+            std::lock_guard<std::mutex> lk(stat_mu_);
+            capture_backend_ = "alsa_unavailable";
+            capture_error_ = "no_pcm_device";
+            pcm_card_present_ = false;
+            hw_card_index_ = -1;
+            cards_summary_ = asound_probe.cards_summary;
+            aaudio_capture_error_ = aaudio_err;
+            capture_error_detail_ = "AMLAUGESOUND card absent (cards=" + asound_probe.cards_summary + ")" +
+                                    (aaudio_err.empty() ? "" : "; aaudio: " + aaudio_err);
+        }
+        static auto last_missing_log = std::chrono::steady_clock::time_point::min();
+        const auto log_now = std::chrono::steady_clock::now();
+        if (log_now - last_missing_log >= std::chrono::seconds(15)) {
+            last_missing_log = log_now;
+            LOGW("AudioEngine", "No hardware ALSA card found for capture (cards=%s, aaudio=%s)",
+                 asound_probe.cards_summary.c_str(), aaudio_err.c_str());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        return false;
+    }
+
+    const int hw_card = asound_probe.hw_card_index();
+    const int force_dev = (capture_mode == "alsa_pcm1") ? 1 : -1;
+    const auto candidates = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, hw_card, force_dev);
+
+    struct CapAttempt { unsigned int rate; unsigned int ch; int fmt; };
+    const CapAttempt attempts[] = {
+        {48000, 16, SNDRV_PCM_FORMAT_S16_LE},
+        {48000, 8,  SNDRV_PCM_FORMAT_S16_LE},
+        {48000, 2,  SNDRV_PCM_FORMAT_S16_LE},
+        {16000, 16, SNDRV_PCM_FORMAT_S16_LE},
+        {16000, 8,  SNDRV_PCM_FORMAT_S16_LE},
+        {16000, 2,  SNDRV_PCM_FORMAT_S16_LE},
+        {48000, 16, SNDRV_PCM_FORMAT_S32_LE},
+        {48000, 8,  SNDRV_PCM_FORMAT_S32_LE},
+        {48000, 2,  SNDRV_PCM_FORMAT_S32_LE},
+    };
+
+    int fd = -1;
+    unsigned int rate = 48000;
+    unsigned int ch = 16;
+    int pcm_fmt = SNDRV_PCM_FORMAT_S16_LE;
+    unsigned int period = 1024;
+    std::string opened_dev;
+    int primary_err = 0;
+    bool saw_busy = false;
+    std::string first_stage_err;
+    const bool muted_now = mic_muted_.load();
+
+    auto probe_candidate_live = [&](int cfd, unsigned int p_ch, int p_fmt, unsigned int p_per,
+                                    int& out_max_abs, int& out_frozen) -> bool {
+        if (muted_now) return true;
+        CaptureSignalMonitor probe_mon;
+        std::vector<int16_t> pbuf(static_cast<size_t>(p_per) * p_ch);
+        std::vector<int32_t> praw32((p_fmt == SNDRV_PCM_FORMAT_S32_LE) ? (static_cast<size_t>(p_per) * p_ch) : 0);
+        int read_periods = 0;
+        out_max_abs = 0;
+        for (int tries = 0; tries < 12 && read_periods < 8; ++tries) {
+            if (!running_.load() || !capture_enabled_.load() || reopen_capture_.load()) break;
+            struct snd_xferi xfer {};
+            xfer.buf = (p_fmt == SNDRV_PCM_FORMAT_S32_LE) ? static_cast<void*>(praw32.data()) : static_cast<void*>(pbuf.data());
+            xfer.frames = p_per;
+            if (ioctl(cfd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EPIPE || errno == ESTRPIPE) {
+                    if (errno == ESTRPIPE) ioctl(cfd, SNDRV_PCM_IOCTL_RESUME);
+                    ioctl(cfd, SNDRV_PCM_IOCTL_PREPARE);
+                    ioctl(cfd, SNDRV_PCM_IOCTL_START);
+                    continue;
+                }
+                break;
+            }
+            if (xfer.result <= 0) continue;
+            const size_t got_frames = static_cast<size_t>(xfer.result);
+            const size_t nsamp = std::min(pbuf.size(), got_frames * p_ch);
+            if (p_fmt == SNDRV_PCM_FORMAT_S32_LE) {
+                for (size_t i = 0; i < nsamp; ++i) pbuf[i] = static_cast<int16_t>(praw32[i] >> 16);
+            }
+            const CaptureChunkStats st = inspect_capture_chunk(pbuf.data(), nsamp);
+            if (st.max_abs > out_max_abs) out_max_abs = st.max_abs;
+            probe_mon.feed(st, false);
+            ++read_periods;
+        }
+        out_frozen = probe_mon.consecutive_frozen_chunks;
+        if (read_periods < 4) return true; // Not enough periods to conclude dead.
+        const bool dead_flat = (probe_mon.consecutive_flat_chunks >= read_periods);
+        const bool frozen = (probe_mon.consecutive_frozen_chunks >= read_periods);
+        return !dead_flat && !frozen;
+    };
+
+    for (size_t cand_idx = 0; cand_idx < candidates.size(); ++cand_idx) {
+        const auto& cand = candidates[cand_idx];
+        const bool has_fallback_cand = (cand_idx + 1 < candidates.size());
+        int busy_grace_tries = 0;
+        for (size_t att_idx = 0; att_idx < sizeof(attempts) / sizeof(attempts[0]); ++att_idx) {
+            const auto& att = attempts[att_idx];
+            unsigned int try_per = (att.rate == 48000) ? 1024u : 512u;
+            std::string stage_err;
+            errno = 0;
+            int cand_fd = open_alsa_pcm(cand.dev_path.c_str(), true, att.rate, att.ch, att.fmt,
+                                        try_per, 4, &try_per, &stage_err);
+            if (cand_fd >= 0) {
+                int p_max = 0;
+                int p_frozen = 0;
+                const bool should_probe = !muted_now && (has_fallback_cand || saw_busy);
+                if (should_probe && !probe_candidate_live(cand_fd, att.ch, att.fmt, try_per, p_max, p_frozen)) {
+                    LOGW("AudioEngine", "ALSA candidate %s (%u Hz, %u ch) produced dead/frozen PCM (max_abs=%d, frozen=%d); trying next device",
+                         cand.dev_path.c_str(), att.rate, att.ch, p_max, p_frozen);
+                    if (first_stage_err.empty()) {
+                        first_stage_err = cand.dev_path + " dead/frozen PCM";
+                    }
+                    if (primary_err == 0) primary_err = saw_busy ? EBUSY : EIO;
+                    ioctl(cand_fd, SNDRV_PCM_IOCTL_DROP);
+                    ::close(cand_fd);
+                    break; // Skip remaining formats on this dead PCM node; move to next candidate (e.g. D1c).
+                }
+                fd = cand_fd;
+                rate = att.rate;
+                ch = att.ch;
+                pcm_fmt = att.fmt;
+                period = try_per;
+                opened_dev = cand.dev_path;
+                break;
+            }
+            const int e = errno ? errno : EIO;
+            if ((e == EBUSY || e == EAGAIN) && att_idx == 0 && busy_grace_tries < 2 &&
+                running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+                ++busy_grace_tries;
+                std::this_thread::sleep_for(std::chrono::milliseconds(160));
+                errno = 0;
+                cand_fd = open_alsa_pcm(cand.dev_path.c_str(), true, att.rate, att.ch, att.fmt,
+                                        try_per, 4, &try_per, &stage_err);
+                if (cand_fd >= 0) {
+                    --att_idx;
+                    ::close(cand_fd);
+                    continue;
+                }
+            }
+            if (first_stage_err.empty() && !stage_err.empty()) {
+                first_stage_err = stage_err;
+            }
+            if (e == EBUSY || e == EAGAIN) {
+                saw_busy = true;
+                if (primary_err == 0) primary_err = e;
+                if (first_stage_err.empty()) first_stage_err = stage_err;
+                break; // Device is held exclusively (e.g. audioserver); move to next PCM device candidate.
+            }
+            if (e == ENOENT || e == ENODEV || e == ENXIO) {
+                if (primary_err == 0) primary_err = e;
+                break; // Device node does not exist; try next candidate node.
+            }
+            if (e == EACCES || e == EPERM) {
+                if (primary_err == 0) primary_err = e;
+                break;
+            }
+            if (primary_err == 0) primary_err = e;
+        }
+        if (fd >= 0) break;
+    }
+
     if (fd < 0) {
-        const int err = errno;
+        const int err = saw_busy ? EBUSY : (primary_err ? primary_err : ENOENT);
         if (out_errno) *out_errno = err;
-        const bool card_present = check_pcm_card_present();
+        std::string cards_sum = asound_probe.cards_summary;
+        int cur_idx = hw_card;
+        const bool card_present = check_pcm_card_present(&cards_sum, &cur_idx);
+        const std::string holder = saw_busy ? find_alsa_capture_holder(cur_idx, static_cast<int64_t>(::getpid())) : "";
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             capture_backend_ = "alsa_unavailable";
             capture_error_ = capture_error_code(err);
+            capture_busy_holder_ = holder;
             pcm_card_present_ = card_present;
+            hw_card_index_ = cur_idx;
+            cards_summary_ = cards_sum;
+            aaudio_capture_error_ = aaudio_err;
+            capture_error_detail_ = first_stage_err;
+            if (!holder.empty()) {
+                if (!capture_error_detail_.empty()) capture_error_detail_ += "; ";
+                capture_error_detail_ += "holder: " + holder;
+            }
+            if (!aaudio_err.empty()) {
+                if (!capture_error_detail_.empty()) capture_error_detail_ += "; ";
+                capture_error_detail_ += "aaudio: " + aaudio_err;
+            }
         }
-        LOGW("AudioEngine", "Direct /dev/snd/pcmC0D1c busy/unavailable (%s), retrying", strerror(err));
+        LOGW("AudioEngine", "Direct ALSA capture unavailable on card %d (%s%s%s), retrying",
+             hw_card, first_stage_err.c_str(), holder.empty() ? "" : ", holder=", holder.c_str());
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         return false;
     }
     if (out_errno) *out_errno = 0;
 
-    f48_rem_.clear();
-    ref48_rem_.clear();
     mono48k_rem_.clear();
     out16k_acc_.clear();
+    raw16_acc_.clear();
     out16k_head_ = 0;
     resamp_phase_ = 0.0;
     ref_resamp_phase_ = 0.0;
     dc_prev_x_.fill(0.0f);
     dc_prev_y_.fill(0.0f);
-    hp_mic_.reset();
-    hp_ref_.reset();
-    agc_gain_ = 1.0f;
+    pre_emph_x_ = 0.0f;
+    agc_gain_ = 1.4f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
-    cap_warmup_frames_ = 48; // ~1.02 s for ch[0,2,4] PDM DC offset transient to settle
-    aec_.reset(true);
-    aec_hangover_ = 0;
-    aec_x_clean_ = true;
+    cap_warmup_frames_ = 18; // ~380 ms for PDM DC offset transient to settle
+    reset_capture_dsp();
     mic_spec_zero_sent_ = false;
 
+    const std::string backend_tag =
+        "alsa_" + std::to_string(ch) + "ch_" + std::to_string(rate / 1000) + "k";
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
-        capture_backend_ = "alsa_16ch_48k";
+        capture_backend_ = backend_tag;
         capture_error_.clear();
+        capture_error_detail_.clear();
+        capture_busy_holder_.clear();
+        aaudio_capture_error_ = aaudio_err;
         pcm_card_present_ = true;
+        hw_card_index_ = hw_card;
+        cards_summary_ = asound_probe.cards_summary;
     }
     active_sample_rate_.store(rate);
-    active_channels_.store(ch);
-    LOGI("AudioEngine", "Raw ALSA 16-ch capture started (/dev/snd/pcmC0D1c, 48000 Hz, 16 ch, period=%u)", period);
+    active_channels_.store(static_cast<int>(ch));
+    LOGI("AudioEngine", "Raw ALSA %u-ch capture started (%s, %u Hz, fmt=%s, period=%u)",
+         ch, opened_dev.c_str(), rate, pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? "S32" : "S16", period);
 
     const auto retry_at = (retry_after_seconds > 0)
         ? (std::chrono::steady_clock::now() + std::chrono::seconds(retry_after_seconds))
         : std::chrono::steady_clock::time_point::max();
 
     std::vector<int16_t> buf(static_cast<size_t>(period) * ch);
-    while (running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+    std::vector<int32_t> raw32(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * ch) : 0);
+    CaptureSignalMonitor alsa_mon;
+    CaptureReadGuard reads;
+    int read_error = 0;
+    bool alsa_dead_abort = false;
+    while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
         if (std::chrono::steady_clock::now() >= retry_at && input_retry_allowed()) {
             LOGI("AudioEngine", "Retrying Yandex VQE after using the ALSA input");
             break;
         }
         struct snd_xferi xfer {};
-        xfer.buf = buf.data();
+        xfer.buf = (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) ? static_cast<void*>(raw32.data()) : static_cast<void*>(buf.data());
         xfer.frames = period;
-        if (ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) < 0) {
-            if (errno == EPIPE) {
-                ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
-                ioctl(fd, SNDRV_PCM_IOCTL_START);
-                continue;
+        const int rc = ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+        const int err = reads.inspect(xfer.result, rc < 0 ? errno : 0, period);
+        if (err == EINTR) continue;
+        if (err != 0) {
+            if ((err == EPIPE || err == ESTRPIPE) && reads.can_restart()) {
+                if (err == ESTRPIPE && ioctl(fd, SNDRV_PCM_IOCTL_RESUME) == 0) continue;
+                if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0 && ioctl(fd, SNDRV_PCM_IOCTL_START) == 0) continue;
+                read_error = errno;
+            } else {
+                read_error = err;
             }
-            LOGW("AudioEngine", "ALSA read error: %s", strerror(errno));
+            LOGW("AudioEngine", "ALSA read error: %s", strerror(read_error));
             break;
         }
+        if (xfer.result == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
         if (xfer.result > 0) {
-            process_frame(buf.data(), static_cast<size_t>(xfer.result), ch, rate, false);
+            const size_t got_frames = static_cast<size_t>(xfer.result);
+            const size_t n_samp = std::min(buf.size(), got_frames * ch);
+            if (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) {
+                for (size_t i = 0; i < n_samp; ++i) {
+                    buf[i] = static_cast<int16_t>(raw32[i] >> 16);
+                }
+            }
+            const CaptureChunkStats st = inspect_capture_chunk(buf.data(), n_samp);
+            if (alsa_mon.feed(st, mic_muted_.load())) {
+                if (out_live_audio) *out_live_audio = true;
+                std::lock_guard<std::mutex> lk(stat_mu_);
+                capture_error_.clear();
+                capture_error_detail_.clear();
+            }
+            if (alsa_mon.dead_raw_alsa()) {
+                LOGW("AudioEngine",
+                     "Raw ALSA capture %s produced flat/frozen PCM (%d flat, %d frozen); aborting to recover",
+                     opened_dev.c_str(), alsa_mon.consecutive_flat_chunks, alsa_mon.consecutive_frozen_chunks);
+                alsa_dead_abort = true;
+                break;
+            }
+            process_frame(buf.data(), got_frames, static_cast<int>(ch), static_cast<int>(rate), false);
         }
     }
 
     ioctl(fd, SNDRV_PCM_IOCTL_DROP);
     ::close(fd);
     active_channels_.store(0);
+    if (alsa_dead_abort || read_error) {
+        const int err = alsa_dead_abort ? EIO : read_error;
+        if (out_errno) *out_errno = err;
+        if (out_live_audio) *out_live_audio = false;
+        std::lock_guard<std::mutex> lk(stat_mu_);
+        capture_error_ = capture_error_code(err);
+        capture_error_detail_ = alsa_dead_abort ? "ALSA: flat/frozen PCM" : std::string("ALSA read: ") + strerror(err);
+        return false;
+    }
     return true;
 }
 
 void AudioEngine::capture_loop() {
     bool prefer_alsa_after_silence = false;
+    bool alsa_pinned_after_vqe_failure = false;
+    bool prev_alsa_was_live = false;
+    int vqe_silence_streak = 0;
     int alsa_short_retries = 0;
+    int dead_capture_streak = 0;
+    bool boot_race_hal_recovered = false;
+    std::string last_vqe_silence_err;
     AudioRecoveryTracker recovery_tracker;
 
+    auto wait_retry_ms = [&](int total_ms) {
+        int left = total_ms;
+        while (left > 0 && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+            const int step = std::min(left, 100);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            left -= step;
+        }
+    };
+
     auto trigger_hal_recovery_if_needed = [&](CaptureFailureKind kind) {
-        if (recovery_tracker.record_failure(
-                kind, check_pcm_card_present(), capture_enabled_.load(),
-                mic_muted_.load(), is_android_boot_completed(), steady_now_ms())) {
+        const bool triggered = recovery_tracker.record_failure(
+            kind, check_pcm_card_present(), capture_enabled_.load(),
+            mic_muted_.load(), is_android_boot_completed(), steady_now_ms());
+        hal_recovery_exhausted_.store(recovery_tracker.recovery_exhausted());
+        hal_recovery_gave_up_.store(recovery_tracker.recovery_gave_up());
+        if (triggered) {
             hal_recoveries_.fetch_add(1);
-            LOGW("AudioEngine", "Android audio HAL/audioserver wedged on pcmC0D1c; triggering clean recovery (#%d)",
+            LOGW("AudioEngine", "Android audio HAL/audioserver wedged on hardware card; triggering clean recovery (#%d)",
                  hal_recoveries_.load());
             if (hal_recover_cb_) {
                 hal_recover_cb_();
@@ -874,14 +1350,25 @@ void AudioEngine::capture_loop() {
     };
 
     while (running_.load()) {
+        if (manual_recovery_requested_.exchange(false)) {
+            recovery_tracker.reset_backoff();
+            hal_recovery_exhausted_.store(false);
+            hal_recovery_gave_up_.store(false);
+        }
         if (reopen_capture_.exchange(false)) {
             prefer_alsa_after_silence = false;
+            alsa_pinned_after_vqe_failure = false;
+            prev_alsa_was_live = false;
+            vqe_silence_streak = 0;
             alsa_short_retries = 0;
+            dead_capture_streak = 0;
+            last_vqe_silence_err.clear();
         }
-        if (!capture_enabled_.load()) {
+        if (!capture_enabled_.load() || mic_muted_.load()) {
+            const bool muted_pause = mic_muted_.load();
             {
                 std::lock_guard<std::mutex> lk(stat_mu_);
-                capture_backend_ = "paused_for_app";
+                capture_backend_ = muted_pause ? "paused_muted" : "paused_for_app";
             }
             active_channels_.store(0);
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -893,27 +1380,51 @@ void AudioEngine::capture_loop() {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             mode = cfg_.capture_mode;
         }
-        if (mode == "alsa_16ch") {
-            run_alsa_capture_session(0);
+        if (mode == "alsa_16ch" || mode == "alsa_pcm1" || alsa_pinned_after_vqe_failure) {
+            int alsa_err = 0;
+            bool alsa_live = false;
+            const bool alsa_ok = run_alsa_capture_session(0, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
+            if (alsa_ok && alsa_live) {
+                recovery_tracker.on_healthy_audio();
+                hal_recovery_exhausted_.store(false);
+                hal_recovery_gave_up_.store(false);
+            } else if (!alsa_ok && alsa_err != 0) {
+                // A failed automatic fallback must not pin us to a dead PCM device.
+                alsa_pinned_after_vqe_failure = false;
+                prev_alsa_was_live = false;
+                trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
+            }
+            if (running_.load() && capture_enabled_.load() && !reopen_capture_.load() && !alsa_ok) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
             continue;
         }
 
         if (prefer_alsa_after_silence) {
             const auto started = std::chrono::steady_clock::now();
             int alsa_err = 0;
-            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err);
-            if (alsa_ok) {
+            bool alsa_live = false;
+            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
+            prev_alsa_was_live = alsa_ok && alsa_live;
+            if (prev_alsa_was_live) {
+                dead_capture_streak = 0;
                 recovery_tracker.on_healthy_audio();
+                hal_recovery_exhausted_.store(false);
+                hal_recovery_gave_up_.store(false);
             }
-            if (!running_.load() || !capture_enabled_.load() || reopen_capture_.load()) continue;
+            if (!running_.load() || !capture_enabled_.load() || mic_muted_.load() || reopen_capture_.load()) continue;
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(kVqeRetrySeconds - 2)) {
                 // Recovery window finished; return to AAudio GENERIC (YandexVQE).
                 prefer_alsa_after_silence = false;
                 alsa_short_retries = 0;
                 continue;
             }
+            if (!alsa_live) {
+                dead_capture_streak = std::min(dead_capture_streak + 1, 10);
+            }
             if (++alsa_short_retries < 3) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                const int backoff_ms = alsa_live ? 250 : std::min(15000, 500 * (1 << std::min(dead_capture_streak, 5)));
+                wait_retry_ms(backoff_ms);
                 continue;
             }
             prefer_alsa_after_silence = false;
@@ -923,6 +1434,9 @@ void AudioEngine::capture_loop() {
                                                   ? CaptureFailureKind::DigitalSilenceBusy
                                                   : classify_capture_errno(alsa_err);
                 trigger_hal_recovery_if_needed(fk);
+            }
+            if (!alsa_live) {
+                wait_retry_ms(std::min(30000, 1000 * (1 << std::min(dead_capture_streak, 5))));
             }
         }
 
@@ -941,11 +1455,17 @@ void AudioEngine::capture_loop() {
 
         const char* opened_tag = "unknown";
         bool preferred_input = false;
+        std::string last_aaudio_err;
         for (const auto& a : attempts) {
-            stream = open_aaudio_input(a.ch, a.rate, a.preset);
-            if (!stream) continue;
+            std::string aa_err;
+            stream = open_aaudio_input(a.ch, a.rate, a.preset, &aa_err);
+            if (!stream) {
+                if (last_aaudio_err.empty() && !aa_err.empty()) last_aaudio_err = aa_err;
+                continue;
+            }
             const aaudio_result_t result = g_aa.stream_requestStart(stream);
             if (result != AAUDIO_OK) {
+                last_aaudio_err = format_aaudio_fail("requestStart", result);
                 LOGW("AudioEngine", "Cannot start %s (%s), trying the next input", a.tag, g_aa.err_str(result));
                 g_aa.stream_close(stream);
                 stream = nullptr;
@@ -953,22 +1473,46 @@ void AudioEngine::capture_loop() {
             }
             opened_tag = a.tag;
             preferred_input = a.preset == AAUDIO_INPUT_PRESET_GENERIC;
-            std::lock_guard<std::mutex> lk(stat_mu_);
-            capture_backend_ = a.tag;
+            {
+                std::lock_guard<std::mutex> lk(stat_mu_);
+                capture_backend_ = a.tag;
+                aaudio_capture_error_.clear();
+            }
             break;
         }
 
         if (!stream) {
+            const auto card_probe = hw::probe_live_asound();
+            if (!boot_race_hal_recovered && card_probe.has_hw_card() && card_probe.hw_card_index() > 0 &&
+                is_android_boot_completed() && !mic_muted_.load() && hal_recover_cb_) {
+                boot_race_hal_recovered = true;
+                hal_recoveries_.fetch_add(1);
+                LOGW("AudioEngine",
+                     "Hardware card '%s' is at non-zero index %d (cards=%s) and AAudio failed (%s); restarting audio HAL once so audioserver binds it",
+                     card_probe.hw_card->id.c_str(), card_probe.hw_card_index(),
+                     card_probe.cards_summary.c_str(), last_aaudio_err.c_str());
+                hal_recover_cb_();
+                continue;
+            }
+
             {
                 std::lock_guard<std::mutex> lk(stat_mu_);
                 capture_backend_ = "alsa_fallback";
+                aaudio_capture_error_ = last_aaudio_err;
             }
-            LOGW("AudioEngine", "Cannot open AAudio capture stream, trying direct ALSA fallback...");
+            LOGW("AudioEngine", "Cannot open AAudio capture stream (%s), trying direct ALSA fallback...",
+                 last_aaudio_err.c_str());
+            // Give audioserver/AudioFlinger time to close HAL input handles after failed AAudio teardown.
+            std::this_thread::sleep_for(std::chrono::milliseconds(220));
             int alsa_err = 0;
-            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err);
-            if (alsa_ok) {
+            bool alsa_live = false;
+            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_aaudio_err, mode, &alsa_live);
+            prev_alsa_was_live = alsa_ok && alsa_live;
+            if (prev_alsa_was_live) {
                 recovery_tracker.on_healthy_audio();
-            } else {
+                hal_recovery_exhausted_.store(false);
+                hal_recovery_gave_up_.store(false);
+            } else if (!alsa_ok) {
                 trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
             }
             if (!capture_enabled_.load() || reopen_capture_.load() || !running_.load()) continue;
@@ -976,24 +1520,20 @@ void AudioEngine::capture_loop() {
             continue;
         }
 
-        f48_rem_.clear();
-        ref48_rem_.clear();
         mono48k_rem_.clear();
         out16k_acc_.clear();
+        raw16_acc_.clear();
         out16k_head_ = 0;
         resamp_phase_ = 0.0;
         ref_resamp_phase_ = 0.0;
         dc_prev_x_.fill(0.0f);
         dc_prev_y_.fill(0.0f);
-        hp_mic_.reset();
-        hp_ref_.reset();
-        agc_gain_ = 1.0f;
+        pre_emph_x_ = 0.0f;
+        agc_gain_ = 1.4f;
         agc_noise_floor_ = 120.0f;
         agc_hold_frames_ = 0;
-        cap_warmup_frames_ = 25; // ~0.50 s skip HAL initial transient spike
-        aec_.reset(true);
-        aec_hangover_ = 0;
-        aec_x_clean_ = true;
+        cap_warmup_frames_ = 8; // ~160 ms skip HAL initial transient spike
+        reset_capture_dsp();
         mic_spec_zero_sent_ = false;
 
         int32_t rate = g_aa.stream_getSampleRate(stream);
@@ -1004,48 +1544,57 @@ void AudioEngine::capture_loop() {
         LOGI("AudioEngine", "Capture started (%s, %d Hz, %d ch)", opened_tag, rate, ch);
         int32_t chunk_frames = std::max<int32_t>(160, rate / 50); // 20 ms
         std::vector<int16_t> buf(static_cast<size_t>(chunk_frames) * ch);
-        int consecutive_zero_chunks = 0;
-        int consecutive_nonzero_chunks = 0;
+        CaptureSignalMonitor aa_mon;
         bool try_alsa_on_silence = false;
+        std::string stall_reason;
         const auto retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(kVqeRetrySeconds);
 
-        while (running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+        while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
             if (!preferred_input && std::chrono::steady_clock::now() >= retry_at && input_retry_allowed()) {
                 LOGI("AudioEngine", "Retrying Yandex VQE after using %s", opened_tag);
                 break;
             }
             aaudio_result_t n = g_aa.stream_read(stream, buf.data(), chunk_frames, 200000000LL);
             if (n > 0) {
-                int16_t max_abs = 0;
                 const size_t nsamples = static_cast<size_t>(n) * static_cast<size_t>(ch);
-                for (size_t i = 0; i < nsamples; i += std::max(1, ch)) {
-                    int16_t v = buf[i];
-                    int16_t a = (v == INT16_MIN) ? INT16_MAX : static_cast<int16_t>(std::abs(v));
-                    if (a > max_abs) {
-                        max_abs = a;
-                        break;
-                    }
+                const CaptureChunkStats st = inspect_capture_chunk(buf.data(), nsamples);
+                if (aa_mon.feed(st, mic_muted_.load())) {
+                    vqe_silence_streak = 0;
+                    dead_capture_streak = 0;
+                    last_vqe_silence_err.clear();
+                    recovery_tracker.on_healthy_audio();
+                    hal_recovery_exhausted_.store(false);
+                    hal_recovery_gave_up_.store(false);
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    capture_error_.clear();
+                    capture_error_detail_.clear();
+                    capture_busy_holder_.clear();
+                    aaudio_capture_error_.clear();
+                    pcm_card_present_ = true;
                 }
-                if (max_abs == 0 && !mic_muted_.load()) {
-                    consecutive_nonzero_chunks = 0;
-                    ++consecutive_zero_chunks;
-                    if (consecutive_zero_chunks >= 75) {
-                        LOGW("AudioEngine", "Capture stream %s digitally silenced by Android AudioFlinger (75 zero chunks); recovering via ALSA/reopen", opened_tag);
-                        try_alsa_on_silence = true;
-                        break;
-                    }
-                } else {
-                    consecutive_zero_chunks = 0;
-                    if (max_abs > 0 && ++consecutive_nonzero_chunks == 5) {
-                        recovery_tracker.on_healthy_audio();
-                        std::lock_guard<std::mutex> lk(stat_mu_);
-                        capture_error_.clear();
-                        pcm_card_present_ = true;
-                    }
+                if (aa_mon.stalled_aaudio()) {
+                    stall_reason = (aa_mon.consecutive_frozen_chunks >= CaptureSignalMonitor::kDefaultZeroOrFrozenLimit)
+                                       ? (std::string(opened_tag) + ": frozen PCM buffer")
+                                       : (std::string(opened_tag) + ": 75 zero chunks");
+                    LOGW("AudioEngine",
+                         "Capture stream %s stalled (zero=%d, frozen=%d chunks, max_abs=%d); recovering via ALSA/reopen",
+                         opened_tag, aa_mon.consecutive_zero_chunks, aa_mon.consecutive_frozen_chunks, st.max_abs);
+                    try_alsa_on_silence = true;
+                    break;
                 }
                 process_frame(buf.data(), static_cast<size_t>(n), ch, rate, preferred_input);
+            } else if (n == 0) {
+                const CaptureChunkStats empty_st{};
+                aa_mon.feed(empty_st, mic_muted_.load());
+                if (aa_mon.stalled_aaudio()) {
+                    stall_reason = std::string(opened_tag) + ": 0 frames repeatedly";
+                    LOGW("AudioEngine", "Capture stream %s returned 0 frames repeatedly; recovering", opened_tag);
+                    try_alsa_on_silence = true;
+                    break;
+                }
             } else if (n < 0) {
                 LOGW("AudioEngine", "AAudio read disconnected (%d: %s), reopening", n, g_aa.err_str(n));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 break;
             }
         }
@@ -1053,19 +1602,48 @@ void AudioEngine::capture_loop() {
         g_aa.stream_requestStop(stream);
         g_aa.stream_close(stream);
         active_channels_.store(0);
-        if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
-            prefer_alsa_after_silence = true;
+        if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+            dead_capture_streak = std::min(dead_capture_streak + 1, 10);
+            const int stall_wait_ms = (dead_capture_streak <= 1) ? 220 : std::min(15000, 500 * (1 << std::min(dead_capture_streak, 5)));
+            wait_retry_ms(stall_wait_ms);
+            ++vqe_silence_streak;
+            last_vqe_silence_err = stall_reason;
+            if (prev_alsa_was_live && vqe_silence_streak >= 2) {
+                alsa_pinned_after_vqe_failure = true;
+                prefer_alsa_after_silence = false;
+                LOGW("AudioEngine",
+                     "AAudio capture stalled %d times (%s) while direct ALSA is live; pinning direct ALSA capture",
+                     vqe_silence_streak, stall_reason.c_str());
+            } else {
+                prefer_alsa_after_silence = true;
+            }
         }
     }
 }
 
-void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels) {
+void AudioEngine::set_first_sound_cb(FirstSoundCallback cb) {
+    std::lock_guard<std::mutex> lk(ws_cb_mu_);
+    first_sound_cb_ = std::move(cb);
+}
+
+void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+                           bool hold, uint32_t hold_id, bool clocked) {
     if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return;
+
+    FirstSoundCallback first_sound;
+    {
+        std::lock_guard<std::mutex> lk(ws_cb_mu_);
+        first_sound = first_sound_cb_;
+    }
+    if (first_sound) first_sound();
 
     // Linear resample to 48000 Hz stereo for stable AAudio output
     const double ratio = static_cast<double>(sample_rate) / 48000.0;
     const size_t out_frames = static_cast<size_t>(std::ceil(frame_count / ratio));
     PlayChunk chunk;
+    chunk.hold = hold;
+    chunk.hold_id = hold_id; // tagged replies are counted even when hold is off
+    chunk.clocked = clocked;
     chunk.samples_48k_stereo.resize(out_frames * 2);
 
     for (size_t i = 0; i < out_frames; ++i) {
@@ -1089,6 +1667,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         chunk.epoch = playback_epoch_.load();
+        if (clocked && play_q_.size() >= 2) return; // bounded delay, never displace an alert
         while (play_q_.size() >= kMaxPlayQueueChunks) {
             play_q_.pop();
         }
@@ -1097,7 +1676,20 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     play_cv_.notify_one();
 }
 
+bool AudioEngine::start_room_measurement() {
+    const auto now = steady_now_ms();
+    if (mic_muted_.load() || !capture_enabled_.load() || now - last_capture_ms_.load() > 750 ||
+        is_playback_or_tail_active(800)) return false;
+    auto tone = RoomMeasurement::signal();
+    if (!room_.begin(now)) return false;
+    play_pcm(tone.data(), tone.size(), RoomMeasurement::rate, 1);
+    return true;
+}
+
+json::Value AudioEngine::room_status() { return room_.status(steady_now_ms()); }
+
 void AudioEngine::clear_playback_queue() {
+    room_.cancel();
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         playback_epoch_.fetch_add(1);
@@ -1107,6 +1699,18 @@ void AudioEngine::clear_playback_queue() {
         playback_rms_.store(0.0f);
     }
     play_cv_.notify_all();
+}
+
+void AudioEngine::note_hold_written(uint32_t hold_id, size_t frames_48k) {
+    if (hold_id == 0 || frames_48k == 0) return;
+    std::lock_guard<std::mutex> lk(hold_mu_);
+    hold_ledger_.note(hold_id, frames_48k);
+    total_hold_written_48k_.fetch_add(static_cast<uint64_t>(frames_48k));
+}
+
+uint64_t AudioEngine::played_hold_frames_48k(uint32_t hold_id) const {
+    std::lock_guard<std::mutex> lk(hold_mu_);
+    return hold_ledger_.written(hold_id);
 }
 
 bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {
@@ -1132,11 +1736,25 @@ void AudioEngine::play_wake_chime() {
         double env = 1.0;
         if (local < 240) env = local / 240.0;
         else if (local > seg_len - 480) env = std::max(0.0, (seg_len - local) / 480.0);
-        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 5000.0);
+        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 11500.0);
         pcm[i * 2] = v;
         pcm[i * 2 + 1] = v;
     }
     play_pcm(pcm.data(), static_cast<size_t>(total), sr, 2);
+}
+
+void AudioEngine::play_quick_command_chime() {
+    // Short acknowledgement, distinct from wake/error; no audio-focus request.
+    const int sr = 48000, frames = sr / 10;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2);
+    for (int i = 0; i < frames; ++i) {
+        const double envelope = std::min(1.0, i / 240.0) *
+            std::min(1.0, (frames - 1 - i) / 960.0);
+        const double phase = 2.0 * kPi * 1046.5 * i / sr;
+        const auto sample = static_cast<int16_t>(std::sin(phase) * envelope * 5000.0);
+        pcm[i * 2] = pcm[i * 2 + 1] = sample;
+    }
+    play_pcm(pcm.data(), frames, sr, 2);
 }
 
 void AudioEngine::play_error_chime() {
@@ -1155,16 +1773,15 @@ void AudioEngine::play_error_chime() {
         double env = 1.0;
         if (local < 240) env = local / 240.0;
         else if (local > seg_len - 560) env = std::max(0.0, (seg_len - local) / 560.0);
-        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 4500.0);
+        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 9500.0);
         pcm[i * 2] = v;
         pcm[i * 2 + 1] = v;
     }
     play_pcm(pcm.data(), static_cast<size_t>(total), sr, 2);
 }
 
-void AudioEngine::play_timer_alarm(float gain) {
+void AudioEngine::play_timer_alarm() {
     // Crisp, unmistakable 4-pulse crystal bell alarm triad (~1.55s @ 48 kHz)
-    const double g = static_cast<double>(std::clamp(gain, 0.1f, 1.0f));
     const int sr = 48000;
     const double freqs[4] = {659.25, 880.00, 1046.50, 1318.51};
     const int note_n = sr * 105 / 1000;
@@ -1185,7 +1802,7 @@ void AudioEngine::play_timer_alarm(float gain) {
                 double env = 1.0;
                 if (k < 260) env = k / 260.0;
                 else if (k > note_n - 520) env = std::max(0.0, (note_n - k) / 520.0);
-                double sig = (std::sin(phase) + 0.30 * std::sin(harm_phase)) * env * 13800.0 * g;
+                double sig = (std::sin(phase) + 0.30 * std::sin(harm_phase)) * env * 13800.0;
                 int16_t v = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(sig)), -30000, 30000));
                 int idx = (nbase + k) * 2;
                 pcm[idx] = v;
@@ -1229,7 +1846,7 @@ void AudioEngine::play_startup_chime() {
         double sub_f = 48.0 + 17.41 * std::min(1.0, t / 0.85);
         sub_phase += 2.0 * kPi * sub_f / sr;
         double sub_env = (t < 0.08) ? (t / 0.08) : std::exp(-(t - 0.08) * 1.45);
-        double sub_s = std::sin(sub_phase) * sub_env * 3800.0;
+        double sub_s = std::sin(sub_phase) * sub_env * 5200.0;
 
         double l_sum = sub_s;
         double r_sum = sub_s;
@@ -1243,8 +1860,8 @@ void AudioEngine::play_startup_chime() {
                 double s = (std::sin(2.0 * kPi * n.freq * dt) + 0.16 * std::sin(4.0 * kPi * n.freq * dt)) * env * n.amp;
                 double g_l = 0.5 * (1.0 - n.pan * 0.6);
                 double g_r = 0.5 * (1.0 + n.pan * 0.6);
-                l_sum += s * g_l * 1.45;
-                r_sum += s * g_r * 1.45;
+                l_sum += s * g_l * 2.05;
+                r_sum += s * g_r * 2.05;
             }
         }
         l_sum *= master_fade;
@@ -1295,7 +1912,7 @@ void AudioEngine::play_bt_chime(const std::string& kind) {
                 double atk = std::min(1.0, dt / 0.008);
                 double rel = std::min(1.0, (tn.start_s + tn.dur_s - t) / 0.08);
                 double dec = std::exp(-dt * 4.5);
-                sum += std::sin(2.0 * kPi * tn.freq * dt) * atk * rel * dec * tn.amp;
+                sum += std::sin(2.0 * kPi * tn.freq * dt) * atk * rel * dec * (tn.amp * 1.9);
             }
         }
         int16_t v = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(sum)), -30000, 30000));
@@ -1349,7 +1966,12 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
             spec_cb_(compute_spectrum_16k(mono16k.data(), mono16k.size()));
         }
     }
-    if (playback_reference_cb_) {
+    WsAudioCallback ref_cb_copy;
+    {
+        std::lock_guard<std::mutex> lk(ws_cb_mu_);
+        ref_cb_copy = playback_reference_cb_;
+    }
+    if (ref_cb_copy) {
         playback_reference.clear();
         for (size_t i = 0; i < frames; ++i) {
             reference_sum += stereo_48k[i * 2] + stereo_48k[i * 2 + 1];
@@ -1359,23 +1981,107 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
             }
         }
         if (!playback_reference.empty()) {
-            playback_reference_cb_(playback_reference.data(), playback_reference.size());
+            ref_cb_copy(playback_reference.data(), playback_reference.size());
         }
     }
 }
 
-bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch) {
+bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
+                                     const std::string& aaudio_err) {
+    const auto asound_probe = hw::probe_live_asound();
+    if (!asound_probe.has_hw_card()) {
+        {
+            std::lock_guard<std::mutex> lk(stat_mu_);
+            playback_error_ = "no_pcm_device";
+            pcm_card_present_ = false;
+            hw_card_index_ = -1;
+            cards_summary_ = asound_probe.cards_summary;
+            aaudio_playback_error_ = aaudio_err;
+            playback_error_detail_ = "AMLAUGESOUND card absent (cards=" + asound_probe.cards_summary + ")" +
+                                     (aaudio_err.empty() ? "" : "; aaudio: " + aaudio_err);
+        }
+        LOGW("AudioEngine", "Fallback ALSA playback skipped: no hardware card (cards=%s, aaudio=%s)",
+             asound_probe.cards_summary.c_str(), aaudio_err.c_str());
+        has_chunk = false;
+        return false;
+    }
+
+    bool prefer_hdmi = false;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        prefer_hdmi = (cfg_.effective_route() == "hdmi");
+    }
+    const int hw_card = asound_probe.hw_card_index();
+    const auto candidates = hw::select_playback_pcm_candidates(asound_probe.pcm_entries, hw_card, prefer_hdmi);
+
+    struct PlayAttempt { int fmt; unsigned int period; };
+    const PlayAttempt attempts[] = {
+        {SNDRV_PCM_FORMAT_S16_LE, 512},
+        {SNDRV_PCM_FORMAT_S16_LE, 1024},
+        {SNDRV_PCM_FORMAT_S32_LE, 512},
+        {SNDRV_PCM_FORMAT_S32_LE, 1024},
+    };
+
+    int fd = -1;
+    int pcm_fmt = SNDRV_PCM_FORMAT_S16_LE;
     unsigned int period = 512;
-    int fd = open_alsa_pcm("/dev/snd/pcmC0D0p", false, 48000, 2, period, 4, &period);
+    std::string opened_dev;
+    int primary_err = 0;
+    bool saw_busy = false;
+    std::string first_stage_err;
+
+    for (const auto& cand : candidates) {
+        for (const auto& att : attempts) {
+            unsigned int try_per = att.period;
+            std::string stage_err;
+            errno = 0;
+            int cand_fd = open_alsa_pcm(cand.dev_path.c_str(), false, 48000, 2, att.fmt,
+                                        try_per, 4, &try_per, &stage_err);
+            if (cand_fd >= 0) {
+                fd = cand_fd;
+                pcm_fmt = att.fmt;
+                period = try_per;
+                opened_dev = cand.dev_path;
+                break;
+            }
+            const int e = errno ? errno : EIO;
+            if (first_stage_err.empty() && !stage_err.empty()) {
+                first_stage_err = stage_err;
+            }
+            if (e == EBUSY || e == EAGAIN) {
+                saw_busy = true;
+                if (primary_err == 0) primary_err = e;
+                if (first_stage_err.empty()) first_stage_err = stage_err;
+                break;
+            }
+            if (e == ENOENT || e == ENODEV || e == ENXIO || e == EACCES || e == EPERM) {
+                if (primary_err == 0) primary_err = e;
+                break;
+            }
+            if (primary_err == 0) primary_err = e;
+        }
+        if (fd >= 0) break;
+    }
+
     if (fd < 0) {
-        const int err = errno;
-        const bool card_present = check_pcm_card_present();
+        const int err = saw_busy ? EBUSY : (primary_err ? primary_err : ENOENT);
+        std::string cards_sum = asound_probe.cards_summary;
+        int cur_idx = hw_card;
+        const bool card_present = check_pcm_card_present(&cards_sum, &cur_idx);
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             playback_error_ = capture_error_code(err);
             pcm_card_present_ = card_present;
+            hw_card_index_ = cur_idx;
+            cards_summary_ = cards_sum;
+            aaudio_playback_error_ = aaudio_err;
+            playback_error_detail_ = first_stage_err;
+            if (!aaudio_err.empty()) {
+                if (!playback_error_detail_.empty()) playback_error_detail_ += "; ";
+                playback_error_detail_ += "aaudio: " + aaudio_err;
+            }
         }
-        LOGW("AudioEngine", "Fallback ALSA /dev/snd/pcmC0D0p unavailable (%s)", strerror(err));
+        LOGW("AudioEngine", "Fallback ALSA playback unavailable on card %d (%s)", hw_card, first_stage_err.c_str());
         has_chunk = false;
         return false;
     }
@@ -1383,9 +2089,16 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
         playback_error_.clear();
+        playback_error_detail_.clear();
+        aaudio_playback_error_ = aaudio_err;
         pcm_card_present_ = true;
+        hw_card_index_ = hw_card;
+        cards_summary_ = asound_probe.cards_summary;
     }
-    LOGI("AudioEngine", "Playback switched to direct ALSA /dev/snd/pcmC0D0p (48000 Hz, 2 ch, period=%u)", period);
+    LOGI("AudioEngine", "Playback switched to direct ALSA %s (48000 Hz, 2 ch, fmt=%s, period=%u)",
+         opened_dev.c_str(), pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? "S32" : "S16", period);
+    last_frames_read_.store(-1);
+    render_reference_.begin(active_epoch);
     playing_active_.store(true);
 
     std::vector<int16_t> mono16k;
@@ -1393,10 +2106,47 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     std::vector<int16_t> playback_reference;
     playback_reference.reserve(342);
     std::vector<int16_t> pad_buf(static_cast<size_t>(period) * 2, 0);
+    std::vector<int32_t> tx32_buf(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * 2) : 0);
     int reference_sum = 0;
     int reference_samples = 0;
 
-    auto write_chunk_alsa = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep) -> bool {
+    // A successful ioctl may accept only part of a period. Count only that prefix.
+    auto write_alsa_period = [&](const int16_t* ptr, uint64_t ep, size_t& written) -> bool {
+        written = 0;
+        if (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) {
+            for (size_t i = 0; i < tx32_buf.size(); ++i) {
+                tx32_buf[i] = static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint16_t>(ptr[i])) << 16);
+            }
+        }
+        int recoveries = 0;
+        while (written < period && running_.load() && playback_epoch_.load() == ep) {
+            struct snd_xferi xfer {};
+            xfer.buf = pcm_fmt == SNDRV_PCM_FORMAT_S32_LE
+                ? static_cast<void*>(tx32_buf.data() + written * 2)
+                : static_cast<void*>(const_cast<int16_t*>(ptr + written * 2));
+            xfer.frames = period - written;
+            const int rc = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
+            if (rc == 0 && xfer.result > 0 && static_cast<size_t>(xfer.result) <= period - written) {
+                render_reference_.write(ptr + written * 2, static_cast<size_t>(xfer.result), steady_now_ms());
+                written += static_cast<size_t>(xfer.result);
+                recoveries = 0;
+                continue;
+            }
+            const int write_error = rc < 0 ? errno : (xfer.result < 0 ? -xfer.result : EIO);
+            if (write_error == EINTR) continue;
+            if ((write_error == EPIPE || write_error == ESTRPIPE) && recoveries++ == 0) {
+                if (write_error == ESTRPIPE) ioctl(fd, SNDRV_PCM_IOCTL_RESUME);
+                ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
+                continue;
+            }
+            LOGW("AudioEngine", "ALSA playback write error: %s", strerror(write_error));
+            return false;
+        }
+        return written == period && running_.load() && playback_epoch_.load() == ep;
+    };
+
+    auto write_chunk_alsa = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep,
+                                uint32_t hold_id) -> bool {
         size_t total_frames = buf.size() / 2;
         bool need_spec = static_cast<bool>(spec_cb_);
         if (need_spec) {
@@ -1412,59 +2162,75 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
                 std::memcpy(pad_buf.data(), ptr, to_send * 2 * sizeof(int16_t));
                 ptr = pad_buf.data();
             }
-            struct snd_xferi xfer {};
-            xfer.buf = const_cast<int16_t*>(ptr);
-            xfer.frames = period;
-            if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) < 0) {
-                if (errno == EPIPE) {
-                    ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
-                    if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) < 0) {
-                        LOGW("AudioEngine", "ALSA playback write error: %s", strerror(errno));
-                        return false;
-                    }
-                } else {
-                    LOGW("AudioEngine", "ALSA playback write error: %s", strerror(errno));
-                    return false;
-                }
+            size_t written = 0;
+            const bool complete = write_alsa_period(ptr, ep, written);
+            const size_t real_written = std::min(to_send, written);
+            if (real_written > 0) {
+                emit_playback_metrics_and_ref(buf.data() + off * 2, real_written, need_spec,
+                                              reference_sum, reference_samples, mono16k, playback_reference);
+                off += real_written;
+                last_playback_end_ms_.store(steady_now_ms());
+                if (hold_id) note_hold_written(hold_id, real_written);
             }
-            emit_playback_metrics_and_ref(buf.data() + off * 2, to_send, need_spec,
-                                          reference_sum, reference_samples, mono16k, playback_reference);
-            off += to_send;
-            last_playback_end_ms_.store(steady_now_ms());
+            if (!complete) return false;
         }
         return running_.load() && playback_epoch_.load() == ep;
     };
 
-    bool ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch);
+    PlaybackStreamClock keepalive;
+    bool ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch, chunk.hold_id);
     if (ok_stream) {
         has_chunk = false;
         chunk_off = 0;
+        keepalive.on_real_audio(steady_now_ms(), chunk.hold);
     }
     while (ok_stream && running_.load() && playback_epoch_.load() == active_epoch) {
         PlayChunk next_c;
+        bool got_next = false;
         {
             std::unique_lock<std::mutex> lk(play_mu_);
             if (play_q_.empty()) {
-                play_cv_.wait_for(lk, std::chrono::milliseconds(80),
+                play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10),
                                   [&] {
                                       return !running_.load() ||
                                              !play_q_.empty() ||
                                              playback_epoch_.load() != active_epoch;
                                   });
             }
-            if (play_q_.empty() || !running_.load() || playback_epoch_.load() != active_epoch) break;
-            next_c = std::move(play_q_.front());
-            play_q_.pop();
+            if (!running_.load() || playback_epoch_.load() != active_epoch) break;
+            if (!play_q_.empty()) {
+                next_c = std::move(play_q_.front());
+                play_q_.pop();
+                got_next = true;
+            }
+        }
+        if (!got_next) {
+            chunk.clocked = false;
+            if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
+            if (keepalive.consume_tail_done_edge()) {
+                playback_rms_.store(0.0f);
+                last_playback_end_ms_.store(steady_now_ms());
+                playing_active_.store(false);
+            }
+            std::fill(pad_buf.begin(), pad_buf.end(), 0);
+            size_t silence_written = 0;
+            if (!write_alsa_period(pad_buf.data(), active_epoch, silence_written)) {
+                ok_stream = false;
+                break;
+            }
+            continue;
         }
         if (next_c.epoch != active_epoch) break;
         chunk = std::move(next_c);
         chunk_off = 0;
         has_chunk = !chunk.samples_48k_stereo.empty();
         if (!has_chunk) continue;
-        ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch);
+        playing_active_.store(true);
+        ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch, chunk.hold_id);
         if (ok_stream) {
             has_chunk = false;
             chunk_off = 0;
+            keepalive.on_real_audio(steady_now_ms(), chunk.hold);
         }
     }
 
@@ -1475,7 +2241,9 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     }
     ::close(fd);
     playback_rms_.store(0.0f);
-    last_playback_end_ms_.store(steady_now_ms());
+    if (!keepalive.tail_reported_done) {
+        last_playback_end_ms_.store(steady_now_ms());
+    }
     playing_active_.store(false);
     has_chunk = false;
     return true;
@@ -1488,6 +2256,7 @@ void AudioEngine::playback_loop() {
     bool has_chunk = false;
     size_t chunk_off = 0;
     int chunk_reopens = 0;
+    std::string last_aaudio_play_err;
 
     while (running_.load()) {
         if (!has_chunk) {
@@ -1498,6 +2267,7 @@ void AudioEngine::playback_loop() {
             play_q_.pop();
             chunk_off = 0;
             chunk_reopens = 0;
+            last_aaudio_play_err.clear();
             has_chunk = !chunk.samples_48k_stereo.empty();
         }
         if (!has_chunk) continue;
@@ -1508,9 +2278,33 @@ void AudioEngine::playback_loop() {
             continue;
         }
 
-        AAudioStreamBuilder* b = nullptr;
-        if (g_aa.createStreamBuilder(&b) != AAUDIO_OK || !b) {
+        // Pre-roll for streamed replies: give the next chunk up to 250 ms to
+        // arrive before the stream opens, so a slow first packet does not
+        // start the reply with a 0.5 s fragment followed by a gap.
+        if (chunk.hold && chunk_off == 0 && chunk_reopens == 0) {
+            std::unique_lock<std::mutex> lk(play_mu_);
+            play_cv_.wait_for(lk, std::chrono::milliseconds(250), [&] {
+                return !running_.load() || !play_q_.empty() ||
+                       playback_epoch_.load() != active_epoch;
+            });
+        }
+
+        if (!running_.load() || playback_epoch_.load() != active_epoch) {
             has_chunk = false;
+            continue;
+        }
+
+        if (!g_aa.handle) {
+            last_aaudio_play_err = "libaaudio.so not loaded";
+            play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch, last_aaudio_play_err);
+            continue;
+        }
+
+        AAudioStreamBuilder* b = nullptr;
+        aaudio_result_t cb_r = g_aa.createStreamBuilder(&b);
+        if (cb_r != AAUDIO_OK || !b) {
+            last_aaudio_play_err = format_aaudio_fail("createBuilder", cb_r);
+            play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch, last_aaudio_play_err);
             continue;
         }
         g_aa.builder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
@@ -1520,13 +2314,15 @@ void AudioEngine::playback_loop() {
         g_aa.builder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         g_aa.builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
 
+        last_frames_read_.store(-1);
         AAudioStream* out_s = nullptr;
         aaudio_result_t r = g_aa.builder_openStream(b, &out_s);
         g_aa.builder_delete(b);
         if (r != AAUDIO_OK || !out_s) {
+            last_aaudio_play_err = format_aaudio_fail("openStream", r);
             LOGW("AudioEngine", "Failed to open playback AAudio stream: %s", g_aa.err_str(r));
             if (++chunk_reopens >= 3) {
-                play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch);
+                play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch, last_aaudio_play_err);
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
             }
@@ -1534,10 +2330,11 @@ void AudioEngine::playback_loop() {
         }
         aaudio_result_t start_r = g_aa.stream_requestStart(out_s);
         if (start_r != AAUDIO_OK) {
+            last_aaudio_play_err = format_aaudio_fail("requestStart", start_r);
             LOGW("AudioEngine", "Failed to start playback AAudio stream: %s", g_aa.err_str(start_r));
             g_aa.stream_close(out_s);
             if (++chunk_reopens >= 3) {
-                play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch);
+                play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch, last_aaudio_play_err);
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
             }
@@ -1547,7 +2344,10 @@ void AudioEngine::playback_loop() {
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             playback_error_.clear();
+            playback_error_detail_.clear();
+            aaudio_playback_error_.clear();
         }
+        render_reference_.begin(active_epoch);
         playing_active_.store(true);
         std::vector<int16_t> mono16k;
         mono16k.reserve(512);
@@ -1555,7 +2355,28 @@ void AudioEngine::playback_loop() {
         playback_reference.reserve(342);
         int reference_sum = 0;
         int reference_samples = 0;
-        auto write_chunk = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep, bool& disconnected) -> bool {
+        constexpr size_t kStepFrames = 960; // 20 ms @ 48 kHz
+        std::vector<int16_t> silence_20ms(kStepFrames * 2, 0);
+        auto write_aaudio_silence = [&](size_t frames, uint64_t ep, bool& disconnected) -> bool {
+            disconnected = false;
+            size_t off = 0;
+            while (off < frames && running_.load() && playback_epoch_.load() == ep) {
+                int32_t to_write = static_cast<int32_t>(std::min<size_t>(1024, frames - off));
+                aaudio_result_t wr = g_aa.stream_write(
+                    out_s, silence_20ms.data() + (off % kStepFrames) * 2,
+                    std::min<int32_t>(to_write, static_cast<int32_t>(kStepFrames - (off % kStepFrames))),
+                    1000000000LL);
+                if (wr <= 0) {
+                    disconnected = true;
+                    return false;
+                }
+                render_reference_.write(nullptr, static_cast<size_t>(wr), steady_now_ms());
+                off += static_cast<size_t>(wr);
+            }
+            return running_.load() && playback_epoch_.load() == ep;
+        };
+
+        auto write_chunk = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep, bool& disconnected, uint32_t hold_id) -> bool {
             disconnected = false;
             size_t total_frames = buf.size() / 2;
             bool need_spec = static_cast<bool>(spec_cb_);
@@ -1570,37 +2391,70 @@ void AudioEngine::playback_loop() {
                     disconnected = true;
                     return false;
                 }
+                render_reference_.write(buf.data() + off * 2, static_cast<size_t>(wr), steady_now_ms());
                 emit_playback_metrics_and_ref(buf.data() + off * 2, static_cast<size_t>(wr), need_spec,
                                               reference_sum, reference_samples, mono16k, playback_reference);
                 off += static_cast<size_t>(wr);
                 last_playback_end_ms_.store(steady_now_ms());
+                if (hold_id) note_hold_written(hold_id, static_cast<size_t>(wr));
+                if (g_aa.stream_getFramesRead) {
+                    const int64_t fr = g_aa.stream_getFramesRead(out_s);
+                    if (fr >= 0) last_frames_read_.store(fr);
+                }
             }
             return running_.load() && playback_epoch_.load() == ep;
         };
 
         bool disconnected = false;
-        bool ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected);
+        // Brief zero-PCM pre-warm when starting from standby so AudioHAL unmute does not swallow opening syllables.
+        constexpr size_t kWarmupFrames = (48000 * PlaybackKeepaliveTracker::kStreamWarmupMs) / 1000;
+        bool ok_stream = (chunk_off > 0)
+            ? true
+            : write_aaudio_silence(kWarmupFrames, active_epoch, disconnected);
+        if (ok_stream) {
+            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected, chunk.hold_id);
+        }
+        PlaybackStreamClock keepalive;
         if (ok_stream) {
             has_chunk = false;
             chunk_off = 0;
             chunk_reopens = 0;
+            keepalive.on_real_audio(steady_now_ms(), chunk.hold);
         }
-        // Drain contiguous queued TTS chunks without reopening stream
+        // Drain hardware/AudioFlinger tail cleanly and hold stream warm across chunk gaps without reopening.
         while (ok_stream && running_.load() && playback_epoch_.load() == active_epoch) {
             PlayChunk next_c;
+            bool got_next = false;
             {
                 std::unique_lock<std::mutex> lk(play_mu_);
                 if (play_q_.empty()) {
-                    play_cv_.wait_for(lk, std::chrono::milliseconds(80),
+                    play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10),
                                       [&] {
                                           return !running_.load() ||
                                                  !play_q_.empty() ||
                                                  playback_epoch_.load() != active_epoch;
                                       });
                 }
-                if (play_q_.empty() || !running_.load() || playback_epoch_.load() != active_epoch) break;
-                next_c = std::move(play_q_.front());
-                play_q_.pop();
+                if (!running_.load() || playback_epoch_.load() != active_epoch) break;
+                if (!play_q_.empty()) {
+                    next_c = std::move(play_q_.front());
+                    play_q_.pop();
+                    got_next = true;
+                }
+            }
+            if (!got_next) {
+                chunk.clocked = false;
+                if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
+                if (keepalive.consume_tail_done_edge()) {
+                    playback_rms_.store(0.0f);
+                    last_playback_end_ms_.store(steady_now_ms());
+                    playing_active_.store(false);
+                }
+                if (!write_aaudio_silence(kStepFrames, active_epoch, disconnected)) {
+                    ok_stream = false;
+                    break;
+                }
+                continue;
             }
             if (next_c.epoch != active_epoch) break;
             chunk = std::move(next_c);
@@ -1608,10 +2462,12 @@ void AudioEngine::playback_loop() {
             chunk_reopens = 0;
             has_chunk = !chunk.samples_48k_stereo.empty();
             if (!has_chunk) continue;
-            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected);
+            playing_active_.store(true);
+            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected, chunk.hold_id);
             if (ok_stream) {
                 has_chunk = false;
                 chunk_off = 0;
+                keepalive.on_real_audio(steady_now_ms(), chunk.hold);
             }
         }
 
@@ -1620,8 +2476,11 @@ void AudioEngine::playback_loop() {
             running_.load() && playback_epoch_.load() == active_epoch;
 
         playback_rms_.store(0.0f);
-        last_playback_end_ms_.store(steady_now_ms());
+        if (!keepalive.tail_reported_done) {
+            last_playback_end_ms_.store(steady_now_ms());
+        }
         playing_active_.store(false);
+        last_frames_read_.store(-1);
         g_aa.stream_requestStop(out_s);
         g_aa.stream_close(out_s);
 
@@ -1630,7 +2489,7 @@ void AudioEngine::playback_loop() {
                 LOGI("AudioEngine", "Playback AAudio stream disconnected on route change; reopening (%d/3)", chunk_reopens);
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             } else {
-                play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch);
+                play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch, "stream disconnected during write");
             }
         } else {
             has_chunk = false;
@@ -1682,13 +2541,33 @@ json::Value AudioEngine::get_status_json() {
     obj["playingTts"] = Value::make_bool(playing_active_.load());
     obj["agcGain"] = Value::make_num(std::round(last_agc_gain_.load() * 100.0) / 100.0);
     obj["noiseFloor"] = Value::make_num(std::round(last_noise_floor_.load()));
+    const bool live = active_channels_.load() > 0 && capture_enabled_.load() && !mic_muted_.load();
+    const int source = live ? aec_source_.load() : 0;
+    const bool active = source && aec_active_.load();
+    const int ns = live ? ns_level_.load() : -1;
+    obj["erleDb"] = Value::make_num(active ? std::round(last_erle_db_.load() * 10.0) / 10.0 : 0.0);
+    obj["aecEngine"] = Value::make_str(source ? "WebRTC AEC3" : "OFF");
+    obj["aecReference"] = Value::make_str(source == 2 ? "loopback" : source == 1 ? "playback" : "none");
+    obj["aecActive"] = Value::make_bool(active);
+    obj["aecAligned"] = Value::make_bool(active && echo_reference_aligned());
+    obj["aecDelayMs"] = Value::make_int(active ? aec_delay_ms_.load() : 0);
+    obj["apmErrors"] = Value::make_int(static_cast<int>(apm_errors_.load()));
+    obj["nsEngine"] = Value::make_str(ns >= 0 ? "WebRTC NS2" : "OFF");
+    obj["nsLevel"] = Value::make_str(ns < 0 ? "off" : ns == 3 ? "adaptive" : ns == 1 ? "moderate" : "high");
 
     Value meters = Value::make_arr();
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
         obj["backend"] = Value::make_str(capture_backend_);
         obj["captureError"] = Value::make_str(capture_error_);
+        obj["captureErrorDetail"] = Value::make_str(capture_error_detail_);
+        obj["captureBusyHolder"] = Value::make_str(capture_busy_holder_);
         obj["playbackError"] = Value::make_str(playback_error_);
+        obj["playbackErrorDetail"] = Value::make_str(playback_error_detail_);
+        obj["aaudioCaptureError"] = Value::make_str(aaudio_capture_error_);
+        obj["aaudioPlaybackError"] = Value::make_str(aaudio_playback_error_);
+        obj["hwCardIndex"] = Value::make_int(hw_card_index_);
+        obj["cardsSummary"] = Value::make_str(cards_summary_);
         obj["pcmCardPresent"] = Value::make_bool(pcm_card_present_);
         obj["monoRms"] = Value::make_num(mono_rms_);
         for (float v : ch_rms_) {
@@ -1696,6 +2575,9 @@ json::Value AudioEngine::get_status_json() {
         }
     }
     obj["halRecoveries"] = Value::make_int(hal_recoveries_.load());
+    obj["halRecoveryExhausted"] = Value::make_bool(hal_recovery_exhausted_.load());
+    obj["halRecoveryGaveUp"] = Value::make_bool(hal_recovery_gave_up_.load());
+    obj["halRecoveryMaxAttempts"] = Value::make_int(AudioRecoveryTracker::kMaxConsecutiveRestarts);
     obj["channelRms"] = std::move(meters);
     return obj;
 }
@@ -1753,35 +2635,51 @@ void AudioEngine::run_cli_probe() {
         }
     }
 
-    errno = 0;
-    unsigned int probe_per = 1024;
-    int pcm_fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true, 48000, 16, 1024, 4, &probe_per);
-    int alsa_err = errno;
-    printf("Raw ALSA 16ch /dev/snd/pcmC0D1c (period=%u): %s\n", probe_per, pcm_fd >= 0 ? "OPENED & CONFIGURED" : strerror(alsa_err));
-    if (pcm_fd >= 0) {
-        std::vector<int16_t> buf(probe_per * 16);
-        double sq[16] = {0};
-        long tot_f = 0;
-        for (int r = 0; r < 10; ++r) {
-            struct snd_xferi xfer {};
-            xfer.buf = buf.data();
-            xfer.frames = probe_per;
-            if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) == 0 && xfer.result > 0) {
-                tot_f += static_cast<long>(xfer.result);
-                for (long f = 0; f < static_cast<long>(xfer.result); ++f) {
-                    for (int k = 0; k < 16; ++k) {
-                        double v = buf[f * 16 + k];
-                        sq[k] += v * v;
+    const auto asound_probe = hw::probe_live_asound();
+    const std::string i2c_codecs = hw::scan_sysfs_i2c_audio_codecs();
+    printf("ALSA cards: %s (primary hw card=%d)\n",
+           asound_probe.cards_summary.c_str(), asound_probe.hw_card_index());
+    printf("I2C audio codecs: %s\n", i2c_codecs.empty() ? "none" : i2c_codecs.c_str());
+
+    if (asound_probe.has_hw_card()) {
+        const auto cands = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, asound_probe.hw_card_index());
+        for (const auto& cand : cands) {
+            errno = 0;
+            unsigned int probe_per = 1024;
+            std::string stage_err;
+            int pcm_fd = open_alsa_pcm(cand.dev_path.c_str(), true, 48000, 16, SNDRV_PCM_FORMAT_S16_LE,
+                                       1024, 4, &probe_per, &stage_err);
+            printf("Raw ALSA 16ch %s (%s, period=%u): %s\n", cand.dev_path.c_str(), cand.port_name.c_str(),
+                   probe_per, pcm_fd >= 0 ? "OPENED & CONFIGURED" : stage_err.c_str());
+            if (pcm_fd >= 0) {
+                std::vector<int16_t> buf(probe_per * 16);
+                double sq[16] = {0};
+                long tot_f = 0;
+                for (int r = 0; r < 10; ++r) {
+                    struct snd_xferi xfer {};
+                    xfer.buf = buf.data();
+                    xfer.frames = probe_per;
+                    if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) == 0 && xfer.result > 0) {
+                        tot_f += static_cast<long>(xfer.result);
+                        for (long f = 0; f < static_cast<long>(xfer.result); ++f) {
+                            for (int k = 0; k < 16; ++k) {
+                                double v = buf[f * 16 + k];
+                                sq[k] += v * v;
+                            }
+                        }
                     }
                 }
+                printf("  Raw ALSA captured %ld frames. Per-ch RMS:\n", tot_f);
+                for (int k = 0; k < 16; ++k) {
+                    printf("    ch[%2d] = %.1f\n", k, tot_f > 0 ? std::sqrt(sq[k] / tot_f) : 0.0);
+                }
+                ioctl(pcm_fd, SNDRV_PCM_IOCTL_DROP);
+                ::close(pcm_fd);
+                break;
             }
         }
-        printf("  Raw ALSA captured %ld frames. Per-ch RMS:\n", tot_f);
-        for (int k = 0; k < 16; ++k) {
-            printf("    ch[%2d] = %.1f\n", k, tot_f > 0 ? std::sqrt(sq[k] / tot_f) : 0.0);
-        }
-        ioctl(pcm_fd, SNDRV_PCM_IOCTL_DROP);
-        ::close(pcm_fd);
+    } else {
+        printf("Raw ALSA capture skipped: AMLAUGESOUND card missing\n");
     }
     usleep(80000);
 }

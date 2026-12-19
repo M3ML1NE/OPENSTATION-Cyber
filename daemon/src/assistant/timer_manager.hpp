@@ -34,6 +34,8 @@ public:
     int cancel_timer(const std::string& id_or_label);
     json::Value list_timers_json();
     size_t active_count();
+    // Seconds remaining on the soonest active timer, or -1 if no timers are running.
+    int next_remaining_sec();
 
 private:
     void worker_loop();

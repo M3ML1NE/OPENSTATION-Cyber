@@ -146,11 +146,12 @@ class RemoteSetupActivity : Activity() {
             gravity = Gravity.CENTER
         }
 
-        btnRetry = makeGlassPill("↻ Повторить поиск", primary = true) {
+        btnRetry = makeGlassPill("Повторить поиск", primary = true) {
             StationAudioService.instance?.bleRemoteManager?.stopScan()
             setScanVisual("scanning", "Повторное сканирование BLE-эфира…")
             startSearch(0, forceScan = true)
         }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_refresh, 16, 6)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -159,7 +160,7 @@ class RemoteSetupActivity : Activity() {
             }
         }
 
-        val btnForget = makeGlassPill("🧹 Забыть и заново", primary = false) {
+        val btnForget = makeGlassPill("Забыть и заново", primary = false) {
             val mgr = StationAudioService.instance?.bleRemoteManager
             if (mgr == null) {
                 setScanVisual("error", "Служба пульта ещё запускается.")
@@ -170,6 +171,7 @@ class RemoteSetupActivity : Activity() {
                 if (active) startSearch(0, forceScan = true)
             }
         }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_broom, 16, 6)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT

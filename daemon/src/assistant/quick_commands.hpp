@@ -6,7 +6,7 @@
 
 namespace openstation {
 
-enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch };
+enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, AlarmStop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch, RadioPlay, RadioNext, RadioPrev, RadioStop };
 
 struct QuickAction {
     QuickCommand command = QuickCommand::None;
@@ -24,8 +24,16 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"сделай громче", QuickCommand::Louder},
     {"тише", QuickCommand::Quieter},
     {"сделай тише", QuickCommand::Quieter},
+    {"потише", QuickCommand::Quieter},
+    {"сделай потише", QuickCommand::Quieter},
+    {"погромче", QuickCommand::Louder},
+    {"сделай погромче", QuickCommand::Louder},
     {"дальше", QuickCommand::Next},
     {"следующий трек", QuickCommand::Next},
+    {"следующая", QuickCommand::Next},
+    {"следующее", QuickCommand::Next},
+    {"следующий", QuickCommand::Next},
+    {"следующая песня", QuickCommand::Next},
     {"следующее видео", QuickCommand::VideoNext},
     {"назад", QuickCommand::Previous},
     {"предыдущий трек", QuickCommand::Previous},
@@ -33,6 +41,7 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"играй", QuickCommand::Play},
     {"продолжай", QuickCommand::Play},
     {"продолжи", QuickCommand::Play},
+    {"продолжить", QuickCommand::Play},
     {"возобнови", QuickCommand::Play},
     {"сними с паузы", QuickCommand::Play},
     {"пауза", QuickCommand::Pause},
@@ -41,12 +50,36 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"поставь музыку на паузу", QuickCommand::Pause},
     {"останови музыку", QuickCommand::Stop},
     {"остановим музыку", QuickCommand::Stop},
+    {"стоп", QuickCommand::Stop},  // Stops a ringing alarm first, otherwise playback.
+    {"хватит", QuickCommand::AlarmStop},
+    {"выключи", QuickCommand::AlarmStop},
+    {"отбой", QuickCommand::AlarmStop},
+    {"выключи таймер", QuickCommand::AlarmStop},
+    {"отключи таймер", QuickCommand::AlarmStop},
+    {"останови таймер", QuickCommand::AlarmStop},
+    {"стоп таймер", QuickCommand::AlarmStop},
+    {"сбрось таймер", QuickCommand::AlarmStop},
+    {"убери таймер", QuickCommand::AlarmStop},
+    {"выруби таймер", QuickCommand::AlarmStop},
+    {"выключи будильник", QuickCommand::AlarmStop},
+    {"отключи будильник", QuickCommand::AlarmStop},
+    {"останови будильник", QuickCommand::AlarmStop},
+    {"стоп будильник", QuickCommand::AlarmStop},
     {"останови видео", QuickCommand::VideoStop},
     {"домой", QuickCommand::Home},
     {"на главный экран", QuickCommand::Home},
     {"открой ютуб", QuickCommand::YouTube},
     {"открой youtube", QuickCommand::YouTube},
     {"открой смарттуб", QuickCommand::YouTube},
+    {"включи радио", QuickCommand::RadioPlay},
+    {"поставь радио", QuickCommand::RadioPlay},
+    {"вруби радио", QuickCommand::RadioPlay},
+    {"следующая радиостанция", QuickCommand::RadioNext},
+    {"следующая станция", QuickCommand::RadioNext},
+    {"предыдущая радиостанция", QuickCommand::RadioPrev},
+    {"предыдущая станция", QuickCommand::RadioPrev},
+    {"выключи радио", QuickCommand::RadioStop},
+    {"останови радио", QuickCommand::RadioStop},
 };
 
 inline bool take_prefix(std::string_view& text, std::string_view prefix) {
@@ -79,6 +112,8 @@ inline int quick_duration_number(std::string_view text) {
         if (text == tens[i]) return (i + 2) * 10;
         auto rest = text;
         if (!take_prefix(rest, tens[i]) || !take_prefix(rest, " ")) continue;
+        if (rest == "одну") return (i + 2) * 10 + 1;
+        if (rest == "две") return (i + 2) * 10 + 2;
         for (int unit = 1; unit < 10; ++unit) if (rest == units[unit]) return (i + 2) * 10 + unit;
     }
     return 0;
@@ -91,7 +126,8 @@ inline int quick_seek_seconds(std::string_view text) {
     else if (take_prefix(text, "вперед ") || take_prefix(text, "вперёд ")) direction = 1;
     else if (take_suffix(text, " назад")) direction = -1;
     else if (take_suffix(text, " вперед") || take_suffix(text, " вперёд")) direction = 1;
-    if (direction == 0 || !take_prefix(text, "на ")) return 0;
+    if (direction == 0) return 0;
+    take_prefix(text, "на ");
     int unit = 1;
     if (take_suffix(text, " минуту") || take_suffix(text, " минуты") || take_suffix(text, " минут")) {
         unit = 60;
@@ -118,6 +154,12 @@ inline QuickAction quick_command_from_transcript(std::string_view transcript) {
     if (const int seconds = quick_seek_seconds(transcript); seconds != 0)
         return {QuickCommand::Seek, seconds, {}};
     auto query = transcript;
+    if ((take_prefix(query, "включи радио ") || take_prefix(query, "поставь радио ") ||
+         take_prefix(query, "вруби радио ")) &&
+        !query.empty() && query.size() <= 120) {
+        return {QuickCommand::RadioPlay, 0, std::string(query)};
+    }
+    query = transcript;
     const bool play_video = take_prefix(query, "включи на ");
     if ((play_video || take_prefix(query, "найди на ")) &&
         (take_prefix(query, "ютубе ") || take_prefix(query, "ютуби ") || take_prefix(query, "youtube ")) &&

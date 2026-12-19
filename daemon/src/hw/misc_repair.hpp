@@ -12,14 +12,22 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <functional>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
+
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
+
+#include "hw/misc_universal.hpp"
 
 namespace openstation::hw {
 
@@ -35,7 +43,8 @@ enum class WirelessChip {
 enum class MiscTarget {
     None,
     Intel_Rev35f,      // Boards 0008 / 00052 (Intel 7265) -> misc.img
-    Mod00053_Rev375f,  // Boards 00053 (Realtek / Unisoc) -> misc_00053.img
+    Mod00053,          // Boards 00053 (Realtek / Unisoc) -> misc_00053.img (factory DTB rev376f)
+    Ti0008,            // Early 0008 with TI TAS5825M audio (Intel Wi-Fi) -> misc_0008_ti.img (DTB rev3f)
 };
 
 enum class MiscRepairAction {
@@ -54,12 +63,19 @@ struct MiscPaths {
     std::string dev_tty_bt0 = "/dev/ttyBT0";
     std::string dev_tty_s1 = "/dev/ttyS1";
     std::string misc_block_by_name = "/dev/block/platform/ffe07000.emmc/by-name/misc";
+    std::string misc_block_by_name_alt = "/dev/block/by-name/misc";
     std::string misc_block_fallback = "/dev/block/misc";
     std::string backup_path = "/data/local/openstation/misc_backup.img";
     std::string guard_state_path = "/data/local/openstation/.misc_autofix_state";
     std::string lock_dir_path = "/data/local/openstation/.misc_autofix.lock";
     std::string wifi_power_bin = "/vendor/bin/wifi_power";
     std::string proc_cmdline_path = "/proc/cmdline";
+    // Stock driver reading the board EEPROMs over I2C; independent of the booted DTB.
+    std::string pcba_ids_path = "/sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids";
+    // I2C devices of the loaded device tree (audio codecs tell TI from Silergy boards).
+    std::string sys_i2c = "/sys/bus/i2c/devices";
+    // The DTB U-Boot really loaded (differs from the requested aml_dt when that one is missing).
+    std::string loaded_dt_path = "/proc/device-tree/amlogic-dt-id";
     std::string override_dt_id;
     std::function<bool()> wifi_power_hook;
     std::function<std::string(const std::string&)> service_state_hook;
@@ -70,11 +86,18 @@ struct MiscRepairReport {
     WirelessChip chip = WirelessChip::Unknown;
     MiscTarget target = MiscTarget::None;
     MiscRepairAction action = MiscRepairAction::NoOp;
-    std::string current_dt_id;
+    std::string current_dt_id;         // requested by the boot environment (aml_dt)
+    std::string loaded_dt_id;          // actually loaded by U-Boot (/proc/device-tree)
+    bool ti_audio = false;             // TI TAS5825M amplifiers found: an early 0008 board
     std::string target_dt_id;
     std::string current_revision;      // "0008_00052" | "00053" | "unknown"
     std::string recommended_revision;  // "0008_00052" | "00053" | ""
-    std::string current_misc_revision; // "0008_00052" | "00053" | "unknown"
+    std::string current_misc_revision; // "0008_00052" | "00053" | "universal" | "unknown"
+    std::string misc_kind = "empty";   // empty | universal | legacy | other
+    std::string restore_dt_id;         // Exact profile saved before a change, never inferred from model 8
+    bool restore_from_image = false;
+    bool misc_readable = false;
+    std::string legacy_misc_serial;    // serial hard-coded by an old (legacy) misc image, if any
     bool wifi_ok = false;
     bool bt_ok = false;
     bool dt_matches = true;
@@ -321,9 +344,10 @@ inline bool write_exact_at(int fd, off_t offset, const uint8_t* src, size_t len)
             if (errno == EINTR) continue;
             return false;
         }
+        if (n == 0) return false;
         put += static_cast<size_t>(n);
     }
-    ::fsync(fd);
+    if (::fsync(fd) != 0 && errno != EINVAL) return false;
     return true;
 }
 
@@ -356,10 +380,13 @@ inline WirelessChip scan_buses_once(const MiscPaths& paths) {
         struct dirent* ent = nullptr;
         while ((ent = ::readdir(d)) != nullptr) {
             if (ent->d_name[0] == '.') continue;
-            std::string vendor;
+            std::string vendor, device;
             const std::string base = paths.sys_pci + "/" + ent->d_name;
             if (!read_small_text(base + "/vendor", vendor, 64)) continue;
             if (lower_hex_token(vendor) == "8086") {
+                if (read_small_text(base + "/device", device, 64)) {
+                    if (lower_hex_token(device) != "095a") continue;
+                }
                 ::closedir(d);
                 return WirelessChip::Intel;
             }
@@ -403,16 +430,76 @@ inline MiscTarget target_for_chip(WirelessChip chip) {
     switch (chip) {
         case WirelessChip::Intel: return MiscTarget::Intel_Rev35f;
         case WirelessChip::Realtek:
-        case WirelessChip::Unisoc: return MiscTarget::Mod00053_Rev375f;
+        case WirelessChip::Unisoc: return MiscTarget::Mod00053;
         case WirelessChip::Unknown: return MiscTarget::None;
     }
     return MiscTarget::None;
 }
 
+/**
+ * Base-board ("bp") model number from the stock pcba_ids driver output, e.g.
+ * `"name": "bp", "struct_version": 2, "model": 53, ...` -> 53. 0 when absent or unreadable.
+ */
+inline int parse_pcba_bp_model(const std::string& text) {
+    size_t pos = 0;
+    while ((pos = text.find("\"name\"", pos)) != std::string::npos) {
+        const size_t colon = text.find(':', pos);
+        const size_t q1 = colon == std::string::npos ? std::string::npos : text.find('"', colon + 1);
+        const size_t q2 = q1 == std::string::npos ? std::string::npos : text.find('"', q1 + 1);
+        if (q2 == std::string::npos) return 0;
+        const std::string name = text.substr(q1 + 1, q2 - q1 - 1);
+        const size_t next = text.find("\"name\"", q2);
+        if (name == "bp") {
+            const std::string block = text.substr(q2, next == std::string::npos ? std::string::npos : next - q2);
+            const size_t m = block.find("\"model\"");
+            if (m == std::string::npos) return 0;
+            const size_t c = block.find(':', m);
+            if (c == std::string::npos) return 0;
+            const int model = std::atoi(block.c_str() + c + 1);
+            return (model > 0 && model < 1000) ? model : 0;
+        }
+        pos = q2;
+    }
+    return 0;
+}
+
+// YNDX-00053 -> 00053 profile, YNDX-00052 -> Intel profile. Early 0008 boards include TI variants
+// that must not get the Intel profile, so 0008 (and anything unknown) is never guessed.
+inline MiscTarget target_for_bp_model(int model) {
+    if (model == 53) return MiscTarget::Mod00053;
+    if (model == 52) return MiscTarget::Intel_Rev35f;
+    return MiscTarget::None;
+}
+
+/**
+ * Board profile the station needs: from the detected Wi-Fi/BT chip, or, when no chip is visible
+ * (a wrong DTB such as the U-Boot `pvt` fallback leaves SDIO unpowered), from the board EEPROM.
+ */
+inline bool ti_amps_bound(const MiscPaths& paths);
+inline bool ti_audio_board_detected(const MiscPaths& paths);
+inline int ti_hw_rev_for_dt(const std::string& dt_id);
+
+inline MiscTarget board_target(const MiscPaths& paths, WirelessChip chip) {
+    // Only bound TAS5825M amplifiers (they answered on I2C) prove a TI board. Unbound SY6045S
+    // alone is just a hint: a Silergy board whose amplifiers failed to probe looks the same.
+    if (chip != WirelessChip::Realtek && chip != WirelessChip::Unisoc && ti_amps_bound(paths)) {
+        return MiscTarget::Ti0008;
+    }
+    const MiscTarget by_chip = target_for_chip(chip);
+    if (by_chip != MiscTarget::None || paths.pcba_ids_path.empty()) return by_chip;
+    std::string text;
+    if (!detail::read_small_text(paths.pcba_ids_path, text, 8192)) return MiscTarget::None;
+    return target_for_bp_model(parse_pcba_bp_model(text));
+}
+
 inline const char* target_dt_id(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return "g12a_s905x2_rev35f";
-        case MiscTarget::Mod00053_Rev375f: return "g12a_s905x2_rev375f";
+        // Factory 00053 DTB (seen in a stock 00053 env and in known-good 00053 images). Stations
+        // already running rev375f are left alone: dt_id_matches_target() compares the board class.
+        case MiscTarget::Mod00053: return "g12a_s905x2_rev376f";
+        // Latest TI-audio 0008 board DTB; dvt/pvt/rev3 can be chosen explicitly.
+        case MiscTarget::Ti0008: return "g12a_s905x2_rev3f";
         case MiscTarget::None: return "";
     }
     return "";
@@ -421,7 +508,8 @@ inline const char* target_dt_id(MiscTarget target) {
 inline const char* expected_sha256_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return kMiscIntel1MSha256;
-        case MiscTarget::Mod00053_Rev375f: return kMisc000531MSha256;
+        case MiscTarget::Mod00053: return kMisc000531MSha256;
+        case MiscTarget::Ti0008: return "";
         case MiscTarget::None: return "";
     }
     return "";
@@ -430,10 +518,49 @@ inline const char* expected_sha256_for_target(MiscTarget target) {
 inline std::string revision_id_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return "0008_00052";
-        case MiscTarget::Mod00053_Rev375f: return "00053";
+        case MiscTarget::Mod00053: return "00053";
+        case MiscTarget::Ti0008: return "0008_ti";
         case MiscTarget::None: return "";
     }
     return "";
+}
+
+inline int hw_rev_for_target(MiscTarget target) {
+    switch (target) {
+        case MiscTarget::Intel_Rev35f: return 4;
+        case MiscTarget::Mod00053: return 5;
+        case MiscTarget::Ti0008: return 3;
+        case MiscTarget::None: return 0;
+    }
+    return 0;
+}
+
+/** Universal env-only command pinning `target`'s board (or none: factory env stays in force).
+ *  For TI boards `dt_override` may pick another TI DTB (dvt/pvt/rev3/rev3f). */
+inline std::string universal_command_for_target(MiscTarget target, const std::string& dt_override = "") {
+    if (target == MiscTarget::None) return build_universal_misc_command();
+    if (target == MiscTarget::Ti0008 && ti_hw_rev_for_dt(dt_override) > 0) {
+        const std::string dt = dt_override.rfind("g12a_s905x2_", 0) == 0 ? dt_override : "g12a_s905x2_" + dt_override;
+        return build_universal_misc_command(dt, ti_hw_rev_for_dt(dt));
+    }
+    if (target == MiscTarget::Mod00053 && dt_override == "g12a_s905x2_rev375f")
+        return build_universal_misc_command(dt_override, hw_rev_for_target(target));
+    return build_universal_misc_command(target_dt_id(target), hw_rev_for_target(target));
+}
+
+// "g12a_s905x2_rev3f" -> "rev3f"
+inline std::string dt_variant(const std::string& dt_id) {
+    static constexpr const char* kPrefix = "g12a_s905x2_";
+    return dt_id.rfind(kPrefix, 0) == 0 ? dt_id.substr(std::strlen(kPrefix)) : dt_id;
+}
+
+// TI-audio 0008 DTBs and the hw_rev that goes with each (audio HAL mixer selection).
+inline int ti_hw_rev_for_dt(const std::string& dt_id) {
+    const std::string v = dt_variant(dt_id);
+    if (v == "rev3f" || v == "rev3") return 3;
+    if (v == "pvt") return 2;
+    if (v == "dvt") return 1;
+    return 0;
 }
 
 inline std::string revision_for_dt_id(const std::string& dt_id) {
@@ -441,9 +568,13 @@ inline std::string revision_for_dt_id(const std::string& dt_id) {
     if (dt_id.find("rev375f") != std::string::npos || dt_id.find("rev376f") != std::string::npos) {
         return "00053";
     }
+    // Exact ids: "rev3" is a prefix of "rev35f", so substring matching cannot tell them apart.
+    if (ti_hw_rev_for_dt(dt_id) > 0) return "0008_ti";
     if (dt_id.find("rev35f") != std::string::npos || dt_id.find("rev3f") != std::string::npos ||
-        dt_id.find("rev3") != std::string::npos || dt_id.find("dvt") != std::string::npos ||
-        dt_id.find("pvt") != std::string::npos) {
+        dt_id.find("rev30") != std::string::npos || dt_id.find("rev31") != std::string::npos ||
+        dt_id.find("rev32") != std::string::npos || dt_id.find("rev33") != std::string::npos ||
+        dt_id.find("rev34") != std::string::npos || dt_id.find("rev36") != std::string::npos ||
+        dt_id.find("dvt") != std::string::npos || dt_id.find("pvt") != std::string::npos) {
         return "0008_00052";
     }
     return "unknown";
@@ -455,9 +586,13 @@ inline MiscTarget parse_misc_revision(const std::string& raw) {
         t == "intel" || t == "intel_rev35f" || t == "rev35f" || t == "g12a_s905x2_rev35f") {
         return MiscTarget::Intel_Rev35f;
     }
+    if (t == "0008_ti" || t == "0008ti" || t == "ti" || t == "rev3f" || t == "g12a_s905x2_rev3f") {
+        return MiscTarget::Ti0008;
+    }
     if (t == "00053" || t == "realtek" || t == "unisoc" || t == "00053_rev375f" ||
-        t == "rev375f" || t == "g12a_s905x2_rev375f") {
-        return MiscTarget::Mod00053_Rev375f;
+        t == "rev375f" || t == "g12a_s905x2_rev375f" || t == "00053_rev376f" ||
+        t == "rev376f" || t == "g12a_s905x2_rev376f") {
+        return MiscTarget::Mod00053;
     }
     return MiscTarget::None;
 }
@@ -470,7 +605,7 @@ inline bool build_verified_misc_image(MiscTarget target, std::vector<uint8_t>& o
     if (target == MiscTarget::None) return false;
     out_img.assign(kMiscImageSize, 0x00u);
     std::memcpy(out_img.data(), kMiscIntelHeader, kMiscHeaderSize);
-    if (target == MiscTarget::Mod00053_Rev375f) {
+    if (target == MiscTarget::Mod00053) {
         for (size_t i = 0; i < kMisc00053PatchCount; ++i) {
             const auto& p = kMisc00053Patch[i];
             if (p.offset < kMiscHeaderSize) {
@@ -532,6 +667,70 @@ inline std::string read_current_dt_id(const MiscPaths& paths) {
     }
 #endif
     return "";
+}
+
+inline std::string read_loaded_dt_id(const MiscPaths& paths) {
+    if (paths.loaded_dt_path.empty()) return "";
+    std::string v;
+    if (!detail::read_small_text(paths.loaded_dt_path, v, 256)) return "";
+    v.erase(std::remove(v.begin(), v.end(), '\0'), v.end());
+    return detail::trim_ascii(v);
+}
+
+namespace detail {
+
+struct I2cAudioScan {
+    bool tas_bound = false;
+    int tas_total = 0;
+    int tas_online = 0;
+    int sy_total = 0;
+    int sy_bound = 0;
+};
+
+inline I2cAudioScan scan_i2c_audio(const MiscPaths& paths) {
+    I2cAudioScan r;
+    if (paths.sys_i2c.empty()) return r;
+    DIR* d = ::opendir(paths.sys_i2c.c_str());
+    if (!d) return r;
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string base = paths.sys_i2c + "/" + ent->d_name;
+        std::string name;
+        if (!detail::read_small_text(base + "/name", name, 64)) continue;
+        name = detail::trim_ascii(name);
+        const bool bound = detail::path_exists_plain(base + "/driver");
+        if (name.rfind("tas5825", 0) == 0) {
+            ++r.tas_total;
+            if (bound) { ++r.tas_online; r.tas_bound = true; }
+        }
+        if (name.rfind("sy6045", 0) == 0) {
+            ++r.sy_total;
+            if (bound) ++r.sy_bound;
+        }
+    }
+    ::closedir(d);
+    return r;
+}
+
+}  // namespace detail
+
+/** Early YNDX-0008 boards carry TI TAS5825M amplifiers instead of Silergy SY6045S: bound tas5825m
+ *  devices (a TI DTB is loaded and the chips answered) prove it. */
+inline bool ti_amps_bound(const MiscPaths& paths) {
+    return detail::scan_i2c_audio(paths).tas_bound;
+}
+
+/** Strong signal, or the hint: under a Silergy DTB (rev35f) the sy6045s devices of a TI board stay
+ *  unbound while the board EEPROM still says model 8. */
+inline bool ti_audio_board_detected(const MiscPaths& paths) {
+    const auto s = detail::scan_i2c_audio(paths);
+    if (s.tas_bound) return true;
+    if (s.sy_total >= 2 && s.sy_bound == 0 && !paths.pcba_ids_path.empty()) {
+        std::string text;
+        if (detail::read_small_text(paths.pcba_ids_path, text, 8192) && parse_pcba_bp_model(text) == 8) return true;
+    }
+    return false;
 }
 
 inline bool is_bt_hci_present(const MiscPaths& paths) {
@@ -602,34 +801,125 @@ inline bool is_bt_hardware_present(const MiscPaths& paths, WirelessChip chip, bo
 
 inline bool dt_id_matches_target(MiscTarget target, const std::string& dt_id) {
     if (dt_id.empty() || target == MiscTarget::None) return true;
-    const bool is_00053_dt =
-        (dt_id.find("rev375f") != std::string::npos) || (dt_id.find("rev376f") != std::string::npos);
-    const bool is_intel_dt =
-        !is_00053_dt &&
-        ((dt_id.find("rev35f") != std::string::npos) || (dt_id.find("rev3f") != std::string::npos) ||
-         (dt_id.find("rev3") != std::string::npos) || (dt_id.find("dvt") != std::string::npos) ||
-         (dt_id.find("pvt") != std::string::npos));
-
+    const std::string rev = revision_for_dt_id(dt_id);
     if (target == MiscTarget::Intel_Rev35f) {
-        return !is_00053_dt;
+        return rev == "0008_00052";
     }
-    if (target == MiscTarget::Mod00053_Rev375f) {
-        return !is_intel_dt;
+    if (target == MiscTarget::Mod00053) {
+        return rev == "00053";
+    }
+    if (target == MiscTarget::Ti0008) {
+        return rev == "0008_ti";
     }
     return true;
 }
 
 inline std::string resolve_misc_block_device(const MiscPaths& paths) {
     if (detail::path_exists_plain(paths.misc_block_by_name)) return paths.misc_block_by_name;
+    if (detail::path_exists_plain(paths.misc_block_by_name_alt)) return paths.misc_block_by_name_alt;
     if (detail::path_exists_plain(paths.misc_block_fallback)) return paths.misc_block_fallback;
     return "";
 }
+
+// A consumed bootloader message can be blank even though the board profile was
+// changed. Only restore an exact known profile. Never replay a saved boot command.
+inline MiscTarget saved_misc_target(const std::string& dt) {
+    if (dt == target_dt_id(MiscTarget::Intel_Rev35f)) return MiscTarget::Intel_Rev35f;
+    if (dt == target_dt_id(MiscTarget::Mod00053) || dt == "g12a_s905x2_rev375f")
+        return MiscTarget::Mod00053;
+    if (dt.rfind("g12a_s905x2_", 0) == 0 && ti_hw_rev_for_dt(dt) > 0) return MiscTarget::Ti0008;
+    return MiscTarget::None;
+}
+
+namespace detail {
+inline bool read_misc_backup(const std::string& path, std::vector<uint8_t>& data) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st {};
+    data.resize(kMiscImageSize);
+    const bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size == static_cast<off_t>(data.size()) && read_exact_at(fd, 0, data.data(), data.size());
+    ::close(fd);
+    return ok;
+}
+
+inline std::string profile_record(const std::string& dt, const std::vector<uint8_t>& image) {
+    const std::string binding = dt + ":" + Sha256::digest_hex(image.data(), image.size());
+    return dt + "\n" + Sha256::digest_hex(reinterpret_cast<const uint8_t*>(binding.data()), binding.size()) + "\n";
+}
+
+inline std::string restore_profile(const MiscPaths& paths, bool& from_image) {
+    from_image = false;
+    std::vector<uint8_t> saved;
+    if (!read_misc_backup(paths.backup_path, saved)) return {};
+    const std::string side = paths.backup_path + ".profile";
+    struct stat st {};
+    if (::lstat(side.c_str(), &st) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_size > 128) return {};
+        std::string record;
+        if (!read_small_text(side, record, 129)) return {};
+        const auto dt = record.substr(0, record.find('\n'));
+        if (saved_misc_target(dt) == MiscTarget::None || record != profile_record(dt, saved)) return {};
+        return dt;
+    }
+    if (errno != ENOENT) return {};
+    // Older builds stored no profile. Recognize only exact OpenStation templates.
+    const auto info = inspect_misc_block(saved.data(), saved.size());
+    const auto target = saved_misc_target(info.dt_id);
+    if (target == MiscTarget::None) return {};
+    std::vector<uint8_t> known(kBcbBlockSize);
+    if (info.kind == MiscKind::Universal) {
+        if (!write_bcb_command(known, universal_command_for_target(target, info.dt_id))) return {};
+    } else if (info.kind == MiscKind::Legacy) {
+        if (!build_verified_misc_image(target, known)) return {};
+    } else return {};
+    if (std::memcmp(known.data(), saved.data(), kBcbBlockSize) != 0) return {};
+    from_image = true;
+    return info.dt_id;
+}
+
+inline bool save_profile_once(const MiscPaths& paths, const MiscRepairReport& report,
+                              const std::vector<uint8_t>& original) {
+    if (!report.wifi_ok || saved_misc_target(report.loaded_dt_id) == MiscTarget::None ||
+        report.loaded_dt_id != report.current_dt_id) return true;
+    std::string link;
+    if (!read_small_text(paths.sys_net + "/wlan0/operstate", link, 32) || trim_ascii(link) != "up")
+        return true;
+    const auto file = paths.backup_path + ".profile";
+    if (!report.backup_created) {
+        struct stat st {};
+        if (::lstat(file.c_str(), &st) == 0) {
+            bool from_image = false;
+            return !restore_profile(paths, from_image).empty();
+        }
+        // Do not replace a historical snapshot that already identifies a board.
+        if (errno != ENOENT || inspect_misc_block(original.data(), original.size()).kind != MiscKind::Empty)
+            return true;
+    }
+    const auto record = profile_record(report.loaded_dt_id, original);
+    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const bool ok = write_exact_at(fd, 0, reinterpret_cast<const uint8_t*>(record.data()), record.size());
+    ::close(fd);
+    bool from_image = false;
+    if (ok && restore_profile(paths, from_image) == report.loaded_dt_id) return true;
+    ::unlink(file.c_str());
+    return false;
+}
+} // namespace detail
 
 inline std::string identify_misc_revision_from_bytes(const uint8_t* data, size_t len) {
     if (!data || len < kMiscImageSize) return "unknown";
     const std::string sha = detail::Sha256::digest_hex(data, kMiscImageSize);
     if (sha == kMiscIntel1MSha256) return "0008_00052";
     if (sha == kMisc000531MSha256) return "00053";
+    const MiscInfo info = inspect_misc_block(data, len);
+    if (info.kind == MiscKind::Universal) {
+        return info.dt_id.empty() ? "universal" : revision_for_dt_id(info.dt_id);
+    }
+    if (info.kind == MiscKind::Legacy && !info.dt_id.empty()) {
+        return revision_for_dt_id(info.dt_id);
+    }
     return "unknown";
 }
 
@@ -639,30 +929,41 @@ inline std::string identify_misc_revision_from_bytes(const uint8_t* data, size_t
  */
 inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{}, bool allow_power_up = false) {
     MiscRepairReport report;
+    std::unique_ptr<detail::DirLockGuard> lock;
+    if (allow_power_up) {
+        lock = std::make_unique<detail::DirLockGuard>(paths.lock_dir_path);
+    }
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
     report.current_dt_id = read_current_dt_id(paths);
+    report.loaded_dt_id = read_loaded_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
+    report.ti_audio = ti_audio_board_detected(paths);
 
     const WirelessChip initial_chip = detail::scan_buses_once(paths);
-    const bool initial_dt_matches = dt_id_matches_target(target_for_chip(initial_chip), report.current_dt_id);
+    const bool initial_dt_matches = dt_id_matches_target(board_target(paths, initial_chip), report.current_dt_id);
     const bool initial_bt_ok = is_bt_hardware_present(paths, initial_chip, initial_dt_matches);
     const bool probe_bus = allow_power_up && (initial_chip == WirelessChip::Unknown) &&
                            (!report.wifi_ok || !initial_bt_ok);
     report.chip = probe_bus ? detect_wireless_chip(paths, true) : initial_chip;
-    report.target = target_for_chip(report.chip);
+    report.target = board_target(paths, report.chip);
     report.target_dt_id = target_dt_id(report.target);
     report.recommended_revision = revision_id_for_target(report.target);
     report.dt_matches = dt_id_matches_target(report.target, report.current_dt_id);
     report.bt_ok = is_bt_hardware_present(paths, report.chip, report.dt_matches);
     report.block_device = resolve_misc_block_device(paths);
 
+    report.restore_dt_id = detail::restore_profile(paths, report.restore_from_image);
     report.current_misc_revision = "unknown";
     if (!report.block_device.empty()) {
         int fd = ::open(report.block_device.c_str(), O_RDONLY);
         if (fd >= 0) {
             std::vector<uint8_t> cur(kMiscImageSize, 0x00u);
             if (detail::read_exact_at(fd, 0, cur.data(), cur.size())) {
+                report.misc_readable = true;
                 report.current_misc_revision = identify_misc_revision_from_bytes(cur.data(), cur.size());
+                const MiscInfo info = inspect_misc_block(cur.data(), cur.size());
+                report.misc_kind = misc_kind_name(info.kind);
+                if (info.kind == MiscKind::Legacy) report.legacy_misc_serial = info.serial;
                 if (report.target != MiscTarget::None) {
                     report.flash_matched_target = (report.current_misc_revision == report.recommended_revision);
                 }
@@ -679,8 +980,13 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
         report.detail = "Wi-Fi адаптер (wlan0) не найден";
     } else if (!report.bt_ok) {
         report.detail = "Bluetooth адаптер не обнаружен или конфликт BT HAL";
+    } else if (!report.dt_matches && report.target == MiscTarget::Ti0008) {
+        report.detail = "Плата ранней 0008 с усилителями TI, а профиль платы " + report.current_dt_id +
+                        " — для Silergy: звука не будет. Нужен профиль «0008 (TI)»";
     } else if (!report.dt_matches) {
         report.detail = "Текущий DTB не совпадает с обнаруженным беспроводным чипом";
+    } else if (report.ti_audio && report.target != MiscTarget::Ti0008) {
+        report.detail = "Усилители Silergy не отвечают. Это не подтверждает наличие TI. Не меняйте профиль только из-за отсутствия звука.";
     } else {
         report.detail = "Wi-Fi, Bluetooth и DTB ревизии работают штатно";
     }
@@ -689,6 +995,77 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
 
 namespace detail {
 
+inline bool commit_misc_image_with_backup_and_verify(
+    int fd,
+    const MiscPaths& paths,
+    const std::vector<uint8_t>& current_buf,
+    const std::vector<uint8_t>& target_buf,
+    const char* write_err,
+    const char* verify_err,
+    const char* rollback_err,
+    MiscRepairReport& report) {
+    // Preserve first-time backup of original misc before overwriting.
+    struct stat backup_stat {};
+    if (!paths.backup_path.empty() && ::lstat(paths.backup_path.c_str(), &backup_stat) != 0 && errno == ENOENT) {
+        ensure_parent_dir(paths.backup_path);
+        const std::string btmp = paths.backup_path + ".tmp." + std::to_string(::getpid());
+        int bfd = ::open(btmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (bfd >= 0) {
+            if (write_exact_at(bfd, 0, current_buf.data(), current_buf.size())) {
+                ::close(bfd);
+                if (::rename(btmp.c_str(), paths.backup_path.c_str()) == 0) {
+                    report.backup_created = true;
+                } else {
+                    ::unlink(btmp.c_str());
+                }
+            } else {
+                ::close(bfd);
+                ::unlink(btmp.c_str());
+            }
+        }
+    }
+
+    if (!paths.backup_path.empty()) {
+        std::vector<uint8_t> backup;
+        if (!read_misc_backup(paths.backup_path, backup) ||
+            (report.backup_created && backup != current_buf) || !save_profile_once(paths, report, backup)) {
+            report.action = MiscRepairAction::Failed;
+            report.detail = "Не удалось проверить резервную копию misc. Запись отменена.";
+            return false;
+        }
+    }
+
+    // Only the bootloader message changes. Preserve live slot metadata after it.
+    std::array<uint8_t, kBcbBlockSize> before{};
+    if (!read_exact_at(fd, 0, before.data(), before.size()) ||
+        std::memcmp(before.data(), current_buf.data(), before.size()) != 0) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Состояние misc изменилось. Запись отменена.";
+        return false;
+    }
+    if (!write_exact_at(fd, 0, target_buf.data(), kBcbBlockSize)) {
+        report.action = MiscRepairAction::Failed;
+        std::vector<uint8_t> original(kBcbBlockSize);
+        const bool restored = write_exact_at(fd, 0, current_buf.data(), original.size()) &&
+            read_exact_at(fd, 0, original.data(), original.size()) &&
+            !std::memcmp(original.data(), current_buf.data(), original.size());
+        report.detail = restored ? write_err : rollback_err;
+        return false;
+    }
+
+    std::vector<uint8_t> verify_buf(kBcbBlockSize, 0x00u);
+    if (!read_exact_at(fd, 0, verify_buf.data(), verify_buf.size()) ||
+        std::memcmp(verify_buf.data(), target_buf.data(), kBcbBlockSize) != 0) {
+        const bool rb_ok = write_exact_at(fd, 0, current_buf.data(), kBcbBlockSize) &&
+            read_exact_at(fd, 0, verify_buf.data(), kBcbBlockSize) &&
+            !std::memcmp(verify_buf.data(), current_buf.data(), kBcbBlockSize);
+        report.action = MiscRepairAction::Failed;
+        report.detail = rb_ok ? verify_err : rollback_err;
+        return false;
+    }
+    return true;
+}
+
 inline void write_verified_misc_image_internal(
     MiscTarget target,
     MiscRepairReport& report,
@@ -696,17 +1073,11 @@ inline void write_verified_misc_image_internal(
     bool allow_reboot,
     bool use_reboot_guard,
     bool reboot_if_already_matching,
-    const std::function<void()>& reboot_hook) {
+    const std::function<void()>& reboot_hook,
+    const std::string& dt_override = "") {
     if (target == MiscTarget::None) {
         report.action = MiscRepairAction::Failed;
         report.detail = "Unsupported misc target";
-        return;
-    }
-
-    std::vector<uint8_t> target_img;
-    if (!build_verified_misc_image(target, target_img)) {
-        report.action = MiscRepairAction::Failed;
-        report.detail = "Embedded misc image SHA-256 verification failed";
         return;
     }
 
@@ -717,11 +1088,24 @@ inline void write_verified_misc_image_internal(
         return;
     }
 
-    int fd = ::open(report.block_device.c_str(), O_RDWR);
+    int fd = ::open(report.block_device.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         report.action = MiscRepairAction::Failed;
         report.detail = "Failed to open misc block device for read/write";
         return;
+    }
+
+    struct stat bst {};
+    if (::fstat(fd, &bst) == 0 && S_ISBLK(bst.st_mode)) {
+#if defined(__linux__) && defined(BLKGETSIZE64)
+        uint64_t blk_bytes = 0;
+        if (::ioctl(fd, BLKGETSIZE64, &blk_bytes) == 0 && blk_bytes < kMiscImageSize) {
+            ::close(fd);
+            report.action = MiscRepairAction::Failed;
+            report.detail = "misc block device is smaller than 1 MiB";
+            return;
+        }
+#endif
     }
 
     std::vector<uint8_t> current_buf(kMiscImageSize, 0x00u);
@@ -729,6 +1113,23 @@ inline void write_verified_misc_image_internal(
         ::close(fd);
         report.action = MiscRepairAction::Failed;
         report.detail = "Failed to read existing misc block";
+        return;
+    }
+
+    if (inspect_misc_block(current_buf.data(), current_buf.size()).kind == MiscKind::Other) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "В misc обнаружена служебная команда. Запись отменена.";
+        return;
+    }
+
+    // Universal env-only command: U-Boot keeps the station's own serial/MAC (keyman) and boot
+    // modes; only the 2 KiB bootloader message changes, the A/B control block after it is kept.
+    std::vector<uint8_t> target_img = current_buf;
+    if (!write_bcb_command(target_img, universal_command_for_target(target, dt_override))) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to build universal misc command";
         return;
     }
 
@@ -749,40 +1150,13 @@ inline void write_verified_misc_image_internal(
         return;
     }
 
-    // Preserve first-time backup of original misc before overwriting.
-    if (!paths.backup_path.empty() && !path_exists_plain(paths.backup_path)) {
-        ensure_parent_dir(paths.backup_path);
-        const std::string btmp = paths.backup_path + ".tmp";
-        int bfd = ::open(btmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (bfd >= 0) {
-            if (write_exact_at(bfd, 0, current_buf.data(), current_buf.size())) {
-                ::close(bfd);
-                if (::rename(btmp.c_str(), paths.backup_path.c_str()) == 0) {
-                    report.backup_created = true;
-                } else {
-                    ::unlink(btmp.c_str());
-                }
-            } else {
-                ::close(bfd);
-                ::unlink(btmp.c_str());
-            }
-        }
-    }
-
-    if (!write_exact_at(fd, 0, target_img.data(), target_img.size())) {
+    if (!detail::commit_misc_image_with_backup_and_verify(
+            fd, paths, current_buf, target_img,
+            "Failed writing target misc image",
+            "misc write verification failed; rolled back",
+            "misc write verification failed; rollback failed",
+            report)) {
         ::close(fd);
-        report.action = MiscRepairAction::Failed;
-        report.detail = "Failed writing target misc image";
-        return;
-    }
-
-    std::vector<uint8_t> verify_buf(kMiscImageSize, 0x00u);
-    if (!read_exact_at(fd, 0, verify_buf.data(), verify_buf.size()) ||
-        std::memcmp(verify_buf.data(), target_img.data(), kMiscImageSize) != 0) {
-        write_exact_at(fd, 0, current_buf.data(), current_buf.size());
-        ::close(fd);
-        report.action = MiscRepairAction::Failed;
-        report.detail = "misc write verification failed; rolled back";
         return;
     }
     ::close(fd);
@@ -836,19 +1210,44 @@ inline MiscRepairReport flash_verified_misc_target(
     MiscTarget explicit_target,
     const MiscPaths& paths = MiscPaths{},
     bool allow_reboot = false,
-    const std::function<void()>& reboot_hook = nullptr) {
+    const std::function<void()>& reboot_hook = nullptr,
+    const std::string& dt_override = "",
+    bool restoring = false) {
     MiscRepairReport report;
     detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.target = explicit_target;
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
 
+    report.loaded_dt_id = read_loaded_dt_id(paths);
+    if (restoring) {
+        const auto saved = detail::restore_profile(paths, report.restore_from_image);
+        if (saved.empty() || saved != dt_override || saved_misc_target(saved) != explicit_target) {
+            report.action = MiscRepairAction::Failed;
+            report.detail = "Сохранённый профиль не найден или изменился. Обновите диагностику.";
+            return report;
+        }
+        if (report.loaded_dt_id == saved && read_current_dt_id(paths) == saved) {
+            report.detail = "Сохранённый профиль уже активен.";
+            return report;
+        }
+    }
     report.chip = detect_wireless_chip(paths, false);
     report.target = explicit_target;
-    report.target_dt_id = target_dt_id(explicit_target);
-    report.recommended_revision = revision_id_for_target(target_for_chip(report.chip));
+    report.target_dt_id = (explicit_target == MiscTarget::Ti0008 && ti_hw_rev_for_dt(dt_override) > 0)
+                              ? (dt_override.rfind("g12a_s905x2_", 0) == 0 ? dt_override : "g12a_s905x2_" + dt_override)
+                              : target_dt_id(explicit_target);
+    if (restoring) report.target_dt_id = dt_override;
+    const MiscTarget board = board_target(paths, report.chip);
+    report.recommended_revision = revision_id_for_target(board);
     report.current_dt_id = read_current_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
     report.dt_matches = dt_id_matches_target(explicit_target, report.current_dt_id);
-    const bool chip_dt_matches = dt_id_matches_target(target_for_chip(report.chip), report.current_dt_id);
+    const bool chip_dt_matches = dt_id_matches_target(board, report.current_dt_id);
     report.bt_ok = is_bt_hardware_present(paths, report.chip, chip_dt_matches);
     report.needs_repair = (!report.wifi_ok || !report.bt_ok || !report.dt_matches);
 
@@ -856,7 +1255,84 @@ inline MiscRepairReport flash_verified_misc_target(
         explicit_target, report, paths, allow_reboot,
         /*use_reboot_guard=*/false,
         /*reboot_if_already_matching=*/allow_reboot,
-        reboot_hook);
+        reboot_hook, dt_override);
+    return report;
+}
+
+/**
+ * Replaces an old (legacy) misc image — hard-coded `setenv bootargs` with a template serial —
+ * by the universal env-only command, keeping the board the legacy image pinned. Only acts on a
+ * legacy block; empty/universal/other misc is left untouched. Never reboots on its own.
+ */
+inline MiscRepairReport convert_legacy_misc_to_universal(const MiscPaths& paths = MiscPaths{}) {
+    MiscRepairReport report;
+    detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
+    report.block_device = resolve_misc_block_device(paths);
+    if (report.block_device.empty()) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "misc block device not found";
+        return report;
+    }
+    int fd = ::open(report.block_device.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to open misc block device for read/write";
+        return report;
+    }
+    std::vector<uint8_t> current_buf(kMiscImageSize, 0x00u);
+    if (!detail::read_exact_at(fd, 0, current_buf.data(), current_buf.size())) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to read existing misc block";
+        return report;
+    }
+    const MiscInfo info = inspect_misc_block(current_buf.data(), current_buf.size());
+    report.misc_kind = misc_kind_name(info.kind);
+    if (info.kind != MiscKind::Legacy) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc is not a legacy image; untouched";
+        return report;
+    }
+    report.legacy_misc_serial = info.serial;
+    const std::string rev = revision_for_dt_id(info.dt_id);
+    report.target = (rev == "0008_00052") ? MiscTarget::Intel_Rev35f
+                  : (rev == "00053") ? MiscTarget::Mod00053 : MiscTarget::None;
+    // Keep the exact DTB the legacy image booted (e.g. rev375f vs rev376f), only the format changes.
+    if (report.target != MiscTarget::None) {
+        report.target_dt_id = is_safe_dt_token(info.dt_id) ? info.dt_id : target_dt_id(report.target);
+    }
+    const std::string keep_cmd = report.target == MiscTarget::None
+        ? build_universal_misc_command()
+        : build_universal_misc_command(report.target_dt_id, hw_rev_for_target(report.target));
+
+    std::vector<uint8_t> target_img = current_buf;
+    if (!write_bcb_command(target_img, keep_cmd) ||
+        !detail::commit_misc_image_with_backup_and_verify(
+            fd, paths, current_buf, target_img,
+            "Failed writing universal misc",
+            "misc write verification failed; rolled back",
+            "misc write verification failed; rollback failed",
+            report)) {
+        ::close(fd);
+        if (report.action != MiscRepairAction::Failed) {
+            report.action = MiscRepairAction::Failed;
+            report.detail = "Failed to build universal misc command";
+        }
+        return report;
+    }
+    ::close(fd);
+    ::sync();
+    report.wrote_flash = true;
+    report.misc_kind = "universal";
+    report.current_misc_revision = report.target == MiscTarget::None ? "universal" : revision_id_for_target(report.target);
+    report.action = MiscRepairAction::UpdatedNoReboot;
+    report.detail = "Legacy misc replaced by universal command (applied on next reboot)";
     return report;
 }
 
@@ -872,9 +1348,14 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     const std::function<void()>& reboot_hook = nullptr) {
     MiscRepairReport report;
     detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
 
     report.chip = detect_wireless_chip(paths, true);
-    report.target = target_for_chip(report.chip);
+    report.target = board_target(paths, report.chip);
     report.target_dt_id = target_dt_id(report.target);
     report.recommended_revision = revision_id_for_target(report.target);
     report.current_dt_id = read_current_dt_id(paths);
@@ -884,9 +1365,15 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     report.bt_ok = is_bt_hardware_present(paths, report.chip, report.dt_matches);
     report.needs_repair = (!report.wifi_ok || !report.bt_ok || !report.dt_matches);
 
-    if (report.chip == WirelessChip::Unknown || report.target == MiscTarget::None) {
+    if (report.target == MiscTarget::None) {
         report.action = MiscRepairAction::NoOp;
-        report.detail = "No supported Wi-Fi/BT hardware detected; misc untouched";
+        report.detail = "Board not identified (no Wi-Fi/BT chip, no EEPROM model); misc untouched";
+        return report;
+    }
+    // The TI profile changes the audio board, not Wi-Fi: only the user applies it (web panel/flasher).
+    if (report.target == MiscTarget::Ti0008) {
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "TI audio board: misc left for the user to confirm";
         return report;
     }
 
@@ -906,6 +1393,144 @@ inline MiscRepairReport auto_repair_misc_if_needed(
         /*use_reboot_guard=*/true,
         /*reboot_if_already_matching=*/false,
         reboot_hook);
+    return report;
+}
+
+/**
+ * Ensures an existing `uboot-command` block in misc specifies `jtag=disable` in its
+ * `bootargs` so U-Boot keeps `/jtag/status = "disabled"` and kernel `jtag` (`apao`)
+ * cannot claim `gpio-503` (SY6045S `reset-gpios`). Blank/non-uboot misc partitions
+ * are left untouched. Never triggers an automatic reboot.
+ */
+inline MiscRepairReport ensure_misc_jtag_disabled(const MiscPaths& paths = MiscPaths{}) {
+    MiscRepairReport report;
+    detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
+
+    report.block_device = resolve_misc_block_device(paths);
+    if (report.block_device.empty()) {
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc block device not found";
+        return report;
+    }
+
+    int fd = ::open(report.block_device.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to open misc block device for read/write";
+        return report;
+    }
+
+    struct stat bst {};
+    if (::fstat(fd, &bst) == 0 && S_ISBLK(bst.st_mode)) {
+#if defined(__linux__) && defined(BLKGETSIZE64)
+        uint64_t blk_bytes = 0;
+        if (::ioctl(fd, BLKGETSIZE64, &blk_bytes) == 0 && blk_bytes < kMiscImageSize) {
+            ::close(fd);
+            report.action = MiscRepairAction::Failed;
+            report.detail = "misc block device is smaller than 1 MiB";
+            return report;
+        }
+#endif
+    }
+
+    std::vector<uint8_t> hdr(kMiscHeaderSize, 0x00u);
+    if (!detail::read_exact_at(fd, 0, hdr.data(), hdr.size())) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to read misc header";
+        return report;
+    }
+
+    if (std::memcmp(hdr.data(), "uboot-command\0", 14) != 0) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc does not contain uboot-command; untouched";
+        return report;
+    }
+
+    std::string cmd(reinterpret_cast<const char*>(hdr.data() + 64), 1549u - 64u);
+    size_t nul = cmd.find('\0');
+    if (nul != std::string::npos) cmd.resize(nul);
+    if (cmd.empty()) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc uboot-command is empty; untouched";
+        return report;
+    }
+
+    auto has_jtag_param = [&]() -> bool {
+        size_t pos = 0;
+        while ((pos = cmd.find("jtag=", pos)) != std::string::npos) {
+            if (pos == 0 || cmd[pos - 1] == ' ' || cmd[pos - 1] == '"' || cmd[pos - 1] == ';') {
+                return true;
+            }
+            pos += 5;
+        }
+        return false;
+    };
+    if (has_jtag_param()) {
+        ::close(fd);
+        report.flash_matched_target = true;
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc bootargs already contains jtag parameter";
+        return report;
+    }
+
+    static constexpr const char* kSetBootargsPrefix = "setenv bootargs \"";
+    const size_t ba_pos = cmd.find(kSetBootargsPrefix);
+    if (ba_pos == std::string::npos) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc uboot-command lacks setenv bootargs quotes; untouched";
+        return report;
+    }
+    const size_t ba_content = ba_pos + std::strlen(kSetBootargsPrefix);
+    const size_t ba_end = cmd.find('"', ba_content);
+    const size_t hw_pos = cmd.find("androidboot.hardware=amlogic", ba_content);
+    const size_t insert_pos =
+        (hw_pos != std::string::npos && (ba_end == std::string::npos || hw_pos < ba_end))
+            ? hw_pos
+            : ba_content;
+    cmd.insert(insert_pos, "jtag=disable ");
+    if (cmd.size() + 1 > (1549u - 64u)) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Patched uboot-command exceeds 1484-byte slot";
+        return report;
+    }
+
+    std::vector<uint8_t> current_buf(kMiscImageSize, 0x00u);
+    if (!detail::read_exact_at(fd, 0, current_buf.data(), current_buf.size())) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to read full misc block before patching";
+        return report;
+    }
+
+    std::vector<uint8_t> patched_buf = current_buf;
+    std::memset(patched_buf.data() + 64, 0, 1549u - 64u);
+    std::memcpy(patched_buf.data() + 64, cmd.data(), cmd.size());
+
+    if (!detail::commit_misc_image_with_backup_and_verify(
+            fd, paths, current_buf, patched_buf,
+            "Failed writing jtag=disable misc image",
+            "misc jtag patch verification failed; rolled back",
+            "misc jtag patch verification failed; rollback failed",
+            report)) {
+        ::close(fd);
+        return report;
+    }
+
+    ::close(fd);
+    ::sync();
+    report.wrote_flash = true;
+    report.action = MiscRepairAction::UpdatedNoReboot;
+    report.detail = "Injected jtag=disable into misc bootargs (takes effect on next reboot)";
     return report;
 }
 

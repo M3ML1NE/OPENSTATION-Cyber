@@ -26,6 +26,7 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
     private val cccdId = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private var gatt: BluetoothGatt? = null
     private var held = false
+    private var closed = false
     private var micStarted = false
     private var predictor = 0
     private var index = 0
@@ -39,12 +40,13 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
     private val indexDelta = intArrayOf(-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8)
 
     fun start() = handler.post {
-        if (held) return@post
+        if (closed || held) return@post
         send("STS:start".toByteArray())
         held = true
         predictor = 0
         index = 0
         micStarted = false
+        if (!context.checkBluetoothPermission()) { fail("Нет доступа к Bluetooth"); return@post }
         val device = try { getDevice() } catch (_: Throwable) { null }
         if (device == null) { fail("Пульт не подключён"); return@post }
         val guard = Runnable { if (held && !micStarted) fail("Микрофон пульта не ответил") }
@@ -74,6 +76,8 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
     }
 
     fun close() { handler.post {
+        if (closed) return@post
+        closed = true
         if (held) { held = false; send("ERR".toByteArray()) }
         timeout?.let { handler.removeCallbacks(it) }; maxHold?.let { handler.removeCallbacks(it) }
         val conn = gatt
@@ -87,13 +91,13 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
         val control = conn?.getService(serviceId)?.getCharacteristic(controlId) ?: return
         control.value = byteArrayOf(0xA2.toByte(), 0x00)
         control.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        try { conn.writeCharacteristic(control) } catch (_: Throwable) {}
+        try { conn.writeCharacteristic(control) } catch (_: SecurityException) {} catch (_: IllegalStateException) {}
     }
 
     private fun closeGatt(conn: BluetoothGatt?) {
         if (conn == null) return
         if (gatt === conn) gatt = null
-        try { conn.disconnect(); conn.close() } catch (_: Throwable) {}
+        conn.disconnectAndClose()
     }
     private fun fail(message: String) {
         Log.w("RemoteVoice", message)
@@ -116,33 +120,46 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
             }
         } catch (t: Throwable) { Log.w("RemoteVoice", "Audio transport failed: ${t.message}") }
     }
+    private inline fun gattOperation(error: String, action: () -> Boolean): Boolean {
+        val ok = try { action() } catch (e: RuntimeException) {
+            Log.w("RemoteVoice", error, e)
+            false
+        }
+        if (!ok) fail(error)
+        return ok
+    }
+
     private fun writeStart(conn: BluetoothGatt) {
         if (!held || conn !== gatt) return
+        if (!context.checkBluetoothPermission()) { fail("Нет доступа к Bluetooth"); return }
         val control = conn.getService(serviceId)?.getCharacteristic(controlId)
         if (control == null) { fail("Пульт не поддерживает управление микрофоном"); return }
         control.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         control.value = byteArrayOf(0xA2.toByte(), 0x01)
-        if (!conn.writeCharacteristic(control)) fail("Не удалось включить микрофон пульта")
+        gattOperation("Не удалось включить микрофон пульта") { conn.writeCharacteristic(control) }
     }
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(conn: BluetoothGatt, status: Int, newState: Int) { handler.post {
             if (conn !== gatt) { closeGatt(conn); return@post }
+            if (!context.checkBluetoothPermission()) { fail("Нет доступа к Bluetooth"); return@post }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS && held) {
                 send("STS:connected".toByteArray())
-                if (!conn.discoverServices()) fail("Не удалось прочитать службы пульта")
+                gattOperation("Не удалось прочитать службы пульта") { conn.discoverServices() }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED && held) fail("Пульт отключился")
         } }
         override fun onServicesDiscovered(conn: BluetoothGatt, status: Int) { handler.post {
             if (conn !== gatt || !held) return@post
+            if (!context.checkBluetoothPermission()) { fail("Нет доступа к Bluetooth"); return@post }
             val voice = conn.getService(serviceId)?.getCharacteristic(voiceId)
             send((if (voice == null) "STS:no_voice_service" else "STS:voice_service").toByteArray())
             val desc = voice?.getDescriptor(cccdId)
-            if (status != BluetoothGatt.GATT_SUCCESS || voice == null || desc == null || !conn.setCharacteristicNotification(voice, true)) {
+            if (status != BluetoothGatt.GATT_SUCCESS || voice == null || desc == null) {
                 fail("На пульте не найдена служба микрофона"); return@post
             }
+            if (!gattOperation("Не удалось подписаться на микрофон") { conn.setCharacteristicNotification(voice, true) }) return@post
             desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            if (!conn.writeDescriptor(desc)) fail("Не удалось включить поток микрофона")
+            gattOperation("Не удалось включить поток микрофона") { conn.writeDescriptor(desc) }
         } }
         override fun onDescriptorWrite(conn: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { handler.post {
             if (conn !== gatt || !held || descriptor.uuid != cccdId) return@post

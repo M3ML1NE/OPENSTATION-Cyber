@@ -110,6 +110,19 @@ size_t TimerManager::active_count() {
     return timers_.size();
 }
 
+int TimerManager::next_remaining_sec() {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(mu_);
+    if (timers_.empty()) return -1;
+    auto soonest = timers_.front().fire_tp;
+    for (const auto& t : timers_) {
+        if (t.fire_tp < soonest) soonest = t.fire_tp;
+    }
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(soonest - now).count();
+    if (ms <= 0) return 0;
+    return static_cast<int>((ms + 999) / 1000);
+}
+
 json::Value TimerManager::list_timers_json() {
     using json::Value;
     Value arr = Value::make_arr();

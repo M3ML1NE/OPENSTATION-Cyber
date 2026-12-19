@@ -11,6 +11,7 @@ namespace openstation {
 struct HttpClientRequest {
     std::string method = "GET";
     std::string url;
+    std::string connect_host; // Optional TCP connect host/IP override while keeping URL Host & TLS SNI
     std::map<std::string, std::string> headers;
     std::string body;
     int timeout_ms = 8000;
@@ -19,6 +20,9 @@ struct HttpClientRequest {
     bool verify_tls = true;
     const std::atomic<bool>* abort_req = nullptr;
     std::function<void(size_t)> on_body_progress;
+    // Alternate TCP destination only. Host header, TLS SNI and certificate identity
+    // remain those of url. Cleared on a cross-origin redirect.
+    std::string connect_host_override;
 };
 
 struct HttpClientResponse {

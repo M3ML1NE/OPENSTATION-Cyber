@@ -7,29 +7,47 @@
 #include <chrono>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace openstation {
+
+struct SpotifyTrackRequest;
 
 class SpotifyMusic {
 public:
     explicit SpotifyMusic(const std::atomic<bool>& shutdown);
+    ~SpotifyMusic();
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
+    void pause_if_playing_async();
+    std::string legacy_provider();
+    json::Value music_status(const std::atomic<bool>* abort);
+    json::Value music_command(const std::string& action, const json::Value& args, const std::atomic<bool>* abort);
+    bool selected();
+    std::string active_provider() const;
+    HttpResponse voice_command(const json::Value& args, const std::atomic<bool>* abort = nullptr);
+    void set_provider(const std::string& provider);
 
 private:
     using Clock = std::chrono::steady_clock;
     HttpResponse begin(const json::Value& input);
     HttpResponse finish(const std::string& state, const std::string& code);
     HttpResponse status();
-    HttpResponse browse(const json::Value& input);
-    HttpResponse command(const json::Value& input);
-    int exchange(const std::string& client, const std::string& form, bool refresh);
+    HttpResponse browse(const json::Value& input, const SpotifyTrackRequest* requested_track = nullptr,
+                        const std::atomic<bool>* abort = nullptr);
+    HttpResponse tv_command(const json::Value& input, const std::atomic<bool>* abort = nullptr);
+    HttpResponse command(const json::Value& input, const std::atomic<bool>* abort = nullptr);
+    int exchange(const std::string& client, const std::string& form, bool refresh,
+                 const std::atomic<bool>* abort = nullptr);
     int api(const std::string& path, json::Value& output, const char* method = "GET",
-            const std::string& body = "");
+            const std::string& body = "", const std::atomic<bool>* abort = nullptr);
     bool save(const std::string& provider, const std::string& client, const std::string& refresh) const;
 
     const std::atomic<bool>& shutdown_;
     std::mutex mutex_;
+    std::mutex token_refresh_mu_;
+    uint64_t auth_epoch_ = 0;
+    std::string player_ = "connect";
     std::string provider_ = "yandex";
     std::string client_;
     std::string refresh_;
@@ -45,6 +63,8 @@ private:
     std::string saved_track_;
     std::string checked_track_;
     int playback_status_ = 204;
+    std::mutex pause_mu_;
+    std::thread pause_thread_;
 };
 
 } // namespace openstation

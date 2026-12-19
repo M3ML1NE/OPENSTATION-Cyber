@@ -184,8 +184,13 @@ def main() -> int:
     shutil.rmtree(bridge_dir, ignore_errors=True)
 
     # 2. Pack logo.img if stock dump is provided
-    if args.stock_logo.is_file():
-        stock_blob = args.stock_logo.read_bytes()
+    stock_logo = args.stock_logo
+    if not stock_logo.is_file():
+        fb_logo = ROOT_DIR / "firmware" / "logo.img"
+        if fb_logo.is_file():
+            stock_logo = fb_logo
+    if stock_logo.is_file():
+        stock_blob = stock_logo.read_bytes()
         items = unpack_aml_res(stock_blob)
         # Verify lossless roundtrip before replacing bootup
         repacked_stock = pack_aml_res(items)

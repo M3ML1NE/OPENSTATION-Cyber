@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 480">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#ae5e63"/><stop offset=".46" stop-color="#f79564"/>
+      <stop offset=".9" stop-color="#ffe4a0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#fff5af" stop-opacity=".85"/><stop offset="1" stop-color="#ffc465" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="water" x2=".1" y2="1">
+      <stop stop-color="#f9bd77"/><stop offset=".42" stop-color="#d17559"/><stop offset="1" stop-color="#4f424e"/>
+    </linearGradient>
+    <linearGradient id="hill" x2=".8" y2=".6">
+      <stop stop-color="#362e44"/><stop offset="1" stop-color="#6b3f4a"/>
+    </linearGradient>
+    <filter id="grain" color-interpolation-filters="sRGB">
+      <feTurbulence baseFrequency=".67" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <path id="bird" d="M-15-3Q-7-5 0 2Q5-3 15-2Q4-1 0 6Q-5-1-15-3"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h480v320H0z"/>
+  <circle fill="url(#glow)" cx="297" cy="188" r="220"/>
+  <circle fill="#fff3c1" cx="297" cy="188" r="88"/>
+  <path fill="#fff2c0" opacity=".38" d="M0 149l100-5 77 5-88 3H0zm356-68 65-6 59 1v6zm-38 10 92-3 19 3z"/>
+  <g fill="#4a303e"><use href="#bird" transform="translate(131 103) rotate(-17) scale(.93)"/>
+    <use href="#bird" transform="translate(161 77) rotate(12) scale(.7)"/>
+    <use href="#bird" transform="translate(93 83) rotate(-8) scale(.46)"/></g>
+  <path fill="#ec9665" d="M0 233l58-19 97 22 41-14 40 14 29-8 19 3 34-12 44-3 39-21 79-19v113H0z"/>
+  <path fill="#ca6955" d="M0 174l41 18 42 5 64 34 44 7 37 15 21-4 30 10 93 9 108 34H0z"/>
+  <path fill="#ac5651" d="M480 204l-33 10-19 16-36 6-16 11-49 10-51 17-28 1-28 10 1 11h259z"/>
+  <path fill="#85464c" d="M0 222l39 6 36 8 45 21 29 1 34 14 51 9 54 18H0z"/>
+  <path fill="url(#water)" d="M0 288h480v192H0z"/>
+  <path fill="#ffe195" d="M234 288h129l-52 4 20 2-59 2-6 3-17-2 34-4zm27 17 58-4 31 3-49 2 15 3h-54l31-2zm28 9h52l-26 3 41 2-89 2 37-3zm-40 12h70l-27 4 51 5-78-2 22-4zm-12 19 84-4 14 5-30-1-23 4zm27 8 73 4-89 3zm-23 19 81-7-26 7 37 3-21 2zm55 19 54-5 21 3z"/>
+  <path fill="url(#hill)" d="M0 248c40 15 65 10 102 35 33 8 73 22 131 25l-86 8 48 5-138 5L0 345z"/>
+  <path fill="#4e3546" d="M480 239l-50 13-38 19-40 8-33 13 106 5-45 3 100 8z"/>
+  <path fill="#362d40" d="M480 260l-31 13-21 19-33 10-17 11-52 16 70 4-26 3 110 7z"/>
+  <path fill="#282837" d="M0 288l67 20 58 26 36 7 28 14 53 6-72 3 47 6-111 5 90 12L0 422z"/>
+  <path fill="#252532" d="M480 305l-55 43-34 11-33 19-22 8-52 9 59 3-116 12h253z"/>
+  <path fill="#1b1e29" d="M0 342l68 15 76 41 60 17 15 9 48 14 84 11-117 4 98 11 43 16H0z"/>
+  <path fill="#171c26" d="M480 339l-56 34-61 23-19 24-66 16 83 3-60 8-69 27-43 6h291z"/>
+  <path fill="#ffa86c" opacity=".7" d="M185 385l95-4 29 2zm-15 9 67-3 24 2zm52 12 96-3-39 4zm43 15 44-2-29 5z"/>
+  <path filter="url(#grain)" opacity=".15" d="M0 0h480v480H0z"/>
+</svg>

@@ -21,8 +21,12 @@ class ScreensaverScenesTest {
 
     @Test fun weatherFormattingHandlesSignIconsAndNullWhenInvalid() {
         assertNull(ScreensaverScenes.formatWeatherPill(false, 12, "clear", "Ясно", "Москва"))
-        assertEquals("☀️  +7°  ·  Ясно · Казань", ScreensaverScenes.formatWeatherPill(true, 7, "clear", "Ясно", "Казань"))
-        assertEquals("❄️  -14°  ·  Снег", ScreensaverScenes.formatWeatherPill(true, -14, "snow", "Снег", ""))
-        assertEquals("🌧  0°", ScreensaverScenes.formatWeatherPill(true, 0, "light-rain", "", ""))
+        assertEquals("+7°  ·  Ясно · Казань", ScreensaverScenes.formatWeatherPill(true, 7, "clear", "Ясно", "Казань"))
+        assertEquals("-14°  ·  Снег", ScreensaverScenes.formatWeatherPill(true, -14, "snow", "Снег", ""))
+        assertEquals("0°", ScreensaverScenes.formatWeatherPill(true, 0, "light-rain", "", ""))
+        assertEquals(ScreensaverScenes.WeatherIconKind.SUN, ScreensaverScenes.weatherIconKind("clear"))
+        assertEquals(ScreensaverScenes.WeatherIconKind.SNOW, ScreensaverScenes.weatherIconKind("snow"))
+        assertEquals(ScreensaverScenes.WeatherIconKind.RAIN, ScreensaverScenes.weatherIconKind("light-rain"))
+        assertEquals(ScreensaverScenes.WeatherIconKind.THUNDER, ScreensaverScenes.weatherIconKind("thunderstorm"))
     }
 }

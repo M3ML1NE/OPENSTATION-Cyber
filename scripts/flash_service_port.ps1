@@ -244,6 +244,8 @@ function Resolve-RomReleaseZipDownload {
 
     $dlUrl = $null
     $fileName = $ExpectedFileName
+    $resolvedSha256 = $null
+    $resolvedSize = $null
     $apiHeaders = @{ "User-Agent" = "OpenStationMax-Flasher" }
 
     try {
@@ -253,6 +255,12 @@ function Resolve-RomReleaseZipDownload {
                 if ($asset.name -like "OpenStationMax-ROM-*.zip") {
                     $dlUrl = [string]$asset.browser_download_url
                     $fileName = [string]$asset.name
+                    if ($asset.PSObject.Properties.Name -contains "digest" -and [string]$asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                        $resolvedSha256 = $Matches[1].ToLowerInvariant()
+                    }
+                    if ($asset.PSObject.Properties.Name -contains "size" -and $asset.size) {
+                        $resolvedSize = [int64]$asset.size
+                    }
                     break
                 }
             }
@@ -261,8 +269,12 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.2.0.zip" }
-        $dlUrl = "https://github.com/$Repo/releases/latest/download/$fileName"
+        $fallbackTag = "v1.6.73"
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-$fallbackTag.zip" }
+        $dlUrl = "https://github.com/$Repo/releases/download/$fallbackTag/$fileName"
+    }
+    if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
+        $resolvedSha256 = $ExpectedSha256.ToLowerInvariant()
     }
 
     $finalPath = Join-Path $DestDir $fileName
@@ -298,12 +310,20 @@ function Resolve-RomReleaseZipDownload {
         throw "Не удалось скачать архив прошивки ($dlUrl): $($_.Exception.Message). Поместите OpenStationMax-ROM-*.zip в папку dist\ или соберите образы командой .\scripts\build_service_images.ps1"
     }
 
-    if ($ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
+    if ($resolvedSize -and ((Get-Item $partPath).Length -ne $resolvedSize)) {
+        $gotSz = (Get-Item $partPath).Length
+        Remove-Item -Force $partPath -ErrorAction SilentlyContinue
+        throw "Размер скачанного архива $fileName не совпал ($gotSz != $resolvedSize)."
+    }
+    if ($resolvedSha256) {
         $got = (Get-FileHash -Path $partPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($got -ne $ExpectedSha256.ToLowerInvariant()) {
+        if ($got -ne $resolvedSha256) {
             Remove-Item -Force $partPath -ErrorAction SilentlyContinue
-            throw "SHA-256 скачанного архива $fileName не совпал! Ожидалось $ExpectedSha256, получено $got."
+            throw "SHA-256 скачанного архива $fileName не совпал! Ожидалось $resolvedSha256, получено $got."
         }
+        Write-Host ("  OK SHA-256 ({0}): {1}..." -f $fileName, $got.Substring(0, 16)) -ForegroundColor DarkGreen
+    } else {
+        Write-Host "  [!] Внешний SHA-256 релизного ZIP не передан API; проверка содержимого продолжится по rom_manifest.json." -ForegroundColor DarkYellow
     }
     Move-Item -Force $partPath $finalPath
     return $finalPath
@@ -385,7 +405,7 @@ if ($RomDir) {
 
     $foundZip = $zipCandidates | Select-Object -First 1
     if (-not $foundZip) {
-        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.2.0.zip" }
+        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.73.zip" }
         $expSha = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.sha256 } else { $null }
         $foundZip = Resolve-RomReleaseZipDownload -Repo $ReleaseRepo -DestDir $RepoDistDir -ExpectedFileName $expName -ExpectedSha256 $expSha
     }
@@ -545,25 +565,71 @@ $vbmetaPath = Join-Path $ResolvedRomDir "vbmeta.img"
 $vendorPath = Join-Path $ResolvedRomDir "vendor.img"
 $systemPath = Join-Path $ResolvedRomDir "system.img"
 
-$miscPath = $null
-if ($Revision -eq "00053") {
-    $miscCandidates = @(Join-Path $ResolvedRomDir "misc_00053.img", Join-Path $ServiceFlashDir "misc_00053.img")
-    $miscPath = $miscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-} elseif ($Revision -in @("0008", "00052")) {
-    $miscCandidates = @(Join-Path $ResolvedRomDir "misc.img", Join-Path $ServiceFlashDir "misc.img")
-    $miscPath = $miscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-} else {
-    Write-Host "  -> Ревизия не выбрана ($Revision): раздел misc не перезаписывается (автоопределение при первом запуске)." -ForegroundColor Cyan
+# Раздел misc не прошивается: заводской загрузочный профиль остаётся без изменений.
+Write-Host "  -> misc: не прошивается (раздел оставлен без изменений)" -ForegroundColor Cyan
+
+function Expand-BasePartitionsWithPython {
+    param([string]$ZipPath, [string]$TargetDir, [string]$PythonExe)
+    Write-Host ("Распаковка базовых разделов (boot/dtbo/odm/product) из {0}..." -f (Split-Path -Leaf $ZipPath)) -ForegroundColor Gray
+    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+    $pyBase = @'
+import hashlib, os, sys, zipfile
+zp, out_dir = sys.argv[1], sys.argv[2]
+expected_archive_sha = "345cfcb654324fbaea5951ed8984e5dafd21e84acce4f63acc906cb0c5f81f19"
+expected_parts = {
+    "boot.img": (16777216, "d4d761b2dc1437a069363c5c8fa1415c4d286ead67bcbbc0ec7ab52a543c2261"),
+    "dtbo.img": (8388608, "29a07bd6132186d223dfae0f7be4a66aa22f05a00b5e3f4df40c63c4c939f4dd"),
+    "odm.img": (134217728, "5fe65b2dd1cadd01fc9220db62d95c587b1333c843dba2a32d39afa7e90c3cc4"),
+    "product.img": (134217728, "809ff747c9926910dc800741b6222d7465bac7e8742d8bd62860ad50ba0dbb03"),
+}
+arch_sha = hashlib.sha256()
+with open(zp, "rb") as src:
+    for block in iter(lambda: src.read(1024 * 1024), b""):
+        arch_sha.update(block)
+if arch_sha.hexdigest().lower() != expected_archive_sha:
+    raise RuntimeError("Контрольная сумма архива базовых разделов не совпала")
+with zipfile.ZipFile(zp, "r") as zf:
+    names = set(zf.namelist())
+    if set(expected_parts.keys()) != names:
+        raise RuntimeError(f"Неожиданный состав архива base-partitions: {sorted(names)}")
+    for fn, (exp_sz, exp_sha) in expected_parts.items():
+        data = zf.read(fn)
+        if len(data) != exp_sz or hashlib.sha256(data).hexdigest().lower() != exp_sha:
+            raise RuntimeError(f"Контрольная сумма {fn} не совпала")
+        with open(os.path.join(out_dir, fn), "wb") as f:
+            f.write(data)
+print("BASE_OK")
+'@
+    $pyFile = Join-Path $TargetDir ".unzip_base.py"
+    [System.IO.File]::WriteAllText($pyFile, $pyBase, [System.Text.UTF8Encoding]::new($false))
+    try {
+        $out = (& $PythonExe $pyFile $ZipPath $TargetDir | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $out -notmatch "BASE_OK") {
+            throw "Ошибка распаковки/проверки base-partitions: $out"
+        }
+    } finally {
+        Remove-Item -Force $pyFile -ErrorAction SilentlyContinue
+    }
 }
 
 Invoke-UpdateExe @("bulkcmd", "mmc dev 1") "Выбор eMMC (mmc dev 1)"
 Invoke-UpdateExe @("bulkcmd", "store disprotect key") "Снятие защиты разделов (store disprotect key)"
+$baseZipPath = Join-Path $ServiceFlashDir "OpenStationMax-base-1.99-partitions.zip"
+if (Test-Path $baseZipPath) {
+    $baseStageDir = Join-Path $env:TEMP ("OpenStationBase_" + [guid]::NewGuid().ToString("N"))
+    try {
+        Expand-BasePartitionsWithPython -ZipPath $baseZipPath -TargetDir $baseStageDir -PythonExe $PythonExe
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "boot.img"), "store", "boot", "normal") "Запись базового boot"
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "dtbo.img"), "store", "dtbo", "normal") "Запись базового dtbo"
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "odm.img"), "store", "odm", "normal") "Запись базового odm"
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "product.img"), "store", "product", "normal") "Запись базового product"
+    } finally {
+        Remove-Item -Recurse -Force $baseStageDir -ErrorAction SilentlyContinue
+    }
+}
 Invoke-UpdateExe @("mwrite", $vbmetaPath, "store", "vbmeta", "normal") "Запись vbmeta (2 МБ)"
 Invoke-UpdateExe @("mwrite", $vendorPath, "store", "vendor", "normal") "Запись vendor (512 МБ)"
 Invoke-UpdateExe @("mwrite", $systemPath, "store", "system", "normal") "Запись system (~1.44 ГБ, подождите 1-2 минуты)"
-if ($miscPath -and (Test-Path $miscPath)) {
-    Invoke-UpdateExe @("mwrite", $miscPath, "store", "misc", "normal") "Запись misc (ревизия $Revision)"
-}
 
 if ($DoWipeData) {
     Write-Host "[4/4] Очистка пользовательских разделов (/data и /cache)..." -ForegroundColor Yellow

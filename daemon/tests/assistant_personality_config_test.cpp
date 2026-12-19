@@ -21,12 +21,62 @@ int main() {
 
     DaemonConfig defaults;
     assert(defaults.assistant.agent_mode == true);
+    assert(defaults.assistant.voice_barge_in_mode == "commands");
+    const auto parse_patch = [](const char* text) {
+        json::Value value;
+        assert(json::Parser::parse(text, value));
+        return value;
+    };
+    assert(defaults.assistant.quick_music_commands);
+    defaults.from_json(parse_patch(R"({"assistant":{"quickMusicCommands":false}})"));
+    DaemonConfig music_settings;
+    music_settings.from_json(defaults.to_json());
+    assert(!music_settings.assistant.quick_music_commands);
+    // Modes survive save/load for both backends; unrelated patches preserve them.
+    for (const char* provider : {"openai", "gemini"}) {
+        for (const char* mode : {"full", "commands", "off"}) {
+            DaemonConfig c;
+            json::Value patch = json::Value::make_obj();
+            patch["assistant"]["mode"] = json::Value::make_str(provider);
+            patch["assistant"]["voiceBargeInMode"] = json::Value::make_str(mode);
+            patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
+            c.from_json(patch);
+            c.sanitize_and_validate();
+            assert(c.assistant.voice_barge_in_mode == mode);
+            assert(c.assistant.voice_commands_enabled() == (std::string(mode) != "off"));
+            assert(c.assistant.full_voice_barge_in() == (std::string(mode) == "full"));
+            DaemonConfig restored;
+            restored.from_json(c.to_json());
+            restored.sanitize_and_validate();
+            assert(restored.assistant.voice_barge_in_mode == mode);
+            restored.from_json(parse_patch(R"({"assistant":{"followUpSec":5}})"));
+            assert(restored.assistant.voice_barge_in_mode == mode);
+        }
+    }
+    {
+        DaemonConfig c;
+        c.from_json(parse_patch(R"({"assistant":{"voiceBargeIn":false}})"));
+        assert(c.assistant.voice_barge_in_mode == "off");
+        c.from_json(parse_patch(R"({"assistant":{"voiceBargeIn":true}})"));
+        assert(c.assistant.voice_barge_in_mode == "commands");
+        c.from_json(parse_patch(R"({"assistant":{"voiceBargeInMode":"invalid"}})"));
+        c.sanitize_and_validate();
+        assert(c.assistant.voice_barge_in_mode == "commands");
+    }
     assert(defaults.network.wifi_adb_enabled == true);
     assert(defaults.assistant.gemini_model == "gemini-3.8-live");
     assert(defaults.assistant.wake_phrase == "alisa");
     assert(defaults.led_screen.visualizer_style == "pulse_bars");
 
     {
+        for (const char* mode : {"off", "clock", "face", "text", "spectrum", "snake"}) {
+            DaemonConfig mc;
+            json::Value patch = json::Value::make_obj();
+            patch["ledScreen"]["mode"] = json::Value::make_str(mode);
+            mc.from_json(patch);
+            mc.sanitize_and_validate();
+            assert(mc.led_screen.mode == mode);
+        }
         for (const char* style : {"matrix", "bold", "yandex1", "yandex2", "yandex3"}) {
             DaemonConfig cc;
             json::Value patch = json::Value::make_obj();
@@ -58,18 +108,22 @@ int main() {
         assert(vc.led_screen.visualizer_style == "pulse_bars");
     }
 
-    // gemini-3.8-live cannot be overwritten via config mutations or JSON.
+    // Default gemini-3.8-live when unset, while preserving explicit model overrides (bounded to 96 bytes).
     {
         DaemonConfig mc;
-        mc.assistant.gemini_model = "gemini-2.5-flash";
+        mc.assistant.gemini_model.clear();
         mc.sanitize_and_validate();
         assert(mc.assistant.gemini_model == "gemini-3.8-live");
+
+        mc.assistant.gemini_model = "gemini-2.5-flash";
+        mc.sanitize_and_validate();
+        assert(mc.assistant.gemini_model == "gemini-2.5-flash");
 
         json::Value patch = json::Value::make_obj();
         patch["assistant"]["geminiModel"] = json::Value::make_str("gemini-2.0-flash-exp");
         mc.from_json(patch);
         mc.sanitize_and_validate();
-        assert(mc.assistant.gemini_model == "gemini-3.8-live");
+        assert(mc.assistant.gemini_model == "gemini-2.0-flash-exp");
     }
 
     // All voices map deterministically to female vs male grammatical gender.
@@ -206,4 +260,139 @@ int main() {
         wp_rt.sanitize_and_validate();
         assert(wp_rt.assistant.wake_phrase == "alisa");
     }
+
+    // OpenAI Realtime backend: mode whitelist, per-backend allow-lists, key hygiene.
+    {
+        DaemonConfig oa;
+        assert(oa.assistant.mode == "gemini");
+        assert(oa.assistant.openai_model == "gpt-realtime-2.1-mini");
+        assert(oa.assistant.openai_voice == "marin");
+        assert(oa.assistant.openai_turn_mode == "manual");
+        assert(oa.assistant.openai_transcription == true);
+        assert(is_voice_mode("openai") && is_voice_mode("gemini"));
+        assert(!is_voice_mode("wyoming") && !is_voice_mode("off") && !is_voice_mode("chatgpt"));
+
+        oa.assistant.mode = "openai";
+        oa.assistant.openai_model = "gpt-realtime"; // deprecated id
+        oa.assistant.openai_voice = "Aoede";        // a Gemini voice in the OpenAI field
+        oa.assistant.openai_turn_mode = "auto";
+        oa.assistant.openai_proxy_host = "smart-auto"; // Gemini-only sentinel
+        oa.assistant.openai_api_key = "Bearer sk-proj-abc\r\nX-Injected: 1\tdef ";
+        oa.sanitize_and_validate();
+        assert(oa.assistant.mode == "openai");
+        assert(oa.assistant.openai_model == "gpt-realtime-2.1-mini");
+        assert(oa.assistant.openai_voice == "marin");
+        assert(oa.assistant.openai_turn_mode == "manual");
+        assert(oa.assistant.openai_proxy_host.empty());
+
+        assert(oa.assistant.openai_api_key == "sk-proj-abcX-Injected:1def");
+
+        oa.assistant.mode = "chatgpt"; // not a backend
+        oa.sanitize_and_validate();
+        assert(oa.assistant.mode == "gemini");
+
+        // An OpenAI voice id written into the Gemini voice field must never reach the
+        // Gemini setup (Gemini rejects unknown voice names).
+        DaemonConfig gv;
+        gv.assistant.voice_name = "marin";
+        gv.sanitize_and_validate();
+        assert(gv.assistant.voice_name == "Aoede");
+        gv.assistant.voice_name = "puck";
+        gv.sanitize_and_validate();
+        assert(gv.assistant.voice_name == "Puck");
+
+        // JSON roundtrip + secret preservation + empty-value preservation.
+        DaemonConfig rt;
+        json::Value patch = json::Value::make_obj();
+        patch["assistant"]["mode"] = json::Value::make_str("openai");
+        patch["assistant"]["openaiApiKey"] = json::Value::make_str("sk-secret-openai");
+        patch["assistant"]["openaiModel"] = json::Value::make_str("gpt-realtime-2.1");
+        patch["assistant"]["openaiVoice"] = json::Value::make_str("cedar");
+        patch["assistant"]["openaiTranscription"] = json::Value::make_bool(false);
+        rt.from_json(patch);
+        rt.sanitize_and_validate();
+        assert(rt.assistant.mode == "openai");
+        assert(rt.assistant.openai_api_key == "sk-secret-openai");
+        assert(rt.assistant.openai_model == "gpt-realtime-2.1");
+        assert(rt.assistant.openai_voice == "cedar");
+        assert(rt.assistant.openai_transcription == false);
+        json::Value dumped = rt.to_json();
+        const json::Value* ast = dumped.get("assistant");
+        assert(ast && ast->get("openaiModel") && ast->get("openaiModel")->as_str() == "gpt-realtime-2.1");
+        assert(ast && ast->get("openaiVoice") && ast->get("openaiVoice")->as_str() == "cedar");
+        assert(ast && ast->get("openaiApiKey") && ast->get("openaiApiKey")->as_str() == "sk-secret-openai");
+        assert(active_voice(rt.assistant) == "cedar");
+
+        json::Value empty = json::Value::make_obj();
+        empty["assistant"]["openaiApiKey"] = json::Value::make_str("");
+        empty["assistant"]["openaiVoice"] = json::Value::make_str("");
+        rt.from_json(empty);
+        rt.sanitize_and_validate();
+        assert(rt.assistant.openai_api_key == "sk-secret-openai");
+        assert(rt.assistant.openai_voice == "cedar");
+    }
+    // Zigbee config defaults, bounds clamping & JSON roundtrip
+    {
+        DaemonConfig zb;
+        assert(zb.zigbee.enabled == true);
+        assert(zb.zigbee.channel == 15);
+        assert(zb.zigbee.tx_power_dbm == 8);
+        json::Value patch = json::Value::make_obj();
+        patch["zigbee"]["enabled"] = json::Value::make_bool(true);
+        patch["zigbee"]["channel"] = json::Value::make_int(25);
+        patch["zigbee"]["txPowerDbm"] = json::Value::make_int(12);
+        zb.from_json(patch);
+        assert(zb.zigbee.channel == 25);
+        assert(zb.zigbee.tx_power_dbm == 12);
+
+        patch["zigbee"]["channel"] = json::Value::make_int(99);
+        patch["zigbee"]["txPowerDbm"] = json::Value::make_int(50);
+        zb.from_json(patch);
+        assert(zb.zigbee.channel == 26);
+        assert(zb.zigbee.tx_power_dbm == 20);
+    }
+
+    // Audio captureMode normalization & supported values ("alsa" alias -> "alsa_16ch", "alsa_pcm1")
+    {
+        DaemonConfig ac;
+        json::Value patch = json::Value::make_obj();
+        patch["audio"]["captureMode"] = json::Value::make_str("alsa");
+        ac.from_json(patch);
+        assert(ac.audio.capture_mode == "alsa_16ch");
+
+        patch["audio"]["captureMode"] = json::Value::make_str("alsa_pcm1");
+        ac.from_json(patch);
+        assert(ac.audio.capture_mode == "alsa_pcm1");
+
+        patch["audio"]["captureMode"] = json::Value::make_str("invalid_mode");
+        ac.from_json(patch);
+        assert(ac.audio.capture_mode == "aaudio");
+    }
+    // Canonical modes win over legacy views; a legacy true never opts into full.
+    {
+        DaemonConfig modes;
+        json::Value patch = json::Value::make_obj();
+        patch["assistant"]["freeBargeIn"] = json::Value::make_bool(true);
+        modes.from_json(patch);
+        assert(modes.assistant.voice_barge_in_mode == "commands");
+        patch["assistant"]["voiceBargeInMode"] = json::Value::make_str("full");
+        patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
+        patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
+        modes.from_json(patch);
+        assert(modes.assistant.full_voice_barge_in());
+        const auto saved = modes.to_json();
+        const auto* ast = saved.get("assistant");
+        assert(ast && ast->get("voiceBargeIn")->as_bool() && ast->get("freeBargeIn")->as_bool());
+        DaemonConfig roundtrip;
+        roundtrip.from_json(saved);
+        assert(roundtrip.assistant.voice_barge_in_mode == "full");
+        patch = json::Value::make_obj();
+        patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
+        modes.from_json(patch);
+        assert(modes.assistant.voice_barge_in_mode == "commands");
+        patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
+        modes.from_json(patch);
+        assert(modes.assistant.voice_barge_in_mode == "off");
+    }
+
 }

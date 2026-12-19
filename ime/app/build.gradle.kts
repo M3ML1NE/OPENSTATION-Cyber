@@ -11,14 +11,20 @@ android {
         applicationId = "com.openstation.ime"
         minSdk = 26
         targetSdk = 28
-        versionCode = 7
-        versionName = "1.3.6"
+        versionCode = 11
+        versionName = "1.6.73"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
         }
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = true
+        disable += "ExpiredTargetSdkVersion"
     }
 
     compileOptions {

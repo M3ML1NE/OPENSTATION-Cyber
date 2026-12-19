@@ -325,9 +325,11 @@ class TimersScreen(
             }
             val isTimer = ringing.optBoolean("isTimer", false)
             val rTitle = ringing.optString("label").ifBlank { if (isTimer) "Таймер сработал!" else "Звонит будильник" }
-            val rPrefix = if (isTimer) "⏰ " else "🔔 "
+            val rTv = makeText(rTitle, 15f, "#FFFFFF", bold = true).apply {
+                SpriteIcons.setStart(this, if (isTimer) R.drawable.ic_sp_timer else R.drawable.ic_sp_alarm, 18, 8)
+            }
             ringBox.addView(
-                makeText("$rPrefix$rTitle", 15f, "#FFFFFF", bold = true),
+                rTv,
                 LinearLayout.LayoutParams(0, -2, 1f)
             )
             ringBox.addView(makePill("Стоп", gold = true) {
@@ -557,33 +559,84 @@ class TimersScreen(
 
     private inner class Picker(private var min: Int, private var max: Int, var value: Int) {
         private val tv = makeText("", 52f, "#FFFFFF").apply { gravity = Gravity.CENTER }
+        private val tvUp = android.widget.ImageView(context).apply {
+            setImageResource(R.drawable.ic_sp_arrow_up)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            val sz = dp(18)
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            isClickable = true
+            setOnClickListener { step(1) }
+        }
+        private val tvDown = android.widget.ImageView(context).apply {
+            setImageResource(R.drawable.ic_sp_arrow_down)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            val sz = dp(18)
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            isClickable = true
+            setOnClickListener { step(-1) }
+        }
+        private var editing = false
         val view = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(8), dp(6), dp(8), dp(6))
             isFocusable = true
             isClickable = true
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 18f,
-                baseTint = Color.parseColor("#330D1728"),
-                focusTint = Color.parseColor("#881A2C47"),
-                normalStroke = Color.parseColor("#24FFFFFF"),
-                focusStroke = Color.WHITE
-            )
-            addView(makeText("▲", 14f, "#94A3B8").apply { gravity = Gravity.CENTER })
+            addView(tvUp)
             addView(tv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2); bottomMargin = dp(2) })
-            addView(makeText("▼", 14f, "#94A3B8").apply { gravity = Gravity.CENTER })
+            addView(tvDown)
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus && editing) editing = false
+                applyPickerChrome()
+            }
             setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
                 when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_UP -> { step(1); true }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> { step(-1); true }
+                    KeyEvent.KEYCODE_DPAD_UP -> if (editing) { step(1); true } else false
+                    KeyEvent.KEYCODE_DPAD_DOWN -> if (editing) { step(-1); true } else false
+                    KeyEvent.KEYCODE_BACK -> if (editing) {
+                        editing = false
+                        applyPickerChrome()
+                        true
+                    } else false
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (editing) {
+                            editing = false
+                            applyPickerChrome()
+                        }
+                        false
+                    }
                     else -> false
                 }
             }
-            setOnClickListener { step(1) }
+            setOnClickListener {
+                editing = !editing
+                applyPickerChrome()
+            }
             layoutParams = LinearLayout.LayoutParams(dp(110), -2)
+        }
+
+        init {
+            applyPickerChrome()
+        }
+
+        private fun applyPickerChrome() {
+            LiquidGlassKit.applyGlass(
+                view,
+                radiusDp = 18f,
+                baseTint = Color.parseColor(if (editing) "#661B2F4D" else "#330D1728"),
+                focusTint = Color.parseColor(if (editing) "#AA233C63" else "#881A2C47"),
+                normalStroke = Color.parseColor(if (editing) "#FFE8C686" else "#24FFFFFF"),
+                focusStroke = Color.parseColor(if (editing) "#FFE8C686" else "#FFFFFFFF")
+            )
+            if (editing) {
+                val activeCol = Color.parseColor("#FFE8C686")
+                tvUp.setColorFilter(activeCol)
+                tvDown.setColorFilter(activeCol)
+            } else {
+                tvUp.clearColorFilter()
+                tvDown.clearColorFilter()
+            }
         }
 
         fun set(min: Int, max: Int, value: Int) {

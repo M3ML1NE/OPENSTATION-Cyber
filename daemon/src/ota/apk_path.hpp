@@ -21,4 +21,52 @@ inline std::string base_apk_path_from_pm(const std::string& output) {
     }
     return first;
 }
+
+inline bool dumpsys_declares_component(const std::string& dumpsys_output,
+                                       const std::string& component_suffix) {
+    if (dumpsys_output.empty() || component_suffix.empty()) return false;
+    return dumpsys_output.find(component_suffix) != std::string::npos;
+}
+
+inline constexpr const char* kOpenStationImePkg = "com.openstation.ime";
+inline constexpr const char* kOpenStationImeId = "com.openstation.ime/.OpenStationImeService";
+
+inline std::string trim_ascii_ws(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+// Matches a newline- or colon-separated IME list (e.g. `ime list -a -s` or `enabled_input_methods`).
+inline bool ime_list_contains(const std::string& list_output, const std::string& ime_id) {
+    const std::string target = trim_ascii_ws(ime_id);
+    if (target.empty() || list_output.empty()) return false;
+    size_t start = 0;
+    while (start < list_output.size()) {
+        size_t end = list_output.find_first_of("\r\n:", start);
+        if (end == std::string::npos) end = list_output.size();
+        std::string item = trim_ascii_ws(list_output.substr(start, end - start));
+        size_t semi = item.find(';');
+        if (semi != std::string::npos) item.resize(semi);
+        item = trim_ascii_ws(item);
+        if (item == target) return true;
+        if (end == list_output.size()) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+inline bool should_select_openstation_ime(const std::string& cur_default_ime,
+                                          const std::string& all_imes_output) {
+    const std::string cur = trim_ascii_ws(cur_default_ime);
+    if (cur == kOpenStationImeId) return false;
+    if (cur.empty() || cur == "null") return true;
+    // Disabled/removed Yandex stock keyboard leaves TV without a working IME
+    if (cur.rfind("ru.yandex.androidkeyboard", 0) == 0) return true;
+    // If another IME is set but is missing from the system IME registry, switch to OpenStationIME
+    if (!all_imes_output.empty() && !ime_list_contains(all_imes_output, cur)) return true;
+    return false;
+}
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "hw/screen_animation_policy.hpp"
 #include "utils/json_min.hpp"
 
 #include <array>
@@ -37,18 +38,23 @@ public:
     void stop();
 
     void update_config(const LedRingConfig& ring_cfg, const LedScreenConfig& screen_cfg);
+    std::atomic<int> night_light_limit{100};
     void set_spectrum(const std::array<float, 24>& bands);
     void set_voice_state(VoiceVisualState st);
     void set_mic_muted(bool muted);
     void set_music_playing(bool playing);
     void set_music_track_title(const std::string& title);
     void set_ota_progress(bool active, int percent);
-    void set_night_mode(bool active, bool disable_ring, int screen_brightness_pct);
-    void set_sunrise_progress(float progress);
+    void set_timer_countdown(int remaining_sec);
+    void set_sleep_mode(bool asleep);
+    bool is_sleep_mode() const { return sleep_mode_.load(); }
+    void set_new_year_mode(bool active, int duration_ms = 0);
+    bool is_new_year_mode() const;
     void trigger_volume_osd(int percent);
     void update_volume_osd_if_active(int percent);
     void trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_ms = 600);
-    void trigger_screen_text(const std::string& text, uint8_t r = 0, uint8_t g = 212, uint8_t b = 255, int duration_ms = 3500);
+    // Returns the effective duration: a scrolling text is never shown shorter than one full pass.
+    int trigger_screen_text(const std::string& text, uint8_t r = 0, uint8_t g = 212, uint8_t b = 255, int duration_ms = 3500);
     void trigger_music_track_banner(const std::string& title, uint8_t r = 110, uint8_t g = 231, uint8_t b = 255);
     static int measure_text_pixel_width(const std::string& text);
     static int compute_full_scroll_duration_ms(const std::string& text, double px_per_sec = 18.0, int screen_w = 25);
@@ -66,6 +72,20 @@ public:
     // and idx == -2 runs RGB byte-order test ([0..7]=R, [8..15]=G, [16..23]=B).
     void trigger_calibration(int cal_mode, int duration_ms = 4000);
 
+    // Host API v3: high-level LED scenes (drawn by the framebuffer worker, thread-safe).
+    bool led_animation(const std::string& kind, int duration_ms);
+    bool led_indicator(const std::string& kind); // "" clears the persistent indicator
+    // Face drawn by the face rig in dialogs and the "face" screen mode (persona faces):
+    // classic|humanoid|cyber_demon|symbiote|cat|robot|kawaii; "" = the stock face.
+    bool set_face_style(const std::string& style);
+    std::string persona_face() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return face_style_.empty() ? "classic" : face_style_;
+    }
+    json::Value led_state_json();
+
+    bool ring_present() const { return fb4_present_.load(); }
+    bool light_sensor_valid() const { return lux_valid_.load(); }
     double current_lux() const { return last_lux_.load(); }
     int effective_brightness() const { return eff_brightness_.load(); }
     bool screen_present() const { return fb5_present_.load(); }
@@ -97,7 +117,7 @@ private:
     bool open_fb_by_name(const char* preferred_name, const char* fallback_dev, FbDevice& out);
     void close_fb(FbDevice& dev);
     void flush_fb(FbDevice& dev);
-    void write_backlight(const std::string& bl_path, int value, int max_val);
+    bool write_backlight(const std::string& bl_path, int value, int max_val);
     void poll_sensors();
     void update_needs_spectrum_locked();
 
@@ -122,13 +142,11 @@ private:
     bool ota_active_ = false;
     int ota_percent_ = 0;
     float ota_display_percent_ = 0.0f;
-    bool night_mode_active_ = false;
-    bool night_disable_ring_ = true;
-    int night_screen_bri_ = 18;
-    float sunrise_progress_ = 0.0f;
 
     std::chrono::steady_clock::time_point osd_until_{};
     int osd_volume_pct_ = 0;
+    float osd_display_pct_ = 0.0f;
+    bool has_osd_display_ = false;
     std::chrono::steady_clock::time_point flash_until_{};
     Rgb flash_color_{};
     std::chrono::steady_clock::time_point cal_until_{};
@@ -160,6 +178,13 @@ private:
     std::string task_icon_id_;
     Rgb task_icon_col_{0, 224, 255};
     std::string task_icon_custom_;
+    // Host API v3 alert scenes: transient animation + persistent indicator (worker-thread read).
+    std::string led_scene_kind_;
+    std::chrono::steady_clock::time_point led_scene_until_{};
+    std::string led_indicator_kind_;
+    bool new_year_active_ = false;
+    std::chrono::steady_clock::time_point new_year_start_{};
+    std::chrono::steady_clock::time_point new_year_until_{};
     std::atomic<bool> force_recover_requested_{false};
     std::atomic<int> fb5_recoveries_{0};
     std::chrono::steady_clock::time_point last_fb5_ok_tp_{};
@@ -181,6 +206,7 @@ private:
         float b = 0.0f;
     };
     std::string last_scene_key_;
+    std::chrono::steady_clock::time_point scene_started_at_{};  // when the current scene began
     std::chrono::steady_clock::time_point scene_trans_start_{};
     double scene_trans_dur_sec_ = 0.45;
     std::vector<FloatRgb> scr_prev_frame_;
@@ -189,9 +215,30 @@ private:
     std::vector<LedParticle> scr_particles_;
     float prev_bass_energy_ = 0.0f;
     double last_screen_render_t_ = 0.0;
+    std::array<float, 24> smoothed_spec_{};
+    std::array<float, 24> binary_bit_glow_{};
     std::array<float, 32> vis_peak_y_{};
     double vis_last_beat_t_ = -10.0;
     float vis_beat_ring_r_ = -1.0f;
+    FaceRigState face_rig_{};
+    std::string face_style_;           // guarded by mu_
+    int last_face_style_drawn_ = -1;   // worker thread only: style of the last face frame
+    // Ring crossfade (worker thread only): the ring never jumps between what it shows.
+    std::array<Rgb, 24> ring_prev_{};
+    std::array<Rgb, 24> ring_last_out_{};
+    std::string ring_last_key_;
+    std::chrono::steady_clock::time_point ring_trans_start_{};
+    double ring_trans_dur_ = 0.0;
+    SnakeArenaState snake_arena_{};
+    double scroll_px_f_ = 0.0;
+    // Eased front-screen backlight (worker thread owned): target vs. value actually written.
+    float scr_bl_smooth_ = -1.0f;
+    int scr_bl_target_ = -1;
+    // Clock minute flip: snapshot of the clock frame before the minute changed + flip start time.
+    int clock_last_minute_key_ = -1;
+    double clock_flip_start_t_ = -10.0;
+    std::vector<FloatRgb> clock_prev_target_;
+    std::vector<FloatRgb> clock_flip_from_;
 
     FbDevice fb4_;
     FbDevice fb5_;
@@ -200,13 +247,14 @@ private:
     int last_fb4_bl_ = -1;
     int last_fb5_bl_ = -1;
 
+    std::atomic<bool> lux_valid_{false};
     std::atomic<double> last_lux_{10.0};
     std::atomic<double> soc_temp_c_{0.0};
     std::atomic<int> eff_brightness_{160};
     std::atomic<bool> fb4_present_{false};
     std::atomic<bool> fb5_present_{false};
-    int scroll_px_ = 0;
-    double last_scroll_t_ = 0.0;
+    std::atomic<bool> sleep_mode_{false};
+    std::atomic<int> timer_remaining_sec_{-1};
 };
 
 } // namespace openstation

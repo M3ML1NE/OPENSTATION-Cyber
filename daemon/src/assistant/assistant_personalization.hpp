@@ -12,8 +12,12 @@ inline std::string trim_ascii_whitespace(std::string s) {
 }
 
 inline bool is_male_voice_name(const std::string& voice_name) {
-    return voice_name == "Puck" || voice_name == "Charon" ||
-           voice_name == "Fenrir" || voice_name == "Orus";
+    return voice_name == "Charon" || voice_name == "Puck" || voice_name == "Algenib" ||
+           voice_name == "Zubenelgenubi" || voice_name == "Sadachbia" || voice_name == "Fenrir" ||
+           voice_name == "Orus" || voice_name == "Achird" || voice_name == "Algieba" ||
+           voice_name == "Alnilam" || voice_name == "Enceladus" || voice_name == "Iapetus" ||
+           voice_name == "Rasalgethi" || voice_name == "Sadaltager" || voice_name == "Schedar" ||
+           voice_name == "Umbriel";
 }
 
 inline std::string personalize_assistant_system_prompt(std::string custom_sp,

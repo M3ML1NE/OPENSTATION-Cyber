@@ -1,6 +1,7 @@
 package com.openstation.launcher
 
 import android.Manifest
+import android.os.Build
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -49,6 +50,7 @@ import android.view.animation.PathInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -73,28 +75,48 @@ import kotlin.math.max
 class MainActivity : Activity() {
 
     companion object {
-        private const val PKG_OPENSTATION_APPS = "__openstation_apps__"
-        private const val PKG_YANDEX_MUSIC = "__ym__"
+        private const val PKG_OPENSTATION_APPS = StationAppsPolicy.PKG_OPENSTATION_APPS
+        private const val PKG_YANDEX_MUSIC = StationAppsPolicy.PKG_YANDEX_MUSIC
+        private const val PKG_RADIO = StationAppsPolicy.PKG_RADIO
+        private const val APP_GRID_COLUMNS = 6
+        private const val STATION_GRID_COLUMNS = 4
+        private const val STATION_APPS_WEIGHT = 0.64f
+        private const val SETTINGS_TILE_HEIGHT = 54
 
         @Volatile
-        private var activeInstance: MainActivity? = null
+        private var activeInstance: java.lang.ref.WeakReference<MainActivity>? = null
 
         fun showWeatherOverlay(temp: Int, condition: String, conditionText: String, city: String) {
-            val act = activeInstance ?: return
+            val act = activeInstance?.get() ?: return
             act.runOnUiThread {
                 act.weatherOverlay.showWeather(temp, condition, conditionText, city)
             }
         }
 
+        fun refreshPanelFromService(theme: String) {
+            val act = activeInstance?.get() ?: return
+            act.runOnUiThread {
+                if (act.isDestroyed || act.isFinishing) return@runOnUiThread
+                if (act.homeCustomOpen) act.closeHomeCustomizationMenu(immediate = true)
+                act.reorderingPkg = null
+                if (theme != LiquidGlassKit.currentThemeId) act.applyWallpaperTheme(theme, persist = false)
+                act.applyWidgetsVisibility()
+                act.syncHomeWidgetsUi()
+                act.handler.removeCallbacks(act.widgetEqTickRunnable)
+                act.handler.post(act.widgetEqTickRunnable)
+                act.loadAndRenderApps()
+            }
+        }
+
         fun refreshAppsFromService() {
-            val act = activeInstance ?: return
+            val act = activeInstance?.get() ?: return
             act.runOnUiThread {
                 act.loadAndRenderApps()
             }
         }
 
         fun triggerStartupShow() {
-            val act = activeInstance ?: return
+            val act = activeInstance?.get() ?: return
             act.runOnUiThread {
                 act.runStartupOrbShow()
             }
@@ -110,6 +132,8 @@ class MainActivity : Activity() {
         val isVirtual: Boolean = false,
         val subtitle: String? = null
     )
+
+    private lateinit var musicAmbientLayer: FrameLayout
 
     private data class HwTileViews(
         val root: LinearLayout,
@@ -130,6 +154,31 @@ class MainActivity : Activity() {
     )
 
     private val handler = Handler(Looper.getMainLooper())
+    private var hdmiRenderAllowed = true
+    private val hdmiRenderMonitor by lazy {
+        HdmiRenderMonitor(this, handler, ::applyHdmiRendering)
+    }
+
+    private fun applyHdmiRendering(allowed: Boolean) {
+        hdmiRenderAllowed = allowed
+        rootFrame.visibility = if (allowed) View.VISIBLE else View.INVISIBLE
+        AnimatedSpriteHelper.syncAll(windowActive = allowed)
+        heroOrbView.setAnimationEnabled(allowed && heroOrbView.alpha > 0.01f && !screensaverOverlay.isOpen)
+        handler.removeCallbacks(widgetEqTickRunnable)
+        if (allowed) {
+            screensaverOverlay.onHostResume()
+            updateClock(force = true)
+            refreshMusicSnapshotFromService()
+            renderOrbAssistantUi()
+            handler.post(widgetEqTickRunnable)
+            scheduleScreensaver()
+        } else {
+            screensaverOverlay.onHostPause()
+            handler.removeCallbacks(saverIdleRunnable)
+        }
+        android.util.Log.i("HdmiRender", "Main UI rendering=" + allowed)
+    }
+
     private val saverIdleRunnable = Runnable {
         if (::screensaverOverlay.isInitialized && !screensaverOverlay.isOpen) {
             if (appsDrawerOpen || homeCustomOpen || appContextOpen || appInfoOpen ||
@@ -141,11 +190,13 @@ class MainActivity : Activity() {
 
     private fun scheduleScreensaver() {
         handler.removeCallbacks(saverIdleRunnable)
+        if (!hdmiRenderAllowed) return
         val minutes = getSharedPreferences("openstation_ui", MODE_PRIVATE).getInt("screensaver_idle_minutes", ScreensaverIdlePolicy.DEFAULT_MINUTES)
         ScreensaverIdlePolicy.delayMillis(minutes)?.let { handler.postDelayed(saverIdleRunnable, it) }
     }
 
     private fun openScreensaver() {
+        if (!hdmiRenderAllowed) return
         val now = java.util.Date()
         screensaverOverlay.updateClockAndWeather(timeFmt.format(now), fullDateFmt.format(now), null)
         screensaverOverlay.updateMusic(latestMusicSnap, (ivHomeCover.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap)
@@ -179,7 +230,6 @@ class MainActivity : Activity() {
     private lateinit var tvHeroUser: TextView
     private lateinit var tvHeroReply: TextView
     private lateinit var tvHeroMicroHint: TextView
-    private val appAccentCache = HashMap<String, Int>()
 
     // Screen 0: Modular Liquid Glass Home Widgets (OFF by default)
     private lateinit var wLeftCol: LinearLayout
@@ -210,6 +260,8 @@ class MainActivity : Activity() {
     private lateinit var appInfoOverlay: FrameLayout
     private var appsDrawerOpen = false
     private var homeCustomOpen = false
+    // Control that opened the overlay modal; focus goes back to it on close.
+    private var overlayReturnFocus: View? = null
     private var appContextOpen = false
     private var appInfoOpen = false
     private var activeAppEntries: List<AppEntry> = emptyList()
@@ -241,9 +293,16 @@ class MainActivity : Activity() {
     private lateinit var tvTopDate: TextView
     private lateinit var tvTopWeather: TextView
     private lateinit var tvStatusLine: TextView
+    private val pageTabViews = HashMap<Int, TextView>()
+    private lateinit var btnStationSettings: LinearLayout
+    private var openStationSettingsPanel: LinearLayout? = null
+    private var pluginsList: LinearLayout? = null
+    private val pluginItemsById = HashMap<String, PluginItem>()
     private lateinit var weatherOverlay: WeatherOverlayView
 
     // Screen 2: Duo Clock, QR & BORK Station 3D visual
+    private lateinit var stationCardTop: FrameLayout
+    private lateinit var qrColCard: LinearLayout
     private lateinit var tvClock: TextView
     private lateinit var tvDate: TextView
     private lateinit var tvIpLine: TextView
@@ -274,6 +333,11 @@ class MainActivity : Activity() {
     private var assistantWakePhraseState = "alisa"
     private var assistantWakeAvailablePhrases: Set<String> = emptySet()
     private var assistantVoiceState = "Aoede"
+    /** Active backend ("gemini" / "openai"): selects the voice/key config keys. */
+    private var assistantProviderState = AssistantPersonalities.PROVIDER_GEMINI
+    /** `assistant.voices[]` of the last status (empty = daemon published no catalogue). */
+    private var assistantVoiceOptions: List<VoiceOption> = emptyList()
+    private var assistantVoiceGenderState = ""
     private var assistantPromptState = ""
     private var lastTimersJson: JSONArray? = null
     private var lastAlarmsJson: JSONArray? = null
@@ -281,6 +345,7 @@ class MainActivity : Activity() {
     private var lastTimersFetchedMs: Long = 0L
     private var timersScreenRef: TimersScreen? = null
     private var astEchoGuardState = true
+    private var astVoiceBargeInMode = "commands"
     private var remoteShortState = "assistant"
     private var remoteDoubleState = "play_pause"
     private var remoteLongState = "next"
@@ -306,9 +371,11 @@ class MainActivity : Activity() {
     private lateinit var btnHomePlayPause: IconBtnViews
     private lateinit var btnHomeNext: IconBtnViews
     private lateinit var btnHomeLike: IconBtnViews
+    private lateinit var btnHomeShuffle: IconBtnViews
     private lateinit var btnHomeOpen: LinearLayout
     private var lastHomeCoverUrl = ""
     private var homeCoverBitmap: Bitmap? = null
+    private var stationHeroBitmap: Bitmap? = null
     private var homeCoverLoading = false
     private var homeCoverGeneration = 0
     private var homeCoverRetryAfterMs = 0L
@@ -319,7 +386,7 @@ class MainActivity : Activity() {
     private var latestMusicSnap = YmPlayerSnapshot()
 
     // Live daemon state
-    private var fwVer = "1.5.0"
+    private var fwVer = BuildConfig.VERSION_NAME
     private var ringMode = "music"
     private var micMuted = false
     private var outputRoute = "auto"
@@ -334,6 +401,7 @@ class MainActivity : Activity() {
     private var lastQrIp: String? = null
     private var setupCompletedState: Boolean? = null
     private var wizardAutoOpenedThisRun = false
+    private var stalePostOtaDismissedThisRun = false
 
     // Cached formatters & diff keys to eliminate redundant main-thread allocations/relayouts
     private val ruLocale = Locale("ru")
@@ -355,6 +423,7 @@ class MainActivity : Activity() {
     private var lastMusicChipStr = ""
     private var lastDockMusicStr = ""
     private var lastTrackLiked: Boolean? = null
+    private var lastTrackShuffle: Boolean? = null
     private var lastPlayPauseIconKey = ""
 
     private val orbStateListener = LiveOrbState.StateListener {
@@ -395,12 +464,13 @@ class MainActivity : Activity() {
             pollDaemonStatus()
             val active = (assistantState != "idle") || (LiveOrbState.assistantState != "idle") ||
                 latestMusicSnap.playing || (currentPage == 2)
-            handler.postDelayed(this, if (active) 2000L else 5000L)
+            handler.postDelayed(this, if (active) 2000L else if (!daemonOnline) 1500L else 5000L)
         }
     }
 
     private val widgetEqTickRunnable = object : Runnable {
         override fun run() {
+            if (!hdmiRenderAllowed) return
             if (::eqWidgetController.isInitialized && eqWidgetController.rootCard.visibility == View.VISIBLE && currentPage == 0) {
                 val live = LiveOrbState.musicPlaying || LiveOrbState.assistantState != "idle"
                 eqWidgetController.updateLiveSpectrum(LiveOrbState.rawBands, live)
@@ -413,13 +483,17 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         com.openstation.launcher.market.MarketInstaller.ensureDefaultSslContext()
         super.onCreate(savedInstanceState)
-        activeInstance = this
+        activeInstance = java.lang.ref.WeakReference(this)
         window.setBackgroundDrawable(null)
         LiquidGlassKit.ensureInitialized(this)
 
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+        val requiredPermissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            requiredPermissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+            requiredPermissions.add(Manifest.permission.BLUETOOTH_SCAN)
         }
+        val missing = requiredPermissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 101)
         StationAudioService.ensureStarted(this)
         AliceOrbFrames.preloadAsync(this)
 
@@ -451,6 +525,7 @@ class MainActivity : Activity() {
         refreshMusicSnapshotFromService()
         renderOrbAssistantUi()
         startBootRevealFlow()
+        scheduleFreshInstallWizardFallback()
 
         val pf = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -458,9 +533,9 @@ class MainActivity : Activity() {
             addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }
-        registerReceiver(pkgReceiver, pf)
+        registerReceiverCompat(pkgReceiver, pf, exported = true)
         try {
-            registerReceiver(musicStateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE))
+            registerReceiverCompat(musicStateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE), exported = false)
         } catch (_: Throwable) {}
         try {
             val tf = IntentFilter().apply {
@@ -468,7 +543,7 @@ class MainActivity : Activity() {
                 addAction(Intent.ACTION_TIME_CHANGED)
                 addAction(Intent.ACTION_TIMEZONE_CHANGED)
             }
-            registerReceiver(clockReceiver, tf)
+            registerReceiverCompat(clockReceiver, tf, exported = true)
         } catch (_: Throwable) {}
     }
 
@@ -479,7 +554,7 @@ class MainActivity : Activity() {
             intent?.removeExtra("go_home")
             closeAllOverlays(immediate = true)
             if (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE) {
-                weatherOverlay.visibility = View.GONE
+                weatherOverlay.dismiss()
             }
             if (::page0View.isInitialized) {
                 setPage(0, animate = true)
@@ -516,17 +591,25 @@ class MainActivity : Activity() {
         refreshMusicSnapshotFromService()
         renderOrbAssistantUi()
         syncHomeWidgetsUi()
+        if (::heroOrbView.isInitialized) {
+            heroOrbView.setAnimationEnabled(
+                heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
+            )
+        }
         handler.removeCallbacks(clockRunnable)
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(widgetEqTickRunnable)
         handler.post(clockRunnable)
         handler.post(pollRunnable)
         handler.post(widgetEqTickRunnable)
+        hdmiRenderMonitor.start()
     }
 
     override fun onPause() {
+        hdmiRenderMonitor.stop()
         handler.removeCallbacks(saverIdleRunnable)
         AnimatedSpriteHelper.syncAll(windowActive = false)
+        if (::heroOrbView.isInitialized) heroOrbView.setAnimationEnabled(false)
         if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostPause()
         handler.removeCallbacks(okLongPressRunnable)
         LiveOrbState.removeListener(orbStateListener)
@@ -538,15 +621,17 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        hdmiRenderMonitor.stop()
         if (::screensaverOverlay.isInitialized) screensaverOverlay.release()
-        if (activeInstance === this) activeInstance = null
-        handler.removeCallbacks(okLongPressRunnable)
+        if (activeInstance?.get() === this) activeInstance = null
+        handler.removeCallbacksAndMessages(null)
         LiveOrbState.removeListener(orbStateListener)
         pageAnimator?.cancel()
         homeCoverGeneration++
         homeCoverExecutor.shutdownNow()
-        handler.removeCallbacks(widgetEqTickRunnable)
-        handler.removeCallbacks(otaDialogPollRunnable)
+        homeCoverBitmap = null
+        stationHeroBitmap?.recycle()
+        stationHeroBitmap = null
         try { otaDialog?.dismiss() } catch (_: Throwable) {}
         otaDialog = null
         miscRepairHelper.dismissIfShowing()
@@ -580,7 +665,7 @@ class MainActivity : Activity() {
                 reorderingPkg = null
                 closeAllOverlays(immediate = false)
                 if (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE) {
-                    weatherOverlay.visibility = View.GONE
+                    weatherOverlay.dismiss()
                 }
                 setPage(0, animate = true)
                 btnHeroOrbClick.post {
@@ -656,8 +741,8 @@ class MainActivity : Activity() {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> { moveReorderingApp(-1); return true }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> { moveReorderingApp(+1); return true }
-                    KeyEvent.KEYCODE_DPAD_UP -> { moveReorderingApp(-5); return true }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> { moveReorderingApp(+5); return true }
+                    KeyEvent.KEYCODE_DPAD_UP -> { moveReorderingApp(-visibleGridColumns()); return true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> { moveReorderingApp(+visibleGridColumns()); return true }
                     KeyEvent.KEYCODE_BACK -> { finishReorderMode(); return true }
                 }
             }
@@ -670,7 +755,7 @@ class MainActivity : Activity() {
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         val cur = currentFocus
                         val idx = activeAppEntries.indexOfFirst { drawerTileViews[it.pkg] === cur }
-                        if (idx in 0 until 5 && (!::drawerScrollView.isInitialized || drawerScrollView.scrollY <= dp(8))) {
+                        if (idx in 0 until APP_GRID_COLUMNS && (!::drawerScrollView.isInitialized || drawerScrollView.scrollY <= dp(8))) {
                             closeAppsDrawer()
                             return true
                         }
@@ -701,18 +786,32 @@ class MainActivity : Activity() {
                     when (event.keyCode) {
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
                             if (currentPage == 0) {
-                                if (cur != null && (
-                                        (::eqWidgetController.isInitialized && eqWidgetController.isOwningFocus(cur)) ||
-                                        (::wBtCard.isInitialized && cur === wBtCard) ||
-                                        (::wWeatherCard.isInitialized && cur === wWeatherCard) ||
-                                        (::wRemoteCard.isInitialized && cur === wRemoteCard)
-                                    )
-                                ) {
-                                    btnHeroOrbClick.requestFocus()
+                                val inWidget = cur != null && (
+                                    (::eqWidgetController.isInitialized && eqWidgetController.isOwningFocus(cur)) ||
+                                    (::wBtCard.isInitialized && cur === wBtCard) ||
+                                    (::wWeatherCard.isInitialized && cur === wWeatherCard) ||
+                                    (::wRemoteCard.isInitialized && cur === wRemoteCard)
+                                )
+                                if (inWidget) {
+                                    val downWidget = FocusFinder.getInstance().findNextFocus(page0View, cur, View.FOCUS_DOWN)
+                                    if (downWidget != null && downWidget !== btnHeroOrbClick) {
+                                        downWidget.requestFocus()
+                                    } else {
+                                        btnHeroOrbClick.requestFocus()
+                                    }
                                     return true
                                 }
                                 openAppsDrawer()
                                 return true
+                            } else if (currentPage == 1 || currentPage == 2) {
+                                val scrollRoot = if (currentPage == 1) page1Scroll else page2Scroll
+                                if (cur != null && cur !== bottomDockBar && cur !== btnDockHome) {
+                                    val downNext = FocusFinder.getInstance().findNextFocus(scrollRoot, cur, View.FOCUS_DOWN)
+                                    if (downNext == null && bottomDockBar.visibility == View.VISIBLE) {
+                                        bottomDockBar.requestFocus()
+                                        return true
+                                    }
+                                }
                             }
                         }
                         KeyEvent.KEYCODE_DPAD_UP -> {
@@ -723,14 +822,24 @@ class MainActivity : Activity() {
                                 }
                             } else if (currentPage == 1 || currentPage == 2) {
                                 val scrollRoot = if (currentPage == 1) page1Scroll else page2Scroll
+                                if (cur === bottomDockBar || cur === btnDockHome) {
+                                    val target = findLastFocusableIn(scrollRoot)
+                                    if (target != null) {
+                                        target.requestFocus()
+                                    } else {
+                                        focusPageControlDirect(currentPage)
+                                    }
+                                    return true
+                                }
                                 val atTopHero = (currentPage == 1 && (
-                                    cur === btnHomeOpen || cur === btnHomeWave ||
+                                    cur === btnHomeOpen ||
                                     (::btnHomePrev.isInitialized && cur === btnHomePrev.root) ||
                                     (::btnHomePlayPause.isInitialized && cur === btnHomePlayPause.root) ||
                                     (::btnHomeNext.isInitialized && cur === btnHomeNext.root) ||
-                                    (::btnHomeLike.isInitialized && cur === btnHomeLike.root)
+                                    (::btnHomeLike.isInitialized && cur === btnHomeLike.root) ||
+                                    (::btnHomeShuffle.isInitialized && cur === btnHomeShuffle.root)
                                 ))
-                                val upNext = if (cur == null || atTopHero || cur === bottomDockBar || cur === tvStatusLine || cur === tvTopWeather) {
+                                val upNext = if (cur == null || atTopHero || cur === tvStatusLine || cur === tvTopWeather) {
                                     null
                                 } else {
                                     FocusFinder.getInstance().findNextFocus(scrollRoot, cur, View.FOCUS_UP)
@@ -744,10 +853,36 @@ class MainActivity : Activity() {
                                     btnHeroOrbClick.requestFocus()
                                     return true
                                 }
+                                if (::eqWidgetController.isInitialized && eqWidgetController.isOwningFocus(cur)) {
+                                    btnHeroOrbClick.requestFocus()
+                                    return true
+                                }
+                                if ((cur === btnHeroOrbClick || cur == null) &&
+                                    ::wRightCol.isInitialized && wRightCol.visibility == View.VISIBLE
+                                ) {
+                                    if (::wWeatherCard.isInitialized && wWeatherCard.visibility == View.VISIBLE) {
+                                        wWeatherCard.requestFocus()
+                                        return true
+                                    }
+                                    if (::wRemoteCard.isInitialized && wRemoteCard.visibility == View.VISIBLE) {
+                                        wRemoteCard.requestFocus()
+                                        return true
+                                    }
+                                }
                                 switchToPage(2)
                                 return true
-                            } else if (currentPage == 1) {
-                                val next = if (cur == null || cur === bottomDockBar || cur === tvStatusLine || cur === tvTopWeather ||
+                            } else if (currentPage == 1 || currentPage == 2) {
+                                if (cur === bottomDockBar) {
+                                    if (::btnDockHome.isInitialized) btnDockHome.requestFocus()
+                                    return true
+                                }
+                                if (cur === btnDockHome && currentPage == 1) {
+                                    switchToPage(0)
+                                    return true
+                                }
+                            }
+                            if (currentPage == 1) {
+                                val next = if (cur == null || cur === tvStatusLine || cur === tvTopWeather ||
                                     (::btnHomeOpen.isInitialized && cur === btnHomeOpen)
                                 ) {
                                     null
@@ -768,10 +903,36 @@ class MainActivity : Activity() {
                                     btnHeroOrbClick.requestFocus()
                                     return true
                                 }
+                                if (::eqWidgetController.isInitialized && eqWidgetController.isOwningFocus(cur)) {
+                                    switchToPage(1)
+                                    return true
+                                }
+                                if ((cur === btnHeroOrbClick || cur == null) &&
+                                    ::wLeftCol.isInitialized && wLeftCol.visibility == View.VISIBLE
+                                ) {
+                                    if (::eqWidgetController.isInitialized && eqWidgetController.rootCard.visibility == View.VISIBLE) {
+                                        eqWidgetController.focusDefault()
+                                        return true
+                                    }
+                                    if (::wBtCard.isInitialized && wBtCard.visibility == View.VISIBLE) {
+                                        wBtCard.requestFocus()
+                                        return true
+                                    }
+                                }
                                 switchToPage(1)
                                 return true
-                            } else if (currentPage == 2) {
-                                val next = if (cur == null || cur === bottomDockBar || cur === tvStatusLine || cur === tvTopWeather) {
+                            } else if (currentPage == 1 || currentPage == 2) {
+                                if (cur === btnDockHome) {
+                                    bottomDockBar.requestFocus()
+                                    return true
+                                }
+                                if (cur === bottomDockBar && currentPage == 2) {
+                                    switchToPage(0)
+                                    return true
+                                }
+                            }
+                            if (currentPage == 2) {
+                                val next = if (cur == null || cur === tvStatusLine || cur === tvTopWeather) {
                                     null
                                 } else {
                                     FocusFinder.getInstance().findNextFocus(page2Scroll, cur, View.FOCUS_LEFT)
@@ -781,9 +942,8 @@ class MainActivity : Activity() {
                                     return true
                                 }
                             } else if (currentPage == 1) {
-                                val next = if (cur == null || cur === bottomDockBar || cur === tvStatusLine || cur === tvTopWeather ||
-                                    (::btnHomeWave.isInitialized && cur === btnHomeWave) ||
-                                    (::btnHomePrev.isInitialized && cur === btnHomePrev.root)
+                                val next = if (cur == null || cur === tvStatusLine || cur === tvTopWeather ||
+                                    (::btnHomeWave.isInitialized && cur === btnHomeWave)
                                 ) {
                                     null
                                 } else {
@@ -820,7 +980,6 @@ class MainActivity : Activity() {
 
         // 0. Atmospheric Dynamic Wallpaper Backdrop + Obsidian Gradient Scrim
         val bgLayerHost = FrameLayout(this).apply {
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -855,6 +1014,35 @@ class MainActivity : Activity() {
         }
         bgLayerHost.addView(ivBg)
         bgLayerHost.addView(scrimView)
+        // Music screen: full-screen wash of the current cover, faded in while that page is shown.
+        musicAmbientLayer = FrameLayout(this).apply {
+            alpha = 0f
+            visibility = View.INVISIBLE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        ivMusicBackdrop = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        musicAmbientLayer.addView(ivMusicBackdrop)
+        musicAmbientLayer.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xA6060A14.toInt(), 0x80060A14.toInt(), 0xEB060A14.toInt())
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        })
+        bgLayerHost.addView(musicAmbientLayer)
         rootFrame.addView(bgLayerHost)
 
         // Main vertical container: Top Bar + 3-Screen Morphing Stage
@@ -943,7 +1131,7 @@ class MainActivity : Activity() {
 
         // Right: Compact Status Pill (Optical Spatial Glass)
         tvStatusLine = TextView(this).apply {
-            text = "○ Подключение..."
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_idle, "Подключение...", 10, 5)
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 11f
             maxLines = 1
@@ -958,7 +1146,34 @@ class MainActivity : Activity() {
             )
         }
 
+        // Centre: which of the three screens is shown (order matches left/right navigation)
+        val pageTabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        val pageNames = mapOf(1 to "Музыка", 0 to "Алиса", 2 to "Станция")
+        for (pos in 0 until 3) {
+            val page = (0..2).first { HomePageOrder.position(it) == pos }
+            val tab = TextView(this).apply {
+                text = pageNames[page]
+                textSize = 11.5f
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                isFocusable = false
+                isClickable = true
+                setOnClickListener { if (currentPage != page) setPage(page, animate = true) }
+            }
+            pageTabViews[page] = tab
+            pageTabs.addView(tab)
+        }
+        updatePageTabs(currentPage)
+
         topBar.addView(topLeft)
+        topBar.addView(pageTabs)
         topBar.addView(tvStatusLine)
         shellCol.addView(topBar)
 
@@ -1093,7 +1308,7 @@ class MainActivity : Activity() {
 
         screensaverOverlay = SpatialScreensaverOverlay(this) {
             screensaverOverlay.close()
-            heroOrbView.setAnimationEnabled(heroOrbView.alpha > 0.01f)
+            heroOrbView.setAnimationEnabled(hdmiRenderAllowed && heroOrbView.alpha > 0.01f)
         }
         rootFrame.addView(screensaverOverlay.rootOverlay)
 
@@ -1429,11 +1644,23 @@ class MainActivity : Activity() {
 
         // Uncluttered Subtle Bottom Navigation Cue (non-focusable, quiet Spatial OLED aesthetic)
         tvHeroMicroHint = TextView(this).apply {
-            text = "◄ ►  экраны    ·    ▼  приложения    ·    удерж. ОК  настройка"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = SpriteIcons.makeInlineText(
+                this@MainActivity,
+                listOf(
+                    R.drawable.ic_sp_arrow_left to " ",
+                    R.drawable.ic_sp_arrow_right to "  экраны    ·    ",
+                    R.drawable.ic_sp_arrow_down to "  приложения и маркет    ·    удерж. ОК  настройка"
+                ),
+                12
+            )
+            setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 10.5f
             letterSpacing = 0.04f
-            alpha = 0.46f
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B3080F1D"))
+                cornerRadius = dp(14).toFloat()
+            }
             gravity = Gravity.CENTER
             isFocusable = false
             isClickable = true
@@ -1464,96 +1691,92 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        // The cover-art wash lives in the global background (musicAmbientLayer) so it also runs
+        // under the header instead of ending in a hard seam below it.
+        val stage = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(26), dp(4), dp(26), dp(22))
-        }
-
-        // Spatial Glass Music Hero Card
-        val musicHeroCard = FrameLayout(this).apply {
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 24f,
-                baseTint = Color.parseColor("#54090E1A"),
-                focusTint = Color.parseColor("#76131D30"),
-                normalStroke = Color.parseColor("#18FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
-                refractStrength = 1.0f
-            )
-            clipToOutline = true
-            elevation = dp(6).toFloat()
-            layoutParams = LinearLayout.LayoutParams(
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(40), dp(6), dp(40), dp(18))
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(216)
-            ).apply {
-                bottomMargin = dp(16)
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        stage.addView(col)
+
+        // ===== Now playing: cover on the left, track + transport on the right =====
+        val nowRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val coverFrame = FrameLayout(this).apply {
+            elevation = 0f
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(22).toFloat())
+                }
             }
+            layoutParams = LinearLayout.LayoutParams(dp(236), dp(236)).apply { marginEnd = dp(34) }
         }
+        ivHomeCover = ImageView(this).apply {
+            setImageResource(R.drawable.cover_placeholder)
+            scaleType = ImageView.ScaleType.FIT_XY
+            SpatialUiKit.clipRounded(this, 22)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        viewHomeCoverBorder = View(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                cornerRadius = dp(22).toFloat()
+            }
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        coverFrame.addView(ivHomeCover)
+        coverFrame.addView(viewHomeCoverBorder)
+        nowRow.addView(coverFrame)
 
-        ivMusicBackdrop = ImageView(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#172B4B"), Color.parseColor("#10162B"), Color.parseColor("#201A39"))
-            )
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        val heroScrim = View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(
-                    Color.parseColor("#DC080D18"),
-                    Color.parseColor("#BC080D18"),
-                    Color.parseColor("#A8080D18")
-                )
-            )
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        musicHeroCard.addView(ivMusicBackdrop)
-        musicHeroCard.addView(heroScrim)
-
-        val heroContent = LinearLayout(this).apply {
+        val metaCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-
-        val heroBadgeRow = LinearLayout(this).apply {
+        val badgeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         tvHomeSourceBadge = TextView(this).apply {
             text = "ЯНДЕКС МУЗЫКА"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 10f
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.08f
+            letterSpacing = 0.1f
             setPadding(dp(10), dp(3), dp(10), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1AFFFFFF"))
-                setStroke(dp(1), Color.parseColor("#22FFFFFF"))
+                setColor(Color.parseColor("#26FFFFFF"))
                 cornerRadius = dp(999).toFloat()
             }
         }
         tvHomeCodecBadge = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#38BDF8"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 10f
             typeface = Typeface.DEFAULT_BOLD
             visibility = View.GONE
             setPadding(dp(8), dp(3), dp(8), dp(3))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#2238BDF8"))
-                setStroke(dp(1), Color.parseColor("#4438BDF8"))
                 cornerRadius = dp(999).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1562,71 +1785,35 @@ class MainActivity : Activity() {
         }
         tvHomeAuthBadge = TextView(this).apply {
             text = "Проверка входа..."
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(8)
-                marginEnd = dp(8)
+                marginStart = dp(10)
             }
         }
-        heroBadgeRow.addView(tvHomeSourceBadge)
-        heroBadgeRow.addView(tvHomeCodecBadge)
-        heroBadgeRow.addView(tvHomeAuthBadge)
-        heroContent.addView(heroBadgeRow)
+        badgeRow.addView(tvHomeSourceBadge)
+        badgeRow.addView(tvHomeCodecBadge)
+        badgeRow.addView(tvHomeAuthBadge)
+        metaCol.addView(badgeRow)
 
-        val heroMidRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-        val coverFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(112), dp(112))
-        }
-        ivHomeCover = ImageView(this).apply {
-            setImageResource(R.drawable.sprite_ym_emblem)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            SpatialUiKit.clipRounded(this, 14)
-            layoutParams = FrameLayout.LayoutParams(dp(112), dp(112), Gravity.CENTER_VERTICAL)
-        }
-        viewHomeCoverBorder = View(this).apply {
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(1), Color.parseColor("#28FFFFFF"))
-                cornerRadius = dp(14).toFloat()
-            }
-            layoutParams = FrameLayout.LayoutParams(dp(112), dp(112), Gravity.CENTER_VERTICAL)
-        }
-        coverFrame.addView(ivHomeCover)
-        coverFrame.addView(viewHomeCoverBorder)
-
-        val metaCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(16)
-            }
-        }
         tvHomeTrackTitle = TextView(this).apply {
             text = "Моя волна — поток музыки"
             setTextColor(Color.WHITE)
-            textSize = 21f
+            textSize = 30f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(14), 0, 0)
         }
         tvHomeTrackArtist = TextView(this).apply {
-            text = "Скажите «${LiveOrbState.effectiveName()}, включи музыку» или жмите «Моя волна»"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12.5f
+            text = "Скажите «${LiveOrbState.effectiveName()}, включи музыку» или выберите подборку ниже"
+            setTextColor(UiTokens.TEXT_SECONDARY)
+            textSize = 14f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(3), 0, dp(10))
+            setPadding(0, dp(6), 0, dp(16))
         }
         pbHomeTrack = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
@@ -1636,77 +1823,185 @@ class MainActivity : Activity() {
         }
         tvHomeTrackTime = TextView(this).apply {
             text = "00:00 / 00:00"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 11f
-            setPadding(0, dp(4), 0, 0)
+            setShadowLayer(dp(4).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#CC000000"))
+            setPadding(0, dp(5), 0, 0)
         }
         metaCol.addView(tvHomeTrackTitle)
         metaCol.addView(tvHomeTrackArtist)
         metaCol.addView(pbHomeTrack)
         metaCol.addView(tvHomeTrackTime)
 
-        heroMidRow.addView(coverFrame)
-        heroMidRow.addView(metaCol)
-        heroContent.addView(heroMidRow)
-
         val ctrlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-        }
-        btnHomeWave = makeTextIconPill(R.drawable.ic_wave, "Моя волна", gold = true) {
-            sendMusicServiceCmd("play_my_wave")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply {
-                marginEnd = dp(10)
-            }
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
         }
         btnHomePrev = makeIconBtn(R.drawable.ic_prev, Color.WHITE) { sendMusicAction("PREV") }
         btnHomePlayPause = makeIconBtn(R.drawable.ic_play, Color.WHITE) { sendMusicAction("PLAY_PAUSE") }
         btnHomeNext = makeIconBtn(R.drawable.ic_next, Color.WHITE) { sendMusicAction("NEXT") }
         btnHomeLike = makeIconBtn(R.drawable.ic_heart_outline, null) { sendMusicAction("LIKE") }
-
-        ctrlRow.addView(btnHomeWave)
-        listOf(btnHomePrev, btnHomePlayPause, btnHomeNext, btnHomeLike).forEach {
-            it.root.layoutParams = LinearLayout.LayoutParams(dp(44), dp(36)).apply {
-                marginEnd = dp(8)
+        btnHomeShuffle = makeIconBtn(R.drawable.ic_shuffle, Color.parseColor("#CBD5E1")) { sendMusicAction("SHUFFLE") }
+        val transport = listOf(btnHomePrev to 52, btnHomePlayPause to 64, btnHomeNext to 52, btnHomeLike to 52, btnHomeShuffle to 52)
+        for ((b, size) in transport) {
+            b.root.layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginEnd = dp(12) }
+            (b.icon.layoutParams as? FrameLayout.LayoutParams)?.let {
+                it.width = dp(if (size > 60) 26 else 20)
+                it.height = it.width
             }
-            ctrlRow.addView(it.root)
+            applyFocusScale(b.root, 1.1f)
+            ctrlRow.addView(b.root)
         }
-        ctrlRow.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
+        ctrlRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
         btnHomeOpen = makeTextIconPill(R.drawable.ic_open_external, "Полный плеер", gold = false) {
-            launchYandexMusic()
+            when (latestMusicSnap.sourceType) {
+                "radio" -> launchRadio()
+                "soundcloud" -> launchYandexMusic(provider = "soundcloud")
+                "spotify" -> launchYandexMusic(provider = "spotify")
+                else -> launchYandexMusic()
+            }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
         }
+        applyFocusScale(btnHomeOpen)
         ctrlRow.addView(btnHomeOpen)
-        heroContent.addView(ctrlRow)
+        metaCol.addView(ctrlRow)
+        nowRow.addView(metaCol)
+        col.addView(nowRow)
 
-        musicHeroCard.addView(heroContent)
-        col.addView(musicHeroCard)
-
-        // Applications Grid
-        col.addView(makeSectionTitle("Приложения", R.drawable.ic_yaos_apps))
-        appsGrid = GridLayout(this).apply {
-            columnCount = 5
-            useDefaultMargins = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+        // ===== Quick start: one-press mixes =====
+        col.addView(makeSectionTitle("Быстрый старт", R.drawable.ic_wave).apply {
+            setPadding(dp(2), dp(30), 0, dp(10))
+        })
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(76))
         }
-        col.addView(appsGrid)
+        val player = { StationAudioService.instance?.musicPlayer }
+        val quick = listOf(
+            QuickMix("Моя волна", "Под вас", R.drawable.ic_wave, "#F59E0B", "#B45309") { playWave("any") },
+            QuickMix("Мне нравится", "Ваши лайки", R.drawable.ic_heart_filled, "#EC4899", "#9D174D") {
+                player()?.playLikedTracks() ?: launchYandexMusic()
+            },
+            QuickMix("Чарт", "Топ сейчас", R.drawable.ic_chart, "#22C55E", "#15803D") {
+                player()?.playChartTracks() ?: launchYandexMusic()
+            },
+            QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+        )
+        quick.forEachIndexed { idx, q ->
+            val tile = makeQuickMixTile(q)
+            tile.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                if (idx < quick.lastIndex) marginEnd = dp(10)
+            }
+            if (idx == 0) btnHomeWave = tile
+            quickRow.addView(tile)
+        }
+        col.addView(quickRow)
 
-        scroll.addView(col)
+        scroll.addView(stage)
         return scroll
+    }
+
+    private data class QuickMix(
+        val title: String,
+        val subtitle: String,
+        val iconRes: Int,
+        val fromHex: String,
+        val toHex: String,
+        val onClick: () -> Unit
+    )
+
+    private fun playWave(mood: String) {
+        val p = StationAudioService.instance?.musicPlayer
+        if (p != null) {
+            p.playMyWave(mood, "", openUiOnAuthNeeded = true)
+        } else {
+            sendMusicServiceCmd("play_my_wave")
+        }
+    }
+
+    /** Coloured gradient tile for one-press mixes on the Music screen. */
+    private fun makeQuickMixTile(q: QuickMix): LinearLayout {
+        val normal = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor(q.fromHex), Color.parseColor(q.toHex))
+        ).apply { cornerRadius = dp(18).toFloat() }
+        val focused = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor(q.fromHex), Color.parseColor(q.toHex))
+        ).apply {
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(2), Color.WHITE)
+        }
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(10), dp(8))
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), focused)
+                addState(intArrayOf(), normal)
+            }
+            alpha = 0.92f
+            elevation = dp(4).toFloat()
+            isFocusable = true
+            isClickable = true
+            SpatialUiKit.disableSystemHighlight(this)
+            setOnClickListener { q.onClick() }
+        }
+        tile.addView(ImageView(this).apply {
+            val d = getDrawable(q.iconRes)?.mutate()
+            d?.setTint(Color.WHITE)
+            setImageDrawable(d)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
+        })
+        tile.addView(TextView(this).apply {
+            text = q.title
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(6), 0, 0)
+        })
+        tile.addView(TextView(this).apply {
+            text = q.subtitle
+            setTextColor(Color.parseColor("#E6FFFFFF"))
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        val prevFocus = tile.onFocusChangeListener
+        tile.setOnFocusChangeListener { v, has ->
+            prevFocus?.onFocusChange(v, has)
+            v.alpha = if (has) 1f else 0.92f
+        }
+        applyFocusScale(tile, 1.08f)
+        return tile
     }
 
     // -----------------------------------------------------------------------------------------
     // SCREEN 2: BORK × Duo Max Hardware Showcase + QR + Hardware Tiles + Android TV Settings
     // -----------------------------------------------------------------------------------------
     private fun buildScreen2StationSettings(): ScrollView {
-        val scroll = ScrollView(this).apply {
+        val scroll = object : ScrollView(this) {
+            override fun computeScrollDeltaToGetChildRectOnScreen(rect: android.graphics.Rect): Int {
+                val heroBottom = if (::stationCardTop.isInitialized) stationCardTop.bottom else dp(184)
+                val firstRowFitsFromTop = rect.bottom + dp(8) <= height
+                if (rect.top <= heroBottom + dp(68) && (rect.top <= heroBottom || firstRowFitsFromTop)) {
+                    return -scrollY
+                }
+                return super.computeScrollDeltaToGetChildRectOnScreen(rect)
+            }
+        }.apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             clipToPadding = false
@@ -1717,378 +2012,688 @@ class MainActivity : Activity() {
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(26), dp(4), dp(26), dp(22))
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(26), dp(4), dp(26), dp(48))
         }
 
-        val topSplit = LinearLayout(this).apply {
+        stationCardTop = buildStationCard()
+        col.addView(stationCardTop)
+
+        // Below the card: applications on the left, plugins on the right
+        val split = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            weightSum = 1.0f
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(264)
-            ).apply {
-                bottomMargin = dp(16)
-            }
-        }
-
-        // Large station artwork is behind the card's controls, not a foreground widget.
-        val stationCardFrame = FrameLayout(this).apply {
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 22f,
-                baseTint = Color.parseColor("#54090E1A"),
-                focusTint = Color.parseColor("#76131D30"),
-                normalStroke = Color.parseColor("#18FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
-                refractStrength = 1.0f
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            elevation = dp(6).toFloat()
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.44f).apply {
-                marginEnd = dp(14)
-            }
         }
-
-        stationCardFrame.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, dp(22).toFloat())
-            }
-        }
-        stationCardFrame.clipToOutline = true
-        stationCardFrame.addView(ImageView(this).apply {
-            setImageBitmap(BitmapFactory.decodeResource(resources, R.drawable.sprite_station_hero,
-                BitmapFactory.Options().apply { inSampleSize = 2 }))
-            scaleType = ImageView.ScaleType.FIT_END
-            alpha = 0.55f
-        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        stationCardFrame.addView(View(this).apply {
-            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xd9142141.toInt(), 0x77142141, 0x44142141))
-        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val stationCard = LinearLayout(this).apply {
+        val appsCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, STATION_APPS_WEIGHT).apply {
+                marginEnd = dp(UiTokens.GAP)
+            }
         }
-        stationCardFrame.addView(stationCard, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-        val clockStationRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        appsCol.addView(makeSectionTitle("Приложения", R.drawable.ic_yaos_apps).apply {
+            setPadding(dp(2), dp(18), 0, dp(6))
+        })
+        appsGrid = GridLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            columnCount = STATION_GRID_COLUMNS
+            useDefaultMargins = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val clockQrCol = LinearLayout(this).apply {
+        appsCol.addView(appsGrid)
+        split.addView(appsCol)
+
+        val pluginsCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f - STATION_APPS_WEIGHT)
         }
-        tvClock = TextView(this).apply {
-            text = "--:--"
-            setTextColor(Color.WHITE)
-            textSize = 42f
-            maxLines = 1
-            includeFontPadding = false
-            typeface = Typeface.create("sans-serif-light", Typeface.BOLD)
-            letterSpacing = 0.02f
-        }
-        tvDate = TextView(this).apply {
-            text = "..."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 12f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(2), 0, dp(10))
-        }
-
-        val qrRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val qrFrame = LinearLayout(this).apply {
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            alpha = 0.94f
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F1F5F9"))
-                cornerRadius = dp(10).toFloat()
-            }
-        }
-        ivQr = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        qrFrame.addView(ivQr)
-        val qrTxtCol = LinearLayout(this).apply {
+        pluginsCol.addView(makeSectionTitle("Плагины", R.drawable.ic_sp_bolt).apply {
+            setPadding(dp(2), dp(12), 0, dp(4))
+        })
+        pluginsList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            clipChildren = false
+            clipToPadding = false
         }
-        val tvQrLbl = TextView(this).apply {
-            text = "Веб-пульт"
-            setTextColor(Color.parseColor("#F1F5F9"))
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        tvIpLine = TextView(this).apply {
-            text = "127.0.0.1:8080"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 10.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val tvQrSub = TextView(this).apply {
-            text = "Откройте на телефоне"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10f
-        }
-        qrTxtCol.addView(tvQrLbl)
-        qrTxtCol.addView(tvIpLine)
-        qrTxtCol.addView(tvQrSub)
-        qrRow.addView(qrFrame)
-        qrRow.addView(qrTxtCol)
+        pluginsCol.addView(pluginsList)
+        split.addView(pluginsCol)
+        col.addView(split)
+        renderPluginsList(emptyList(), loading = true)
+        refreshPluginsAsync()
 
-        clockQrCol.addView(tvClock)
-        clockQrCol.addView(tvDate)
-        clockQrCol.addView(qrRow)
-
-        clockStationRow.addView(clockQrCol)
-        stationCard.addView(clockStationRow)
-
-        val divider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#1AFFFFFF"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(8)
-            }
-        }
-        tvStationTelemetry = TextView(this).apply {
-            text = "Ожидание системы..."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 11f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
-        }
-        val btnWizard = TextView(this).apply {
-            text = "Мастер"
-            setTextColor(Color.parseColor("#090D16"))
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(11), dp(4), dp(11), dp(4))
-            setBackgroundResource(R.drawable.bg_pill_gold)
-            isFocusable = true
-            isClickable = true
-
-            setOnClickListener { openSetupWizard(manual = true) }
-        }
-        val telemetryRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        btnOtaUpdate = TextView(this).apply {
-            text = "OTA"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setBackgroundResource(R.drawable.bg_pill)
-            isFocusable = true
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(6)
-            }
-
-            setOnClickListener { openOtaDialog() }
-        }
-        telemetryRow.addView(tvStationTelemetry)
-        telemetryRow.addView(btnOtaUpdate)
-        telemetryRow.addView(btnWizard)
-        stationCard.addView(divider)
-        stationCard.addView(telemetryRow)
-        topSplit.addView(stationCardFrame)
-
-        // Right Card: 6 Consumer Quick Controls (3 rows x 2 columns)
-        val hwPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(14))
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 22f,
-                baseTint = Color.parseColor("#54090E1A"),
-                focusTint = Color.parseColor("#76131D30"),
-                normalStroke = Color.parseColor("#18FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
-                refractStrength = 1.0f
-            )
-            elevation = dp(6).toFloat()
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.56f)
-        }
-        hwPanel.addView(makeSectionTitle("Быстрое управление", R.drawable.ic_hw_chip))
-
-        tileRing = makeHwTile(R.drawable.ic_hw_ring, "Кольцо: Спектр") { cycleRingMode() }
-        tileMute = makeHwTile(R.drawable.ic_hw_mic_on, "Мик: Вкл") { toggleMute() }
-        tileRoute = makeHwTile(R.drawable.ic_hw_speaker, "Выход: Авто") { cycleOutputRoute() }
-        tileEq = makeHwTile(R.drawable.ic_hw_eq, "EQ: Баланс") { cycleEqPreset() }
-        tileVis = makeHwTile(R.drawable.ic_wave, "Экран: ${visualizerLabel(LiveOrbState.visualizerStyle)}") { cycleVisualizerStyle() }
-        tileCec = makeHwTile(R.drawable.ic_hw_tv, "ТВ: Вкл/Выкл") { toggleCec() }
-
-        val hwGrid = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-        val hwTiles = listOf(tileRing, tileMute, tileRoute, tileEq, tileVis, tileCec)
-        for (r in 0 until 3) {
-            val rowLayout = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                ).apply {
-                    if (r < 2) bottomMargin = dp(8)
-                }
-            }
-            for (c in 0 until 2) {
-                val tile = hwTiles[r * 2 + c]
-                tile.root.layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    1f
-                ).apply {
-                    if (c == 0) marginEnd = dp(8)
-                }
-                rowLayout.addView(tile.root)
-            }
-            hwGrid.addView(rowLayout)
-        }
-        hwPanel.addView(hwGrid)
-        topSplit.addView(hwPanel)
-        col.addView(topSplit)
-
-        // Quick Services Strip (Persona, Timers & Alarms, BLE Remote)
-        val serviceRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(36)
-            ).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(2)
-            }
-        }
-        fun makeServiceChip(initialText: String, accentHex: String, onClick: () -> Unit): Pair<LinearLayout, TextView> {
-            val tv = TextView(this).apply {
-                text = initialText
-                setTextColor(Color.parseColor(accentHex))
-                textSize = 11.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val box = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(4), dp(12), dp(4))
-                isFocusable = true
-                isClickable = true
-                LiquidGlassKit.applyGlass(
-                    this,
-                    radiusDp = 999f,
-                    baseTint = Color.parseColor("#5C0B1324"),
-                    focusTint = Color.parseColor("#99192948"),
-                    normalStroke = Color.parseColor("#24FFFFFF"),
-                    focusStroke = Color.parseColor("#8C7DB8D6")
-                )
-
-                setOnClickListener { onClick() }
-                addView(tv)
-            }
-            return box to tv
-        }
-        val (pBox, pTv) = makeServiceChip("🎙 Имя: ${LiveOrbState.effectiveName()}", "#7DD3FC") {
-            showAssistantPersonaModal()
-        }
-        btnServicePersona = pBox
-        tvServicePersona = pTv
-        pBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(pBox)
-
-        val (tmBox, tmTv) = makeServiceChip("⏱ Таймеры и будильники", "#E2E8F0") {
-            showTimersModal()
-        }
-        btnServiceTimers = tmBox
-        tvServiceTimers = tmTv
-        tmBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(tmBox)
-
-        val (remBox, _) = makeServiceChip("🎮 Пульт BLE", "#CBD5E1") {
-            startActivity(Intent(this, RemoteSetupActivity::class.java))
-        }
-        remBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(remBox)
-
-        val (blindBox, _) = makeServiceChip("🎛 Жесты и ИИ", "#93C5FD") {
-            showBlindControlsModal()
-        }
-        blindBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.9f)
-        serviceRow.addView(blindBox)
-        col.addView(serviceRow)
-
-        // System Settings Dock (5 unified monochrome spatial categories)
-        col.addView(makeSectionTitle("Настройки Android TV", R.drawable.ic_settings))
-        val sysRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(74)
-            )
-        }
-        val sysItems = listOf(
-            SysItem(R.drawable.ic_hw_wifi, false, "Wi-Fi и сеть") {
-                openSettingsIntent(Settings.ACTION_WIFI_SETTINGS, "com.android.tv.settings")
-            },
-            SysItem(R.drawable.ic_hw_bluetooth, false, "Bluetooth") {
-                openTvAccessories()
-            },
-            SysItem(R.drawable.ic_hw_wifi, false, "Чип Wi-Fi/BT") {
-                miscRepairHelper.showManual()
-            },
-            SysItem(R.drawable.ic_hw_eq, false, "Звук и аудио") {
-                openTvSoundSettings()
-            },
-            SysItem(R.drawable.ic_settings, false, "Дата и время") {
-                openSettingsIntent(Settings.ACTION_DATE_SETTINGS, "com.android.tv.settings")
-            },
-            SysItem(R.drawable.ic_hw_apps, false, "Приложения") {
-                openSettingsIntent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS, "com.android.tv.settings")
-            },
-            SysItem(R.drawable.ic_settings, false, "Настройки TV") {
-                launchPackageName("com.android.tv.settings")
-            }
-        )
-        sysItems.forEachIndexed { idx, item ->
-            val card = makeSysTile(item.iconRes, item.isSprite, item.label, item.onClick)
-            card.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                if (idx < sysItems.lastIndex) marginEnd = dp(6)
-            }
-            sysRow.addView(card)
-        }
-        col.addView(sysRow)
+        // Settings live in their own window; build the controls once so live state keeps updating.
+        openStationSettingsPanel = buildOpenStationSettingsPanel()
 
         scroll.addView(col)
         return scroll
+    }
+
+    /** Station identity card: device render, live status, web-remote QR and the main actions. */
+    private fun buildStationCard(): FrameLayout {
+        val card = FrameLayout(this).apply {
+            LiquidGlassKit.applyGlass(
+                this,
+                radiusDp = UiTokens.CARD_RADIUS,
+                baseTint = UiTokens.CARD_TINT,
+                focusTint = UiTokens.CARD_FOCUS_TINT,
+                normalStroke = UiTokens.CARD_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 1.0f
+            )
+            elevation = dp(6).toFloat()
+            clipChildren = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(184))
+        }
+        card.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, dp(UiTokens.CARD_RADIUS.toInt()).toFloat())
+            }
+        }
+        // Soft brand glow on the left, behind the device render
+        card.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0x553B5BDB, 0x223B5BDB, 0x00000000)
+            ).apply { cornerRadius = dp(UiTokens.CARD_RADIUS.toInt()).toFloat() }
+        }, FrameLayout.LayoutParams(dp(360), ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            setPadding(dp(14), dp(10), dp(20), dp(10))
+        }
+        card.addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val deviceIv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(136), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                marginEnd = dp(14)
+            }
+        }
+        row.addView(deviceIv)
+        thread(isDaemon = true) {
+            val bmp = try {
+                BitmapFactory.decodeResource(
+                    resources,
+                    R.drawable.sprite_station_hero,
+                    BitmapFactory.Options().apply { inSampleSize = 2 }
+                )
+            } catch (_: Throwable) { null }
+            if (bmp != null) {
+                handler.post {
+                    if (isFinishing || isDestroyed) {
+                        bmp.recycle()
+                        return@post
+                    }
+                    stationHeroBitmap?.recycle()
+                    stationHeroBitmap = bmp
+                    deviceIv.setImageBitmap(bmp)
+                }
+            }
+        }
+
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        // Kept detached: the clock ticker still writes to them, the header shows time and date.
+        tvClock = TextView(this)
+        tvDate = TextView(this)
+
+        info.addView(TextView(this).apply {
+            text = "Яндекс Станция Макс"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 21f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        tvStationTelemetry = TextView(this).apply {
+            text = "Ожидание системы..."
+            setTextColor(UiTokens.TEXT_SECONDARY)
+            textSize = 12f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(5), 0, 0)
+        }
+        info.addView(tvStationTelemetry)
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(18) }
+        }
+        btnStationSettings = makeTextIconPill(R.drawable.ic_settings, "Настройки OpenStation", gold = true) {
+            showOpenStationSettings()
+        }.apply {
+            id = View.generateViewId()
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
+                marginEnd = dp(10)
+            }
+        }
+        applyFocusScale(btnStationSettings)
+        actions.addView(btnStationSettings)
+        btnOtaUpdate = TextView(this).apply {
+            id = View.generateViewId()
+            text = "OTA"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(14), 0, dp(14), 0)
+            setBackgroundResource(R.drawable.bg_pill)
+            isFocusable = true
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38))
+            setOnClickListener { openOtaDialog() }
+        }
+        applyFocusScale(btnOtaUpdate)
+        actions.addView(btnOtaUpdate)
+        info.addView(actions)
+        row.addView(info)
+
+        // Web remote: big scannable QR with the address under it (clickable for a zoomed QR dialog)
+        val qrCol = LinearLayout(this).apply {
+            id = View.generateViewId()
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            LiquidGlassKit.applyGlass(
+                this,
+                radiusDp = 16f,
+                baseTint = Color.argb(0, 12, 20, 36),
+                focusTint = Color.argb(120, 22, 42, 74),
+                normalStroke = Color.argb(0, 255, 255, 255),
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.7f
+            )
+            isFocusable = true
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { showWebRemoteQrModal() }
+        }
+        qrColCard = qrCol
+        applyFocusScale(qrCol)
+        val qrFrame = FrameLayout(this).apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = dp(14).toFloat()
+            }
+        }
+        ivQr = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(92), dp(92))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        qrFrame.addView(ivQr)
+        qrCol.addView(qrFrame)
+        qrCol.addView(TextView(this).apply {
+            text = "Веб-пульт"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, dp(5), 0, 0)
+        })
+        tvIpLine = TextView(this).apply {
+            text = "127.0.0.1:8080"
+            setTextColor(UiTokens.ACCENT)
+            textSize = 10.5f
+            gravity = Gravity.CENTER
+            maxLines = 1
+        }
+        qrCol.addView(tvIpLine)
+        row.addView(qrCol)
+
+        btnStationSettings.nextFocusUpId = btnStationSettings.id
+        btnStationSettings.nextFocusRightId = btnOtaUpdate.id
+        btnOtaUpdate.nextFocusUpId = btnOtaUpdate.id
+        btnOtaUpdate.nextFocusLeftId = btnStationSettings.id
+        btnOtaUpdate.nextFocusRightId = qrCol.id
+        qrCol.nextFocusUpId = qrCol.id
+        qrCol.nextFocusLeftId = btnOtaUpdate.id
+
+        for (heroBtn in arrayOf<View>(btnStationSettings, btnOtaUpdate, qrCol)) {
+            val prevFocusListener = heroBtn.onFocusChangeListener
+            heroBtn.onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
+                prevFocusListener?.onFocusChange(v, hasFocus)
+                if (hasFocus && ::page2Scroll.isInitialized) {
+                    page2Scroll.post { page2Scroll.smoothScrollTo(0, 0) }
+                }
+            }
+        }
+        return card
+    }
+
+    private fun showWebRemoteQrModal() {
+        val ip = cachedLocalIp ?: detectLocalIp(force = true)
+        val url = SetupAddress.webUrl(ip)
+        val panel = makeModalGlassPanel(440).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        panel.addView(TextView(this).apply {
+            text = "Веб-пульт OpenStation"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        panel.addView(TextView(this).apply {
+            text = if (url != null) "Отсканируйте QR-код камерой телефона" else "Подключите станцию к Wi-Fi или Ethernet"
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(16))
+        })
+        if (url != null) {
+            val bigFrame = FrameLayout(this).apply {
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F8FAFC"))
+                    cornerRadius = dp(18).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(14)
+                }
+            }
+            bigFrame.addView(ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(230), dp(230))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(QrGenerator.generateBitmap(url, 360))
+            })
+            panel.addView(bigFrame)
+            panel.addView(TextView(this).apply {
+                text = url
+                setTextColor(UiTokens.ACCENT)
+                textSize = 15.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            })
+            panel.addView(TextView(this).apply {
+                text = "или http://station-max.local:8080"
+                setTextColor(UiTokens.TEXT_SECONDARY)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(3), 0, dp(16))
+            })
+        }
+        val btnClose = makeTextIconPill(0, "Закрыть", gold = true) {
+            closeHomeCustomizationMenu()
+        }.apply {
+            setPadding(dp(22), dp(8), dp(22), dp(8))
+        }
+        applyFocusScale(btnClose)
+        panel.addView(btnClose)
+        presentOverlayModal(panel, btnClose)
+    }
+
+    /**
+     * "Настройки OpenStation": every station setting in one window; Android's own settings are a
+     * single entry at the end.
+     */
+    private fun buildOpenStationSettingsPanel(): LinearLayout {
+        val panel = makeModalGlassPanel(860)
+        panel.addView(TextView(this).apply {
+            text = "Настройки OpenStation"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+        panel.addView(TextView(this).apply {
+            text = "То же самое доступно в веб-пульте на телефоне"
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 11.5f
+            setPadding(0, dp(2), 0, dp(4))
+        })
+
+        fun section(label: String, iconRes: Int) = makeSectionTitle(label, iconRes).apply {
+            setPadding(dp(2), dp(14), 0, dp(8))
+        }
+        // One tile style for the whole window: icon badge, fixed title, live value underneath.
+        fun rowOf(views: List<View>): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(SETTINGS_TILE_HEIGHT))
+            views.forEachIndexed { idx, v ->
+                v.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (idx < views.lastIndex) marginEnd = dp(8)
+                }
+                addView(v)
+            }
+        }
+
+        panel.addView(section("Звук и свет", R.drawable.ic_hw_speaker))
+        tileRoute = makeSettingTile(R.drawable.ic_hw_speaker, "Выход звука", "Авто") { cycleOutputRoute() }
+        tileEq = makeSettingTile(R.drawable.ic_hw_eq, "Эквалайзер", "Баланс") { cycleEqPreset() }
+        tileMute = makeSettingTile(R.drawable.ic_hw_mic_on, "Микрофон", "Включён") { toggleMute() }
+        tileRing = makeSettingTile(R.drawable.ic_hw_ring, "Кольцо", "Спектр") { cycleRingMode() }
+        tileVis = makeSettingTile(R.drawable.ic_wave, "Экранчик", visualizerLabel(LiveOrbState.visualizerStyle)) {
+            cycleVisualizerStyle()
+        }
+        panel.addView(rowOf(listOf(tileRoute.root, tileEq.root, tileMute.root, tileRing.root, tileVis.root)))
+
+        panel.addView(section("Алиса и управление", R.drawable.ic_sp_sparkle))
+        val persona = makeSettingTile(R.drawable.ic_sp_sparkle, "Ассистент", LiveOrbState.effectiveName()) {
+            showAssistantPersonaModal()
+        }
+        btnServicePersona = persona.root
+        tvServicePersona = persona.label
+        val timers = makeSettingTile(R.drawable.ic_sp_timer, "Таймеры", "Нет активных") { showTimersModal() }
+        btnServiceTimers = timers.root
+        tvServiceTimers = timers.label
+        val gestures = makeSettingTile(R.drawable.ic_sp_dpad, "Жесты и кнопки", "Без экрана") { showBlindControlsModal() }
+        val remote = makeSettingTile(R.drawable.ic_sp_gamepad, "Пульт", "BLE-подключение") {
+            closeHomeCustomizationMenu(immediate = true)
+            startActivity(Intent(this, RemoteSetupActivity::class.java))
+        }
+        val keyboard = makeSettingTile(R.drawable.ic_hw_keyboard, "Клавиатура", "Ввод текста") { showKeyboardModal() }
+        panel.addView(rowOf(listOf(persona.root, timers.root, gestures.root, remote.root, keyboard.root)))
+
+        panel.addView(section("Система", R.drawable.ic_settings))
+        tileCec = makeSettingTile(R.drawable.ic_hw_tv, "Телевизор", "Вкл/выкл по HDMI") { toggleCec() }
+        val updates = makeSettingTile(R.drawable.ic_sp_download, "Обновления", "Версия ${BuildConfig.VERSION_NAME}") {
+            closeHomeCustomizationMenu(immediate = true)
+            openOtaDialog()
+        }
+        val wizard = makeSettingTile(R.drawable.ic_sp_sparkle, "Мастер", "Первая настройка") {
+            closeHomeCustomizationMenu(immediate = true)
+            openSetupWizard(manual = true)
+        }
+        val diag = makeSettingTile(R.drawable.ic_hw_chip, "Диагностика", "Wi-Fi и Bluetooth") {
+            closeHomeCustomizationMenu(immediate = true)
+            miscRepairHelper.showManual()
+        }
+        val androidSettings = makeSettingTile(R.drawable.ic_settings, "Android", "Настройки ТВ") {
+            closeHomeCustomizationMenu(immediate = true)
+            launchPackageName("com.android.tv.settings")
+        }
+        panel.addView(rowOf(listOf(tileCec.root, updates.root, wizard.root, diag.root, androidSettings.root)))
+        return panel
+    }
+
+    private fun showOpenStationSettings() {
+        val panel = openStationSettingsPanel ?: return
+        (panel.parent as? ViewGroup)?.removeView(panel)
+        presentOverlayModal(panel, tileRoute.root)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // PLUGINS PANEL (Station screen, right column) — talks to openstationd /api/plugins
+    // -----------------------------------------------------------------------------------------
+    private data class PluginItem(
+        val id: String,
+        val name: String,
+        val category: String,
+        val description: String,
+        val enabled: Boolean,
+        val lastError: String,
+        val actions: List<Pair<String, String>>
+    )
+
+    private fun refreshPluginsAsync() {
+        thread(name = "PluginsFetch", isDaemon = true) {
+            val items = try {
+                val conn = (URL("http://127.0.0.1:8080/api/plugins").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 1500
+                    readTimeout = 4000
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.disconnect()
+                val arr = JSONObject(body).optJSONArray("plugins") ?: JSONArray()
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val acts = o.optJSONArray("actions") ?: JSONArray()
+                    PluginItem(
+                        id = o.optString("id"),
+                        name = o.optString("name", o.optString("id")),
+                        category = o.optString("category"),
+                        description = o.optString("description"),
+                        enabled = o.optBoolean("enabled", false),
+                        lastError = o.optString("lastError"),
+                        actions = (0 until acts.length()).mapNotNull { j ->
+                            val a = acts.optJSONObject(j) ?: return@mapNotNull null
+                            a.optString("id") to a.optString("label", a.optString("id"))
+                        }
+                    )
+                }.filter { it.id.isNotBlank() }
+            } catch (_: Throwable) {
+                null
+            }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (items == null) renderPluginsList(emptyList(), loading = false, offline = true)
+                else renderPluginsList(items, loading = false)
+            }
+        }
+    }
+
+    private fun renderPluginsList(items: List<PluginItem>, loading: Boolean, offline: Boolean = false) {
+        val list = pluginsList ?: return
+        pluginItemsById.clear()
+        items.forEach { pluginItemsById[it.id] = it }
+        val focusedId = (currentFocus?.tag as? String)?.removePrefix("plugin:")
+        list.removeAllViews()
+        if (items.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = when {
+                    loading -> "Загрузка плагинов..."
+                    offline -> "Служба openstationd недоступна"
+                    else -> "Плагины не установлены.\nКаталог — в веб-пульте, раздел «Плагины»."
+                }
+                setTextColor(UiTokens.TEXT_MUTED)
+                textSize = 11.5f
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                LiquidGlassKit.applyGlass(
+                    this,
+                    radiusDp = UiTokens.TILE_RADIUS,
+                    baseTint = UiTokens.TILE_TINT,
+                    normalStroke = UiTokens.TILE_STROKE,
+                    refractStrength = 0.85f
+                )
+            })
+            return
+        }
+        for ((idx, p) in items.withIndex()) {
+            val row = makePluginRow(p)
+            row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply {
+                bottomMargin = dp(6)
+            }
+            if (idx == 0) {
+                row.nextFocusUpId = when {
+                    ::qrColCard.isInitialized -> qrColCard.id
+                    ::btnOtaUpdate.isInitialized -> btnOtaUpdate.id
+                    else -> View.NO_ID
+                }
+            }
+            list.addView(row)
+            if (p.id == focusedId) row.requestFocus()
+        }
+        val enabled = items.count { it.enabled }
+        list.addView(TextView(this).apply {
+            text = "Включено $enabled из ${items.size}\n" +
+                "OK — вкл/выкл · удерживайте OK — действия\n" +
+                "Каталог плагинов — веб-пульт, раздел «Плагины»"
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 10.5f
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(4), dp(2), 0, dp(12))
+        })
+    }
+
+    private fun makePluginRow(p: PluginItem): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            tag = "plugin:${p.id}"
+            LiquidGlassKit.applyGlass(
+                this,
+                radiusDp = UiTokens.TILE_RADIUS,
+                baseTint = UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.85f
+            )
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { togglePlugin(p) }
+        }
+        applyFocusScale(row)
+        // Same icon badge as the settings tiles; lit up while the plugin runs.
+        row.addView(FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(if (p.enabled) Color.parseColor("#3334D399") else Color.parseColor("#1F7DD3FC"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(10) }
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_sp_bolt)
+                setColorFilter(if (p.enabled) Color.parseColor("#34D399") else UiTokens.ACCENT, PorterDuff.Mode.SRC_IN)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+            })
+        })
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = p.name
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 12.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        textCol.addView(TextView(this).apply {
+            text = when {
+                p.lastError.isNotBlank() -> "Ошибка: ${p.lastError}"
+                p.category.isNotBlank() -> p.category
+                else -> "Плагин"
+            }
+            setTextColor(if (p.lastError.isNotBlank()) Color.parseColor("#FCA5A5") else UiTokens.TEXT_MUTED)
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        })
+        row.addView(textCol)
+        row.addView(TextView(this).apply {
+            text = if (p.enabled) "Вкл" else "Выкл"
+            setTextColor(if (p.enabled) Color.parseColor("#0B0F17") else UiTokens.TEXT_SECONDARY)
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = GradientDrawable().apply {
+                setColor(if (p.enabled) Color.parseColor("#34D399") else Color.parseColor("#1FFFFFFF"))
+                cornerRadius = dp(999).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        })
+        return row
+    }
+
+    private fun postPluginApi(path: String, body: JSONObject): JSONObject? {
+        return try {
+            val conn = (URL("http://127.0.0.1:8080$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 1500
+                readTimeout = 30000
+                setRequestProperty("Content-Type", "application/json")
+            }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+            JSONObject(text)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun togglePlugin(p: PluginItem) {
+        thread(name = "PluginToggle", isDaemon = true) {
+            val res = postPluginApi("/api/plugins/toggle", JSONObject().put("id", p.id).put("enabled", !p.enabled))
+            handler.post {
+                if (res == null || !res.optBoolean("ok", false)) {
+                    Toast.makeText(this, "Не удалось переключить «${p.name}»: ${res?.optString("error") ?: "нет связи"}", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "«${p.name}» ${if (!p.enabled) "включён" else "выключен"}", Toast.LENGTH_SHORT).show()
+                }
+                refreshPluginsAsync()
+            }
+        }
+    }
+
+    private fun showPluginDetails(p: PluginItem) {
+        val panel = makeModalGlassPanel(640)
+        panel.addView(TextView(this).apply {
+            text = p.name
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 19f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+        if (p.description.isNotBlank()) {
+            panel.addView(TextView(this).apply {
+                text = p.description
+                setTextColor(UiTokens.TEXT_MUTED)
+                textSize = 11.5f
+                setPadding(0, dp(4), 0, dp(10))
+            })
+        }
+        var first: View? = null
+        val toggle = makeModalChoicePill(if (p.enabled) "Выключить плагин" else "Включить плагин", !p.enabled) {
+            closeHomeCustomizationMenu()
+            togglePlugin(p)
+        }
+        panel.addView(toggle)
+        first = toggle
+        if (p.actions.isNotEmpty()) {
+            panel.addView(makeModalSubHeading("Действия"))
+            for ((aid, label) in p.actions) {
+                panel.addView(makeModalChoicePill(label, false) {
+                    closeHomeCustomizationMenu()
+                    thread(name = "PluginAction", isDaemon = true) {
+                        val res = postPluginApi("/api/plugins/action", JSONObject().put("id", p.id).put("actionId", aid))
+                        handler.post {
+                            val ok = res?.optBoolean("ok", false) == true
+                            val msg = res?.optString("message").takeUnless { it.isNullOrBlank() }
+                                ?: res?.optString("error").takeUnless { it.isNullOrBlank() }
+                                ?: if (ok) "Готово" else "Нет связи с openstationd"
+                            Toast.makeText(this, "$label: $msg", Toast.LENGTH_LONG).show()
+                            refreshPluginsAsync()
+                        }
+                    }
+                })
+            }
+        }
+        presentOverlayModal(panel, first)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2205,10 +2810,26 @@ class MainActivity : Activity() {
         setPage(targetPage, animate = true)
     }
 
+    private fun updatePageTabs(active: Int) {
+        for ((page, tv) in pageTabViews) {
+            val on = page == active
+            tv.setTextColor(if (on) UiTokens.TEXT_PRIMARY else UiTokens.TEXT_MUTED)
+            tv.typeface = if (on) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
+            tv.background = if (on) {
+                GradientDrawable().apply {
+                    setColor(Color.parseColor("#26FFFFFF"))
+                    setStroke(dp(1), Color.parseColor("#22FFFFFF"))
+                    cornerRadius = dp(999).toFloat()
+                }
+            } else null
+        }
+    }
+
     private fun setPage(targetIdx: Int, animate: Boolean) {
         val clamped = targetIdx.coerceIn(0, 2)
         val prevPage = currentPage
         currentPage = clamped
+        updatePageTabs(clamped)
 
         // Drop the old end-listener first: cancel() would fire it and snap to the new page mid-slide
         pageAnimator?.removeAllListeners()
@@ -2217,6 +2838,8 @@ class MainActivity : Activity() {
         if (clamped == 1) {
             renderMusicSnapshot(latestMusicSnap, forceViews = true)
         } else if (clamped == 2) {
+            if (::page2Scroll.isInitialized) page2Scroll.scrollTo(0, 0)
+            refreshPluginsAsync()
             updateClock(force = true)
             updateNetworkHeader(cachedLocalIp, force = true)
             syncPills(forceViews = true)
@@ -2279,8 +2902,14 @@ class MainActivity : Activity() {
         if (appsDrawerOpen || homeCustomOpen || appContextOpen || appInfoOpen) return
         when (idx) {
             0 -> if (::btnHeroOrbClick.isInitialized) btnHeroOrbClick.requestFocus()
-            1 -> if (::btnHomeWave.isInitialized) btnHomeWave.requestFocus()
-            2 -> if (::tileRing.isInitialized) tileRing.root.requestFocus()
+            1 -> if (::btnHomePlayPause.isInitialized) btnHomePlayPause.root.requestFocus()
+            2 -> {
+                val firstApp = if (::appsGrid.isInitialized && appsGrid.childCount > 0) appsGrid.getChildAt(0) else null
+                when {
+                    firstApp != null -> firstApp.requestFocus()
+                    ::btnStationSettings.isInitialized -> btnStationSettings.requestFocus()
+                }
+            }
         }
     }
 
@@ -2305,6 +2934,11 @@ class MainActivity : Activity() {
         page2Scroll.translationX = (2f - pagePos) * w
 
         page0View.alpha = (1f - abs(pagePos - 1f) * 1.15f).coerceIn(0f, 1f)
+        if (::musicAmbientLayer.isInitialized) {
+            val ambient = (1f - pagePos).coerceIn(0f, 1f)
+            musicAmbientLayer.alpha = ambient
+            musicAmbientLayer.visibility = if (ambient > 0.005f) View.VISIBLE else View.INVISIBLE
+        }
         page1Scroll.alpha = (1f - abs(pagePos) * 0.45f).coerceIn(0f, 1f)
         page2Scroll.alpha = (1f - abs(pagePos - 2f) * 0.45f).coerceIn(0f, 1f)
 
@@ -2337,7 +2971,7 @@ class MainActivity : Activity() {
         heroOrbView.compactGlowBoost = dockT
         heroOrbView.alpha = if (dockActive) 1f else (1f - dockT * 1.65f).coerceIn(0f, 1f)
         heroOrbView.setAnimationEnabled(
-            heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
+            hdmiRenderAllowed && heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
         )
         heroOrbView.pivotX = heroSize * 0.5f
         heroOrbView.pivotY = heroSize * 0.5f
@@ -2494,60 +3128,108 @@ class MainActivity : Activity() {
         setPadding(dp(2), 0, 0, dp(8))
         val iv = ImageView(this@MainActivity).apply {
             val d = getDrawable(iconRes)?.mutate()
-            d?.setTint(Color.parseColor("#94A3B8"))
+            d?.setTint(UiTokens.TEXT_SECTION)
             setImageDrawable(d)
             scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-                marginEnd = dp(7)
+                marginEnd = dp(8)
             }
         }
         val tv = TextView(this@MainActivity).apply {
             text = label.uppercase(Locale.getDefault())
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.5f
-            letterSpacing = 0.09f
+            setTextColor(UiTokens.TEXT_SECTION)
+            textSize = 11f
+            letterSpacing = 0.1f
             typeface = Typeface.DEFAULT_BOLD
         }
         addView(iv)
         addView(tv)
     }
 
-    private fun makeHwTile(iconRes: Int, initialText: String, onClick: () -> Unit): HwTileViews {
+    /** Settings tile: icon badge on the left, fixed title and the live value (returned as label). */
+    private fun makeSettingTile(iconRes: Int, title: String, value: String, onClick: () -> Unit): HwTileViews {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(11), 0, dp(11), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             LiquidGlassKit.applyGlass(
                 this,
-                radiusDp = 14f,
-                baseTint = Color.parseColor("#3A0A1120"),
-                focusTint = Color.parseColor("#7A1A2B48"),
-                normalStroke = Color.parseColor("#16FFFFFF"),
-                focusStroke = Color.parseColor("#667DB8D6"),
-                refractStrength = 0.85f
+                radiusDp = UiTokens.TILE_RADIUS,
+                baseTint = UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.6f
             )
             isFocusable = true
             isClickable = true
             setOnClickListener { onClick() }
+            applyFocusScale(this)
+        }
+        val badge = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1F7DD3FC"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(10) }
         }
         val iv = ImageView(this).apply {
             setImageResource(iconRes)
-            setColorFilter(Color.parseColor("#E2E8F0"), PorterDuff.Mode.SRC_IN)
+            setColorFilter(UiTokens.ACCENT, PorterDuff.Mode.SRC_IN)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
-                marginEnd = dp(8)
-            }
+            layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
         }
-        val tv = TextView(this).apply {
-            text = initialText
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 11.5f
+        badge.addView(iv)
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+        })
+        val tvValue = TextView(this).apply {
+            text = value
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(1), 0, 0)
         }
-        root.addView(iv)
-        root.addView(tv)
-        return HwTileViews(root, iv, tv)
+        textCol.addView(tvValue)
+        root.addView(badge)
+        root.addView(textCol)
+        return HwTileViews(root, iv, tvValue)
+    }
+
+    private fun visibleGridColumns(): Int = if (appsDrawerOpen) APP_GRID_COLUMNS else STATION_GRID_COLUMNS
+
+    private fun appsWord(n: Int): String {
+        val m100 = n % 100
+        val m10 = n % 10
+        return when {
+            m100 in 11..14 -> "приложений"
+            m10 == 1 -> "приложение"
+            m10 in 2..4 -> "приложения"
+            else -> "приложений"
+        }
+    }
+
+    /** Grows a focused tile a little so the remote's position reads from across the room. */
+    private fun applyFocusScale(v: View, scale: Float = UiTokens.FOCUS_SCALE) {
+        val prev = v.onFocusChangeListener
+        v.setOnFocusChangeListener { view, hasFocus ->
+            prev?.onFocusChange(view, hasFocus)
+            view.animate()
+                .scaleX(if (hasFocus) scale else 1f)
+                .scaleY(if (hasFocus) scale else 1f)
+                .setDuration(120)
+                .start()
+        }
     }
 
     private fun makeIconBtn(iconRes: Int, tintColor: Int?, onClick: () -> Unit): IconBtnViews {
@@ -2582,14 +3264,17 @@ class MainActivity : Activity() {
 
             setOnClickListener { onClick() }
 
-            val iv = ImageView(this@MainActivity).apply {
-                val d = getDrawable(iconRes)?.mutate()
-                if (d != null && gold) d.setTint(Color.parseColor("#0B0F17"))
-                setImageDrawable(d)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-                    marginEnd = dp(6)
+            if (iconRes != 0) {
+                val iv = ImageView(this@MainActivity).apply {
+                    val d = getDrawable(iconRes)?.mutate()
+                    if (d != null && gold) d.setTint(Color.parseColor("#0B0F17"))
+                    setImageDrawable(d)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
+                        marginEnd = dp(6)
+                    }
                 }
+                addView(iv)
             }
             val tv = TextView(this@MainActivity).apply {
                 text = label
@@ -2598,49 +3283,6 @@ class MainActivity : Activity() {
                 typeface = if (gold) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 maxLines = 1
             }
-            addView(iv)
-            addView(tv)
-        }
-
-    private fun makeSysTile(iconRes: Int, isSprite: Boolean, label: String, onClick: () -> Unit): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(8), dp(6), dp(8))
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 16f,
-                baseTint = Color.parseColor("#3A0A1120"),
-                focusTint = Color.parseColor("#7A1A2B48"),
-                normalStroke = Color.parseColor("#16FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
-                refractStrength = 0.85f
-            )
-            isFocusable = true
-            isClickable = true
-
-            setOnClickListener { onClick() }
-
-            val iv = ImageView(this@MainActivity).apply {
-                setImageResource(iconRes)
-                if (!isSprite) {
-                    setColorFilter(Color.parseColor("#E2E8F0"), PorterDuff.Mode.SRC_IN)
-                }
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                val iconSz = if (isSprite) dp(24) else dp(22)
-                layoutParams = LinearLayout.LayoutParams(iconSz, iconSz).apply {
-                    bottomMargin = dp(6)
-                }
-            }
-            val tv = TextView(this@MainActivity).apply {
-                text = label
-                setTextColor(Color.parseColor("#E2E8F0"))
-                textSize = 10.5f
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            addView(iv)
             addView(tv)
         }
 
@@ -2650,11 +3292,11 @@ class MainActivity : Activity() {
     private fun getHiddenAppPackages(): MutableSet<String> {
         val prefs = getSharedPreferences("openstation_apps_prefs", MODE_PRIVATE)
         val raw = prefs.getStringSet("hidden_apps", emptySet()) ?: emptySet()
-        return HashSet(raw).apply { remove(PKG_OPENSTATION_APPS) }
+        return StationAppsPolicy.sanitizeHiddenPackages(raw)
     }
 
     private fun saveHiddenAppPackages(set: Set<String>) {
-        val clean = HashSet(set).apply { remove(PKG_OPENSTATION_APPS) }
+        val clean = StationAppsPolicy.sanitizeHiddenPackages(set)
         getSharedPreferences("openstation_apps_prefs", MODE_PRIVATE)
             .edit()
             .putStringSet("hidden_apps", clean)
@@ -2666,12 +3308,12 @@ class MainActivity : Activity() {
         val raw = prefs.getString("app_order", null) ?: return ArrayList()
         return try {
             val arr = JSONArray(raw)
-            ArrayList<String>(arr.length()).apply {
-                for (i in 0 until arr.length()) {
-                    val p = arr.optString(i, "")
-                    if (p.isNotBlank() && p != PKG_OPENSTATION_APPS) add(p)
-                }
+            val list = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i, "")
+                if (p.isNotBlank()) list.add(p)
             }
+            StationAppsPolicy.sanitizeSavedOrder(list)
         } catch (_: Throwable) {
             ArrayList()
         }
@@ -2679,7 +3321,7 @@ class MainActivity : Activity() {
 
     private fun saveAppOrder(order: List<String>) {
         val arr = JSONArray()
-        order.filter { it.isNotBlank() && it != PKG_OPENSTATION_APPS }.distinct().forEach { arr.put(it) }
+        StationAppsPolicy.sanitizeSavedOrder(order).forEach { arr.put(it) }
         getSharedPreferences("openstation_apps_prefs", MODE_PRIVATE)
             .edit()
             .putString("app_order", arr.toString())
@@ -2691,25 +3333,30 @@ class MainActivity : Activity() {
         val found = LinkedHashMap<String, AppEntry>()
 
         fun collect(category: String, isLeanback: Boolean) {
-            val qi = Intent(Intent.ACTION_MAIN).addCategory(category)
-            val list = pm.queryIntentActivities(qi, 0)
-            for (ri in list) {
-                val pkg = ri.activityInfo.packageName ?: continue
-                if (pkg == packageName || pkg == "com.openstation.ime" || pkg == "com.openstation.market") continue
-                if (pkg.startsWith("com.yandex.") || pkg.startsWith("ru.yandex.")) continue
-                val existing = found[pkg]
-                if (existing != null && existing.leanback) continue
+            try {
+                val qi = Intent(Intent.ACTION_MAIN).addCategory(category)
+                val list = pm.queryIntentActivities(qi, 0)
+                for (ri in list) {
+                    try {
+                        val pkg = ri.activityInfo?.packageName ?: continue
+                        if (StationAppsPolicy.shouldSkipDiscoveredPackage(pkg, packageName)) continue
+                        val existing = found[pkg]
+                        if (existing != null && existing.leanback) continue
 
-                val launch = if (isLeanback) {
-                    pm.getLeanbackLaunchIntentForPackage(pkg)
-                } else {
-                    pm.getLaunchIntentForPackage(pkg)
-                } ?: Intent(Intent.ACTION_MAIN).setComponent(ComponentName(pkg, ri.activityInfo.name))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        val launch = if (isLeanback) {
+                            pm.getLeanbackLaunchIntentForPackage(pkg)
+                        } else {
+                            pm.getLaunchIntentForPackage(pkg)
+                        } ?: Intent(Intent.ACTION_MAIN).setComponent(ComponentName(pkg, ri.activityInfo.name))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-                val lbl = try { ri.loadLabel(pm).toString() } catch (_: Throwable) { pkg }
-                val ico = try { ri.loadIcon(pm) } catch (_: Throwable) { applicationInfo.loadIcon(pm) }
-                found[pkg] = AppEntry(pkg, lbl, ico, launch, isLeanback)
+                        val lbl = try { ri.loadLabel(pm).toString() } catch (_: Throwable) { pkg }
+                        val ico = try { ri.loadIcon(pm) } catch (_: Throwable) { applicationInfo.loadIcon(pm) }
+                        found[pkg] = AppEntry(pkg, lbl, ico, launch, isLeanback)
+                    } catch (_: Throwable) {
+                    }
+                }
+            } catch (_: Throwable) {
             }
         }
 
@@ -2723,12 +3370,12 @@ class MainActivity : Activity() {
 
         val appsEntry = AppEntry(
             pkg = PKG_OPENSTATION_APPS,
-            label = "OPENSTATION APPS",
-            icon = getDrawable(R.drawable.ic_launcher_open) ?: applicationInfo.loadIcon(pm),
+            label = StationAppsPolicy.MARKET_LABEL,
+            icon = getDrawable(R.drawable.ic_market_app) ?: getDrawable(R.drawable.ic_launcher_open) ?: applicationInfo.loadIcon(pm),
             intent = Intent(this, MarketActivity::class.java),
             leanback = true,
             isVirtual = true,
-            subtitle = "Магазин ТВ · APK"
+            subtitle = StationAppsPolicy.MARKET_SUBTITLE
         )
         val ymEntry = AppEntry(
             pkg = PKG_YANDEX_MUSIC,
@@ -2739,16 +3386,26 @@ class MainActivity : Activity() {
             isVirtual = true,
             subtitle = "Яндекс Музыка · Spotify"
         )
-
-        val savedOrder = getSavedAppOrder()
-        val orderIdx = savedOrder.withIndex().associate { it.value to it.index }
-        val combinedReorderable = listOf(ymEntry) + baseEntries
-        val sortedReorderable = combinedReorderable.sortedWith(
-            compareBy<AppEntry> { orderIdx[it.pkg] ?: (10000 + combinedReorderable.indexOf(it)) }
+        val radioEntry = AppEntry(
+            pkg = PKG_RADIO,
+            label = "Радио",
+            icon = getDrawable(R.drawable.ic_radio_app) ?: applicationInfo.loadIcon(pm),
+            intent = Intent(this, RadioActivity::class.java),
+            leanback = true,
+            isVirtual = true,
+            subtitle = "Онлайн-радиостанции"
         )
 
+        val savedOrder = getSavedAppOrder()
         val hiddenSet = getHiddenAppPackages()
-        val visible = listOf(appsEntry) + sortedReorderable.filterNot { hiddenSet.contains(it.pkg) }
+        val visible = StationAppsPolicy.buildVisibleEntries(
+            marketEntry = appsEntry,
+            extraPinnedAfterMarket = listOf(ymEntry, radioEntry),
+            installedEntries = baseEntries,
+            savedOrder = savedOrder,
+            hiddenPackages = hiddenSet,
+            pkgOf = { it.pkg }
+        )
         activeAppEntries = visible
 
         drawerTileViews.clear()
@@ -2760,10 +3417,24 @@ class MainActivity : Activity() {
 
         val tileMargin = dp(5)
         val screenW = resources.displayMetrics.widthPixels - dp(52)
-        val colW = maxOf(dp(150), (screenW / 5) - tileMargin * 2)
+        val colW = maxOf(dp(124), (screenW / APP_GRID_COLUMNS) - tileMargin * 2)
 
-        for (app in visible) {
-            addAppTileToGrid(appsGrid, app, colW, tileMargin, screen1TileViews)
+        val stationGridW = ((screenW - dp(UiTokens.GAP)) * STATION_APPS_WEIGHT).toInt()
+        val stationColW = maxOf(dp(110), (stationGridW / STATION_GRID_COLUMNS) - tileMargin * 2)
+        for ((idx, app) in visible.withIndex()) {
+            addAppTileToGrid(appsGrid, app, stationColW, tileMargin, screen1TileViews)
+            if (idx < STATION_GRID_COLUMNS && idx < appsGrid.childCount) {
+                val upId = if (idx < 2 && ::btnStationSettings.isInitialized) {
+                    btnStationSettings.id
+                } else if (::btnOtaUpdate.isInitialized) {
+                    btnOtaUpdate.id
+                } else {
+                    View.NO_ID
+                }
+                if (upId != View.NO_ID) {
+                    appsGrid.getChildAt(idx).nextFocusUpId = upId
+                }
+            }
             if (::drawerAppsGrid.isInitialized) {
                 addAppTileToGrid(drawerAppsGrid, app, colW, tileMargin, drawerTileViews)
             }
@@ -2771,9 +3442,19 @@ class MainActivity : Activity() {
 
         if (::tvDrawerStatusPill.isInitialized) {
             tvDrawerStatusPill.text = when {
-                reorderingPkg != null -> "ПЕРЕМЕЩЕНИЕ · ◄►▲▼ сдвиг · OK готово"
-                hiddenSet.isNotEmpty() -> "${visible.size} прилож. · ${hiddenSet.size} скрыто"
-                else -> "${visible.size} прилож. · удерж. OK меню"
+                reorderingPkg != null -> SpriteIcons.makeInlineText(
+                    this,
+                    listOf(
+                        0 to "ПЕРЕМЕЩЕНИЕ · ",
+                        R.drawable.ic_sp_arrow_left to "",
+                        R.drawable.ic_sp_arrow_right to "",
+                        R.drawable.ic_sp_arrow_up to "",
+                        R.drawable.ic_sp_arrow_down to " сдвиг · OK готово"
+                    ),
+                    12
+                )
+                hiddenSet.isNotEmpty() -> "${visible.size} ${appsWord(visible.size)} · ${hiddenSet.size} скрыто"
+                else -> "${visible.size} ${appsWord(visible.size)}"
             }
         }
 
@@ -2791,38 +3472,6 @@ class MainActivity : Activity() {
         postAsync("http://127.0.0.1:8080/api/apps/cache", appsJson)
     }
 
-    private fun extractAppAccentColor(pkg: String, icon: Drawable): Int {
-        appAccentCache[pkg]?.let { return it }
-        var res = Color.parseColor("#334155")
-        try {
-            val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
-            val c = Canvas(bmp)
-            icon.setBounds(0, 0, 16, 16)
-            icon.draw(c)
-            var bestScore = -1f
-            var bestColor = res
-            val hsv = FloatArray(3)
-            for (y in 2 until 14 step 2) {
-                for (x in 2 until 14 step 2) {
-                    val px = bmp.getPixel(x, y)
-                    if (Color.alpha(px) < 180) continue
-                    Color.colorToHSV(px, hsv)
-                    if (hsv[2] > 0.22f && hsv[2] < 0.96f && hsv[1] > 0.18f) {
-                        val score = hsv[1] * hsv[2]
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestColor = px
-                        }
-                    }
-                }
-            }
-            bmp.recycle()
-            if (bestScore > 0f) res = bestColor
-        } catch (_: Throwable) {
-        }
-        appAccentCache[pkg] = res
-        return res
-    }
 
     private fun addAppTileToGrid(
         grid: GridLayout,
@@ -2831,46 +3480,29 @@ class MainActivity : Activity() {
         tileMargin: Int,
         viewMap: MutableMap<String, View>
     ) {
-        val isPinnedApps = (app.pkg == PKG_OPENSTATION_APPS)
         val isMoving = (reorderingPkg == app.pkg)
-        val accent = extractAppAccentColor(app.pkg, app.icon)
-        val tintR = (Color.red(accent) * 0.22f + 9f).toInt().coerceIn(0, 255)
-        val tintG = (Color.green(accent) * 0.22f + 14f).toInt().coerceIn(0, 255)
-        val tintB = (Color.blue(accent) * 0.22f + 24f).toInt().coerceIn(0, 255)
-        val baseCardTint = when {
-            isMoving -> Color.argb(148, 30, 58, 96)
-            isPinnedApps -> Color.argb(136, 16, 36, 66)
-            else -> Color.argb(115, tintR, tintG, tintB)
-        }
-        val focusCardTint = when {
-            isPinnedApps -> Color.argb(190, 28, 62, 108)
-            else -> Color.argb(176, minOf(255, tintR + 24), minOf(255, tintG + 28), minOf(255, tintB + 36))
-        }
 
+        // One calm glass style for every app (per-icon colour tints made the grid look patchy).
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(10), dp(10), dp(9))
+            setPadding(dp(10), dp(12), dp(10), dp(10))
             tag = app.pkg
             LiquidGlassKit.applyGlass(
                 this,
                 radiusDp = 18f,
-                baseTint = baseCardTint,
-                focusTint = focusCardTint,
-                normalStroke = when {
-                    isMoving -> Color.parseColor("#93C5FD")
-                    isPinnedApps -> Color.parseColor("#447DD3FC")
-                    else -> Color.parseColor("#18FFFFFF")
-                },
-                focusStroke = Color.parseColor("#8C7DB8D6"),
-                refractStrength = if (isPinnedApps) 1.05f else 0.9f
+                baseTint = if (isMoving) Color.argb(148, 30, 58, 96) else UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = if (isMoving) Color.parseColor("#93C5FD") else UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.9f
             )
-            elevation = dp(if (isMoving || isPinnedApps) 8 else 4).toFloat()
+            elevation = dp(if (isMoving) 8 else 4).toFloat()
             isFocusable = true
             isClickable = true
             layoutParams = GridLayout.LayoutParams().apply {
                 width = colW
-                height = dp(96)
+                height = dp(100)
                 setMargins(tileMargin, tileMargin, tileMargin, tileMargin)
             }
         }
@@ -2883,31 +3515,40 @@ class MainActivity : Activity() {
                 }
             }
             clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
         val tvName = TextView(this).apply {
             text = app.label
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 12f
             gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif-medium", if (isPinnedApps || app.isVirtual) Typeface.BOLD else Typeface.NORMAL)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(7)
+                topMargin = dp(8)
             }
         }
         card.addView(iv)
         card.addView(tvName)
 
-        val showSub = isMoving || isPinnedApps || (app.subtitle != null && app.pkg != PKG_YANDEX_MUSIC)
-        if (showSub) {
+        // Subtitles were clipped on 100dp tiles; keep only the reorder hint.
+        if (isMoving) {
             val tvSub = TextView(this).apply {
                 text = when {
-                    isMoving -> "◄►▲▼ сдвиг"
+                    isMoving -> SpriteIcons.makeInlineText(
+                        this@MainActivity,
+                        listOf(
+                            R.drawable.ic_sp_arrow_left to "",
+                            R.drawable.ic_sp_arrow_right to "",
+                            R.drawable.ic_sp_arrow_up to "",
+                            R.drawable.ic_sp_arrow_down to " сдвиг"
+                        ),
+                        11
+                    )
                     else -> app.subtitle ?: ""
                 }
                 setTextColor(Color.parseColor(if (isMoving) "#93C5FD" else "#7DD3FC"))
@@ -2921,9 +3562,9 @@ class MainActivity : Activity() {
 
         card.setOnFocusChangeListener { v, hasFocus ->
             v.animate()
-                .scaleX(if (hasFocus) 1.06f else 1f)
-                .scaleY(if (hasFocus) 1.06f else 1f)
-                .setDuration(110)
+                .scaleX(if (hasFocus) 1.07f else 1f)
+                .scaleY(if (hasFocus) 1.07f else 1f)
+                .setDuration(120)
                 .start()
         }
         card.setOnClickListener { launchApp(app, card) }
@@ -2946,6 +3587,10 @@ class MainActivity : Activity() {
             launchYandexMusic(sourceView)
             return
         }
+        if (app.pkg == PKG_RADIO) {
+            launchRadio(sourceView)
+            return
+        }
         launchWithGlassTransition(sourceView) {
             try {
                 app.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2964,6 +3609,10 @@ class MainActivity : Activity() {
         }
         if (pkg == PKG_YANDEX_MUSIC) {
             launchYandexMusic()
+            return
+        }
+        if (pkg == PKG_RADIO) {
+            launchRadio()
             return
         }
         launchWithGlassTransition(null) {
@@ -3098,7 +3747,8 @@ class MainActivity : Activity() {
 
         if (LiveOrbState.weatherValid) {
             val sign = if (LiveOrbState.weatherTemp > 0) "+" else ""
-            tvTopWeather.text = "☀️ $sign${LiveOrbState.weatherTemp}°"
+            val wRes = SpriteIcons.weatherDrawableRes(LiveOrbState.weatherCondition)
+            SpriteIcons.setBadge(tvTopWeather, wRes, "$sign${LiveOrbState.weatherTemp}°", 16, 5)
             tvTopWeather.visibility = View.VISIBLE
         } else {
             tvTopWeather.visibility = View.GONE
@@ -3137,8 +3787,9 @@ class MainActivity : Activity() {
 
     private fun pollDaemonStatus() {
         thread(isDaemon = true) {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
+                conn = (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 800
                     readTimeout = 800
                 }
@@ -3146,6 +3797,7 @@ class MainActivity : Activity() {
                 if (code == 200) {
                     val txt = conn.inputStream.bufferedReader().use { it.readText() }
                     val root = JSONObject(txt)
+                    StationCapabilities.syncFromDaemonOnce()
                     val cfg = root.optJSONObject("config")
                     val audio = root.optJSONObject("audio")
                     val ringCfg = cfg?.optJSONObject("ledRing")
@@ -3154,9 +3806,25 @@ class MainActivity : Activity() {
                     val astCfg = cfg?.optJSONObject("assistant")
 
                     fwVer = root.optString("firmwareVersion", fwVer).ifBlank { fwVer }
-                    val postOtaPending = root.optBoolean("postOtaWizardPending", false)
+                    val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
                     val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
+                    val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, fwVer)
+                    if (postOtaPendingRaw && !postOtaPending && !stalePostOtaDismissedThisRun) {
+                        stalePostOtaDismissedThisRun = true
+                        postAsync("http://127.0.0.1:8080/api/setup/dismiss_ota_wizard", "{}")
+                    }
                     val postOtaNotes = root.optString("postOtaChangelog", "").trim()
+                    val launcherPrefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
+                    val currentUpdateTime = currentPackageUpdateTime()
+                    val seenUpdateTime = launcherPrefs.getLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, 0L)
+                    val forceSetupWizard = WizardLaunchPolicy.shouldForceSetupAfterInstall(
+                        seenUpdateTime,
+                        currentUpdateTime,
+                        postOtaPending
+                    )
+                    if (currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime) {
+                        launcherPrefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, currentUpdateTime).apply()
+                    }
                     ringMode = ringCfg?.optString("mode", ringMode) ?: ringMode
                     micMuted = audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted
                     outputRoute = audioCfg?.optString("outputRoute", outputRoute) ?: outputRoute
@@ -3171,9 +3839,17 @@ class MainActivity : Activity() {
                     assistantState = ast?.optString("state", "idle") ?: "idle"
                     assistantEnabled = astCfg?.optBoolean("enabled", true) ?: true
                     val pName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
-                    val pVoice = (astCfg?.optString("voiceName", "") ?: "").trim().ifEmpty { "Aoede" }
+                    val pProvider = AssistantPersonalities.providerOf(astCfg)
+                    val pVoiceKey = AssistantPersonalities.voiceKey(pProvider)
+                    val pVoice = (astCfg?.optString(pVoiceKey, "") ?: "").trim().ifEmpty {
+                        if (AssistantPersonalities.isOpenAi(pProvider)) "marin" else "Aoede"
+                    }
                     val pPrompt = astCfg?.optString("systemPrompt", "") ?: ""
+                    val pVoiceOptions = AssistantPersonalities.voicesFromStatus(ast)
+                    val pVoiceGender = ast?.optString("voiceGender", "") ?: ""
+                    assistantProviderState = pProvider
                     assistantNameState = pName
+                    assistantVoiceOptions = pVoiceOptions
                     assistantWakePhraseState = astCfg?.optString("wakePhrase", "alisa") ?: "alisa"
                     val availArr = ast?.optJSONObject("wakeWord")?.optJSONArray("availablePhrases")
                     val availSet = LinkedHashSet<String>()
@@ -3185,8 +3861,12 @@ class MainActivity : Activity() {
                     }
                     assistantWakeAvailablePhrases = availSet
                     assistantVoiceState = pVoice
+                    assistantVoiceGenderState = pVoiceOptions.firstOrNull { it.id == pVoice }?.gender ?: pVoiceGender
                     assistantPromptState = pPrompt
                     astEchoGuardState = astCfg?.optBoolean("echoGuard", true) ?: true
+                    astVoiceBargeInMode = astCfg?.optString("voiceBargeInMode", "")
+                        ?.takeIf { it in listOf("commands", "full", "off") }
+                        ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "commands"
                     val inpCfg = cfg?.optJSONObject("input")
                     if (inpCfg != null) {
                         remoteShortState = inpCfg.optString("remoteShort", "assistant").ifBlank { "assistant" }
@@ -3197,7 +3877,8 @@ class MainActivity : Activity() {
                         remoteBackLongState = inpCfg.optString("remoteBackLong", "stop_alarm").ifBlank { "stop_alarm" }
                         remotePlayDoubleState = inpCfg.optString("remotePlayDouble", "next").ifBlank { "next" }
                     }
-                    LiveOrbState.updateAssistantPersona(pName, pVoice)
+                    LiveOrbState.updateAssistantProvider(pProvider)
+                    LiveOrbState.updateAssistantPersona(pName, pVoice, assistantVoiceGenderState)
 
                     val timersArr = root.optJSONArray("timers")
                     val alarmsArr = root.optJSONArray("alarms")
@@ -3259,33 +3940,39 @@ class MainActivity : Activity() {
 
                     val ip = detectLocalIp()
                     val statusStr = if (micMuted) {
-                        "● Громкость $volumePct% · Мик выкл"
+                        "Громкость $volumePct% · Мик выкл"
                     } else {
-                        "● Громкость $volumePct%"
+                        "Громкость $volumePct%"
                     }
                     val astTxt = if (assistantState != "idle") {
                         "${LiveOrbState.effectiveName()} ${LiveOrbState.activeWord()}"
                     } else {
                         "${LiveOrbState.effectiveName()} ${LiveOrbState.readyWord()}"
                     }
-                    val telStr = "● $astTxt · v$fwVer"
+                    val telStr = "$astTxt · v$fwVer"
+                    val statusKey = "1:$statusStr"
+                    val telKey = "1:$telStr"
 
                     handler.post {
                         updateNetworkHeader(ip)
                         renderOrbAssistantUi()
                         syncServiceChips()
                         timersScreenRef?.update(lastTimersJson, lastTimersFetchedMs, lastAlarmsJson, lastRingingAlarmJson)
-                        if (statusStr != lastStatusLineText) {
-                            lastStatusLineText = statusStr
-                            tvStatusLine.text = statusStr
+                        if (statusKey != lastStatusLineText) {
+                            lastStatusLineText = statusKey
+                            SpriteIcons.setBadge(tvStatusLine, R.drawable.ic_sp_dot_ok, statusStr, 10, 5)
                         }
-                        if (telStr != lastTelemetryText) {
-                            lastTelemetryText = telStr
-                            tvStationTelemetry.text = telStr
+                        if (telKey != lastTelemetryText) {
+                            lastTelemetryText = telKey
+                            SpriteIcons.setBadge(tvStationTelemetry, R.drawable.ic_sp_dot_ok, telStr, 10, 5)
                         }
-                        val svcSnap = StationAudioService.instance?.musicPlayer?.getSnapshot()
+                        val svcSnap = StationAudioService.instance?.activeMusicSnapshot()
                         if (svcSnap != null) {
-                            if (svcSnap.seq != latestMusicSnap.seq || svcSnap.playing != latestMusicSnap.playing) {
+                            if (svcSnap.seq != latestMusicSnap.seq ||
+                                svcSnap.playing != latestMusicSnap.playing ||
+                                svcSnap.sourceType != latestMusicSnap.sourceType ||
+                                svcSnap.currentTrack?.id != latestMusicSnap.currentTrack?.id
+                            ) {
                                 renderMusicSnapshot(svcSnap)
                             }
                         } else if (daemonMusic != null && daemonMusic.optLong("seq", 0L) > 0L) {
@@ -3309,19 +3996,23 @@ class MainActivity : Activity() {
                         }
                         setupCompletedState = setupDone
                         if (!wizardAutoOpenedThisRun) {
-                            if (postOtaPending) {
+                            if (forceSetupWizard) {
+                                launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
+                                postAsync("http://127.0.0.1:8080/api/setup/reset", "{}")
+                                wizardAutoOpenedThisRun = true
+                                openSetupWizard(manual = false)
+                            } else if (postOtaPending) {
                                 wizardAutoOpenedThisRun = true
                                 startActivity(Intent(this, UpdateCompleteActivity::class.java).apply {
                                     putExtra("version", postOtaVer)
                                     putExtra("changelog", postOtaNotes)
                                     putExtra("announce", assistantEnabled && assistantState == "idle" &&
-                                        astCfg?.optBoolean("geminiApiKeySet", false) == true &&
+                                        astCfg?.optBoolean(AssistantPersonalities.keySetField(pProvider), false) == true &&
                                         daemonMusic?.optBoolean("playing", false) != true)
                                 })
-                            } else if (!setupDone) {
-                                val prefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
-                                val dismissedVer = prefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
-                                if (dismissedVer < SetupWizardActivity.CURRENT_WIZARD_VER) {
+                            } else {
+                                val dismissedVer = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
+                                if (WizardLaunchPolicy.shouldOpenWizard(dismissedVer, SetupWizardActivity.CURRENT_WIZARD_VER, postOtaPending)) {
                                     wizardAutoOpenedThisRun = true
                                     openSetupWizard(manual = false)
                                 }
@@ -3329,28 +4020,49 @@ class MainActivity : Activity() {
                         }
                     }
                 } else {
-                    conn.disconnect()
                     markDaemonOffline()
                 }
-                conn.disconnect()
             } catch (_: Throwable) {
                 markDaemonOffline()
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }
+    }
+
+    private fun currentPackageUpdateTime(): Long = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+    } catch (_: Throwable) {
+        0L
+    }
+
+    private fun scheduleFreshInstallWizardFallback() {
+        handler.postDelayed({
+            if (isFinishing || isDestroyed || wizardAutoOpenedThisRun || setupCompletedState != null) return@postDelayed
+            val prefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
+            if (prefs.contains(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER)) return@postDelayed
+            val stamp = currentPackageUpdateTime()
+            if (stamp > 0L) prefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, stamp).apply()
+            wizardAutoOpenedThisRun = true
+            openSetupWizard(manual = false)
+        }, 700L)
     }
 
     private fun markDaemonOffline() {
         daemonOnline = false
         handler.post {
-            val s = "○ Подключение..."
-            if (s != lastStatusLineText) {
-                lastStatusLineText = s
-                tvStatusLine.text = s
+            val s = "Подключение..."
+            val sKey = "0:$s"
+            if (sKey != lastStatusLineText) {
+                lastStatusLineText = sKey
+                SpriteIcons.setBadge(tvStatusLine, R.drawable.ic_sp_dot_idle, s, 10, 5)
             }
-            val t = "○ Ожидание системы..."
-            if (t != lastTelemetryText) {
-                lastTelemetryText = t
-                tvStationTelemetry.text = t
+            val t = "Ожидание системы..."
+            val tKey = "0:$t"
+            if (tKey != lastTelemetryText) {
+                lastTelemetryText = tKey
+                SpriteIcons.setBadge(tvStationTelemetry, R.drawable.ic_sp_dot_idle, t, 10, 5)
             }
             syncPills()
         }
@@ -3371,22 +4083,22 @@ class MainActivity : Activity() {
                     "off" -> "Выкл"
                     else -> ringMode
                 }
-                tileRing.label.text = "Кольцо: $ringLabel"
-                tileMute.label.text = if (micMuted) "Мик: Выкл" else "Мик: Вкл"
+                tileRing.label.text = ringLabel
+                tileMute.label.text = if (micMuted) "Выключен" else "Включён"
                 if (lastRenderedMicMuted != micMuted) {
                     lastRenderedMicMuted = micMuted
                     tileMute.icon.setImageResource(if (micMuted) R.drawable.ic_hw_mic_off else R.drawable.ic_hw_mic_on)
                 }
                 tileMute.root.isSelected = micMuted
 
-                tileRoute.label.text = "Выход: " + when (outputRoute) {
+                tileRoute.label.text = when (outputRoute) {
                     "speakers" -> "Колонка"
                     "headphones" -> "Наушники"
                     "hdmi" -> "HDMI"
                     "both" -> "Вместе"
                     else -> "Авто"
                 }
-                tileEq.label.text = "EQ: " + when (eqPreset) {
+                tileEq.label.text = when (eqPreset) {
                     "bass_boost" -> "Бас+"
                     "vocal" -> "Вокал"
                     "night" -> "Ночь"
@@ -3396,7 +4108,7 @@ class MainActivity : Activity() {
                     "custom" -> "Кастом"
                     else -> "Баланс"
                 }
-                tileVis.label.text = "Экран: ${visualizerLabel(LiveOrbState.visualizerStyle)}"
+                tileVis.label.text = visualizerLabel(LiveOrbState.visualizerStyle)
             }
 
         }
@@ -3407,36 +4119,60 @@ class MainActivity : Activity() {
     // MUSIC SNAPSHOT SYNC
     // -----------------------------------------------------------------------------------------
     private fun refreshMusicSnapshotFromService() {
-        val p = StationAudioService.instance?.musicPlayer
-        if (p != null) {
-            renderMusicSnapshot(p.getSnapshot())
+        val svc = StationAudioService.instance
+        if (svc != null) {
+            renderMusicSnapshot(svc.activeMusicSnapshot())
         } else {
             handler.postDelayed({
-                StationAudioService.instance?.musicPlayer?.let { renderMusicSnapshot(it.getSnapshot()) }
+                StationAudioService.instance?.let { renderMusicSnapshot(it.activeMusicSnapshot()) }
             }, 350L)
         }
     }
 
     private fun setHomeCoverArt(bmp: android.graphics.Bitmap?) {
         homeCoverBitmap = bmp
-        ivMusicBackdrop.setImageBitmap(bmp)
+        // Ambient page wash: a 16px copy of the cover stretched with filtering reads as a soft blur.
+        val wash = try {
+            bmp?.let { android.graphics.Bitmap.createScaledBitmap(it, 16, 16, true) }
+        } catch (_: Throwable) { null }
+        ivMusicBackdrop.setImageBitmap(wash)
+        ivMusicBackdrop.animate().alpha(if (wash != null) ambientWashAlpha(wash) else 0f).setDuration(450).start()
+        // Real covers float with a shadow; the transparent placeholder emblem must not cast a square one.
+        (ivHomeCover.parent as? View)?.elevation = if (bmp != null) dp(18).toFloat() else 0f
         if (bmp != null) {
             ivHomeCover.scaleType = ImageView.ScaleType.CENTER_CROP
             ivHomeCover.background = GradientDrawable().apply {
                 setColor(Color.parseColor("#111927"))
-                cornerRadius = dp(14).toFloat()
+                cornerRadius = dp(22).toFloat()
             }
             ivHomeCover.setImageBitmap(bmp)
             viewHomeCoverBorder.visibility = View.VISIBLE
         } else {
-            ivHomeCover.scaleType = ImageView.ScaleType.FIT_CENTER
+            val radio = latestMusicSnap.sourceType == "radio"
+            ivHomeCover.scaleType = if (radio) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.FIT_XY
             ivHomeCover.background = null
-            ivHomeCover.setImageResource(R.drawable.sprite_ym_emblem)
+            ivHomeCover.setImageResource(if (radio) R.drawable.ic_radio_app else R.drawable.cover_placeholder)
             viewHomeCoverBorder.visibility = View.GONE
         }
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
             screensaverOverlay.updateMusic(latestMusicSnap, bmp)
         }
+    }
+
+    /**
+     * Bright covers washed the page out (white title on near-white); keep the effective
+     * brightness of the wash roughly constant whatever the artwork.
+     */
+    private fun ambientWashAlpha(wash: android.graphics.Bitmap): Float {
+        var sum = 0.0
+        var n = 0
+        for (y in 0 until wash.height) for (x in 0 until wash.width) {
+            val c = wash.getPixel(x, y)
+            sum += (0.2126 * Color.red(c) + 0.7152 * Color.green(c) + 0.0722 * Color.blue(c)) / 255.0
+            n++
+        }
+        val luma = if (n > 0) (sum / n).toFloat() else 0.5f
+        return (0.24f / luma.coerceAtLeast(0.05f)).coerceIn(0.3f, 0.9f)
     }
 
     private fun updateMusicArtwork(track: YmTrack?) {
@@ -3481,20 +4217,25 @@ class MainActivity : Activity() {
         LiveOrbState.musicPlaying = snap.playing
 
         val tr = snap.currentTrack
-        val chipText = if (tr != null) {
-            val prefix = if (snap.playing) "♫ " else "❚❚ "
-            "$prefix${tr.artists} — ${tr.title}"
-        } else {
-            "Яндекс Музыка · Моя волна"
-        }
-        val dockStr = if (tr != null) chipText else ""
-        if (dockStr != lastDockMusicStr) {
-            lastDockMusicStr = dockStr
-            tvDockMusic.text = dockStr
-            tvDockMusic.visibility = if (dockStr.isNotEmpty()) View.VISIBLE else View.GONE
+        val chipText = if (tr != null) "${tr.artists} — ${tr.title}" else ""
+        val dockKey = if (tr != null) "${if (snap.playing) 1 else 0}:$chipText" else ""
+        if (dockKey != lastDockMusicStr) {
+            lastDockMusicStr = dockKey
+            if (tr != null) {
+                SpriteIcons.setBadge(tvDockMusic, if (snap.playing) R.drawable.ic_sp_note else R.drawable.ic_pause, chipText, 13, 6)
+                tvDockMusic.visibility = View.VISIBLE
+            } else {
+                tvDockMusic.text = ""
+                tvDockMusic.visibility = View.GONE
+            }
         }
 
         if (currentPage == 1 || forceViews) {
+            if (homeCoverBitmap == null) {
+                val radio = snap.sourceType == "radio"
+                ivHomeCover.scaleType = if (radio) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.FIT_XY
+                ivHomeCover.setImageResource(if (radio) R.drawable.ic_radio_app else R.drawable.cover_placeholder)
+            }
             tvHomeSourceBadge.text = snap.sourceLabel.uppercase(Locale.getDefault())
 
             tvHomeCodecBadge.visibility = View.GONE
@@ -3503,32 +4244,55 @@ class MainActivity : Activity() {
             val errClean = err.removePrefix("AUTH_REQUIRED:").trim()
             when {
                 err.isNotBlank() -> {
-                    tvHomeAuthBadge.text = "⚠ $errClean"
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_warn, errClean, 13, 5)
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#FCA5A5"))
                 }
                 snap.buffering -> {
-                    tvHomeAuthBadge.text = "Загрузка потока..."
+                    SpriteIcons.setBadge(tvHomeAuthBadge, 0, "Загрузка потока...")
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#CBD5E1"))
+                }
+                snap.sourceType == "radio" -> {
+                    val liveLbl = if (snap.playing) "РАДИО · В ЭФИРЕ" else "РАДИО · ПАУЗА"
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, liveLbl, 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#7DD3FC"))
                 }
                 snap.account.loggedIn -> {
                     val nm = snap.account.login.ifBlank { snap.account.fullName.ifBlank { "OK" } }
                     val plus = if (snap.account.hasPlus) " · Плюс" else ""
-                    tvHomeAuthBadge.text = "● $nm$plus"
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, "$nm$plus", 10, 5)
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#86EFAC"))
                 }
+                snap.sourceType == "soundcloud" -> {
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, "SOUNDCLOUD · ПОТОК", 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#FDBA74"))
+                }
                 else -> {
-                    tvHomeAuthBadge.text = "Нужен вход · нажмите «Плеер»"
+                    SpriteIcons.setBadge(tvHomeAuthBadge, 0, "Нужен вход · нажмите «Плеер»")
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#94A3B8"))
                 }
             }
 
+            // Progress and timer only make sense with a track; keep their space so the card doesn't jump.
+            val progressVis = if (tr != null) View.VISIBLE else View.INVISIBLE
+            pbHomeTrack.visibility = progressVis
+            tvHomeTrackTime.visibility = progressVis
+
             if (tr != null) {
                 tvHomeTrackTitle.text = tr.title
                 tvHomeTrackArtist.text = if (tr.album.isNotBlank()) "${tr.artists}  ·  ${tr.album}" else tr.artists
-                val dur = maxOf(snap.durationMs, tr.durationMs)
-                val pos = snap.positionMs.coerceAtLeast(0L)
-                pbHomeTrack.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
-                tvHomeTrackTime.text = "${formatTimeMs(pos)} / ${formatTimeMs(dur)}"
+                if (snap.sourceType == "radio") {
+                    pbHomeTrack.progress = if (snap.playing) 1000 else 0
+                    tvHomeTrackTime.text = if (snap.codecLabel.isNotBlank()) {
+                        "ПРЯМОЙ ЭФИР · ${snap.codecLabel}"
+                    } else {
+                        "ПРЯМОЙ ЭФИР"
+                    }
+                } else {
+                    val dur = maxOf(snap.durationMs, tr.durationMs)
+                    val pos = snap.positionMs.coerceAtLeast(0L)
+                    pbHomeTrack.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
+                    tvHomeTrackTime.text = "${formatTimeMs(pos)} / ${formatTimeMs(dur)}"
+                }
 
                 if (forceViews || lastTrackLiked != tr.liked) {
                     lastTrackLiked = tr.liked
@@ -3562,6 +4326,15 @@ class MainActivity : Activity() {
                 }
                 btnHomePlayPause.icon.setImageDrawable(ppIcon)
             }
+            btnHomeShuffle.root.visibility = if (snap.sourceType == "radio" || snap.sourceType == "soundcloud") View.GONE else View.VISIBLE
+            if (forceViews || lastTrackShuffle != snap.shuffle) {
+                lastTrackShuffle = snap.shuffle
+                btnHomeShuffle.root.isSelected = snap.shuffle
+                val shIcon = getDrawable(R.drawable.ic_shuffle)?.mutate()?.apply {
+                    setTint(Color.parseColor(if (snap.shuffle) "#38BDF8" else "#CBD5E1"))
+                }
+                btnHomeShuffle.icon.setImageDrawable(shIcon)
+            }
         }
     }
 
@@ -3593,24 +4366,34 @@ class MainActivity : Activity() {
     }
 
     private fun sendMusicAction(action: String) {
-        val p = StationAudioService.instance?.musicPlayer
-        if (p != null) {
-            when (action) {
-                "PLAY_PAUSE" -> p.togglePlayPause()
-                "NEXT" -> p.next()
-                "PREV" -> p.prev()
-                "LIKE" -> p.toggleLikeCurrent()
-            }
+        val svc = StationAudioService.instance
+        if (svc != null) {
+            svc.dispatchMusicAction(action)
             return
         }
         sendMusicServiceCmd("action", action)
     }
 
-    private fun launchYandexMusic(sourceView: View? = null) {
+    private fun launchRadio(sourceView: View? = null) {
+        launchWithGlassTransition(sourceView) {
+            try {
+                val i = Intent(this, RadioActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+            } catch (t: Throwable) {
+                Toast.makeText(this, "Не удалось открыть Радио: ${t.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun launchYandexMusic(sourceView: View? = null, provider: String? = null) {
         launchWithGlassTransition(sourceView) {
             try {
                 val i = Intent(this, YandexMusicActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    if (!provider.isNullOrBlank()) putExtra("provider", provider)
                 }
                 startActivity(i)
                 overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
@@ -3629,7 +4412,7 @@ class MainActivity : Activity() {
                 startActivity(i)
                 overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
             } catch (t: Throwable) {
-                Toast.makeText(this, "Не удалось открыть OPENSTATION APPS: ${t.message}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Не удалось открыть Маркет приложений: ${t.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -3664,7 +4447,10 @@ class MainActivity : Activity() {
         if (otaState in setOf("downloading", "verifying", "installing", "restarting") && !isFinishing) {
             try {
                 otaDialog?.dismiss()
-                startActivity(Intent(this, OtaProgressActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                startActivity(Intent(this, OtaProgressActivity::class.java).apply {
+                    putExtra("targetVersion", cur.optString("latestVersion", ""))
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
             } catch (_: Exception) {}
         }
         val latestVer = cur.optString("latestVersion", "")
@@ -3674,17 +4460,17 @@ class MainActivity : Activity() {
             lastOtaBtnKey = key
             when {
                 busy -> {
-                    btnOtaUpdate.text = "⏳ $pct%"
+                    SpriteIcons.setBadge(btnOtaUpdate, R.drawable.ic_sp_hourglass, "$pct%", 13, 5)
                     btnOtaUpdate.setBackgroundResource(R.drawable.bg_pill)
                     btnOtaUpdate.setTextColor(Color.parseColor("#38BDF8"))
                 }
                 avail -> {
-                    btnOtaUpdate.text = if (latestVer.isNotBlank()) "⬇ v$latestVer" else "⬇ Обновить"
+                    SpriteIcons.setBadge(btnOtaUpdate, R.drawable.ic_sp_download, if (latestVer.isNotBlank()) "v$latestVer" else "Обновить", 13, 5)
                     btnOtaUpdate.setBackgroundResource(R.drawable.bg_pill_gold)
                     btnOtaUpdate.setTextColor(Color.parseColor("#0B0F17"))
                 }
                 else -> {
-                    btnOtaUpdate.text = "⬇ OTA"
+                    SpriteIcons.setBadge(btnOtaUpdate, R.drawable.ic_sp_download, "OTA", 13, 5)
                     btnOtaUpdate.setBackgroundResource(R.drawable.bg_pill)
                     btnOtaUpdate.setTextColor(Color.parseColor("#E2E8F0"))
                 }
@@ -3706,7 +4492,7 @@ class MainActivity : Activity() {
             instBtn?.isEnabled = false
             return
         }
-        val instVer = o.optString("installedVersion", "1.2.3")
+        val instVer = o.optString("installedVersion", BuildConfig.VERSION_NAME)
         val latVer = o.optString("latestVersion", "")
         val repo = o.optString("repo", "Olegu621/OPENSTATION")
         val st = o.optString("state", "idle")
@@ -3715,6 +4501,9 @@ class MainActivity : Activity() {
         val pct = o.optInt("progressPct", 0)
         val ptxt = o.optString("progressText", "")
         val err = o.optString("error", "")
+        val lastErr = o.optString("lastError", "")
+        val effectiveErr = err.ifBlank { lastErr }
+        val launcherDaemonMismatch = OtaUiGuard.isVersionMismatch(BuildConfig.VERSION_NAME, instVer)
         val chArr = o.optJSONArray("changedComponents")
         val comps = buildString {
             if (chArr != null && chArr.length() > 0) {
@@ -3731,22 +4520,28 @@ class MainActivity : Activity() {
                 }
             }
         }
-        tv?.text = buildString {
-            append("Установлена версия: v").append(instVer).append('\n')
-            if (latVer.isNotBlank()) {
-                append("Доступно на GitHub (").append(repo).append("): v").append(latVer)
-                if (comps.isNotBlank()) append(" — ").append(comps)
-                append('\n')
-            }
-            append('\n')
-            when {
-                st == "error" -> append("✗ Ошибка: ").append(err.ifBlank { ptxt })
-                busy -> append("⏳ ").append(pct).append("% — ").append(ptxt)
-                avail -> append("✨ Доступно обновление! Ваши настройки, ключи и аккаунт сохранятся.")
-                st == "up_to_date" -> append("✓ ").append(ptxt.ifBlank { "Установлена актуальная версия" })
-                else -> append("Нажмите «Проверить обновления» для поиска новой версии.")
-            }
+        val sb = android.text.SpannableStringBuilder()
+        sb.append("Установлена версия: v").append(instVer).append('\n')
+        if (launcherDaemonMismatch) {
+            sb.append("⚠ ТВ-лаунчер v").append(BuildConfig.VERSION_NAME)
+                .append(" отличается от службы v").append(instVer).append(" — требуется обновление\n")
         }
+        if (latVer.isNotBlank()) {
+            sb.append("Доступно на GitHub (").append(repo).append("): v").append(latVer)
+            if (comps.isNotBlank()) sb.append(" — ").append(comps)
+            sb.append('\n')
+        }
+        sb.append('\n')
+        when {
+            st == "error" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_cross to " Ошибка: ${effectiveErr.ifBlank { ptxt }}"), 14))
+            busy -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_hourglass to " $pct% — $ptxt"), 14))
+            avail -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_sparkle to " Доступно обновление! Ваши настройки, ключи и аккаунт сохранятся."), 14))
+            st == "up_to_date" && launcherDaemonMismatch ->
+                sb.append("Новой версии службы нет. Для восстановления нужен пакет с совместимым ТВ-лаунчером.")
+            st == "up_to_date" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_check to " ${ptxt.ifBlank { "Установлена актуальная версия" }}"), 14))
+            else -> sb.append("Нажмите «Проверить обновления» для поиска новой версии.")
+        }
+        tv?.text = sb
         val cl = o.optString("changelog", "")
         if (cl.isNotBlank()) {
             clTv?.visibility = View.VISIBLE
@@ -3754,10 +4549,11 @@ class MainActivity : Activity() {
         } else {
             clTv?.visibility = View.GONE
         }
-        instBtn?.isEnabled = !busy && (avail || st == "up_to_date")
+        instBtn?.isEnabled = !busy && (avail || st == "up_to_date" || launcherDaemonMismatch || (st == "error" && latVer.isNotBlank()))
         instBtn?.text = when {
             busy -> "Обновление ($pct%)..."
             avail && latVer.isNotBlank() -> "Установить v$latVer"
+            launcherDaemonMismatch -> "Восстановить / переустановить"
             else -> "Переустановить с GitHub"
         }
     }
@@ -3785,7 +4581,8 @@ class MainActivity : Activity() {
         otaDialogChangelogTv = changelogTv
 
         val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("☁ Обновление прошивки")
+            .setTitle("Обновление прошивки")
+            .setIcon(R.drawable.ic_sp_cloud)
             .setView(body)
             .setPositiveButton("Установить обновление", null)
             .setNeutralButton("Проверить обновления", null)
@@ -3853,7 +4650,7 @@ class MainActivity : Activity() {
     }
 
     private fun cycleRingMode() {
-        val order = listOf("music", "rainbow", "solid", "breathe", "spinner", "off")
+        val order = StationCapabilities.ringModes
         val next = order[(order.indexOf(ringMode) + 1) % order.size]
         ringMode = next
         syncPills()
@@ -3869,7 +4666,7 @@ class MainActivity : Activity() {
     }
 
     private fun cycleOutputRoute() {
-        val order = listOf("auto", "speakers", "headphones", "hdmi", "both")
+        val order = StationCapabilities.audioRoutes
         val next = order[(order.indexOf(outputRoute) + 1) % order.size]
         outputRoute = next
         syncPills()
@@ -3878,7 +4675,7 @@ class MainActivity : Activity() {
     }
 
     private fun cycleEqPreset() {
-        val order = listOf("balanced", "bass_boost", "vocal", "night", "rock", "electronic", "flat")
+        val order = StationCapabilities.eqPresets
         val next = order[(order.indexOf(eqPreset) + 1) % order.size]
         eqPreset = next
         if (::eqWidgetController.isInitialized) {
@@ -3908,7 +4705,7 @@ class MainActivity : Activity() {
         cecState = !cecState
         val cmd = if (cecState) "standby" else "wake"
         sendCec(cmd)
-        tileCec.label.text = if (cecState) "ТВ: Выключен" else "ТВ: Включён"
+        tileCec.label.text = if (cecState) "Выключение отправлено" else "Включение отправлено"
     }
 
     private val visualizerStyles = listOf(
@@ -3934,7 +4731,7 @@ class MainActivity : Activity() {
         val (next, name) = visualizerStyles[(curIdx + 1) % visualizerStyles.size]
         LiveOrbState.visualizerStyle = next
         LiveOrbState.previewUntilMs = System.currentTimeMillis() + 8000L
-        tileVis.label.text = "Экран: $name"
+        tileVis.label.text = name
         Toast.makeText(this, "Визуализация экранчика: $name", Toast.LENGTH_SHORT).show()
         val body = JSONObject()
             .put("ledScreen", JSONObject().put("visualizerStyle", next))
@@ -4339,15 +5136,14 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val tvTitle = TextView(this).apply {
-            text = "ПРИЛОЖЕНИЯ СТАНЦИИ"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            letterSpacing = 0.06f
-            typeface = Typeface.DEFAULT_BOLD
+            text = "Приложения"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         }
         val tvSub = TextView(this).apply {
-            text = "OPENSTATION APPS закреплён первым  ·  Удерживайте OK на плитке для меню (переместить, скрыть, удалить, инфо)"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "Удерживайте OK на плитке — переместить, скрыть или удалить"
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             setPadding(0, dp(2), 0, 0)
         }
@@ -4383,7 +5179,9 @@ class MainActivity : Activity() {
             )
         }
         drawerAppsGrid = GridLayout(this).apply {
-            columnCount = 5
+            clipChildren = false
+            clipToPadding = false
+            columnCount = APP_GRID_COLUMNS
             useDefaultMargins = false
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -4394,7 +5192,11 @@ class MainActivity : Activity() {
         panel.addView(drawerScrollView)
 
         val footerHint = TextView(this).apply {
-            text = "▲ или BACK — вернуться на рабочий стол (${LiveOrbState.effectiveName()})"
+            text = SpriteIcons.makeInlineText(
+                this@MainActivity,
+                listOf(R.drawable.ic_sp_arrow_up to " или BACK — вернуться на рабочий стол (${LiveOrbState.effectiveName()})"),
+                12
+            )
             setTextColor(Color.parseColor("#64748B"))
             textSize = 11f
             gravity = Gravity.CENTER
@@ -4599,7 +5401,7 @@ class MainActivity : Activity() {
         }
 
         var firstWallpaperBtn: View? = null
-        val wallSwatches = ArrayList<Pair<String, TextView>>()
+        val wallSwatches = ArrayList<Pair<String, ImageView>>()
         val tileW = dp(220)
         LiquidGlassKit.THEMES.forEachIndexed { idx, theme ->
             val card = LinearLayout(this).apply {
@@ -4625,7 +5427,9 @@ class MainActivity : Activity() {
             }
             if (idx == 0) firstWallpaperBtn = card
 
-            val swatch = View(this).apply {
+            val swatch = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(LiquidGlassKit.loadThumbnail(this@MainActivity, theme.id, dp(56), dp(34)))
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
                     intArrayOf(
@@ -4634,10 +5438,16 @@ class MainActivity : Activity() {
                         Color.parseColor(theme.primaryHex)
                     )
                 ).apply {
-                    cornerRadius = dp(10).toFloat()
+                    cornerRadius = dp(8).toFloat()
                     setStroke(dp(1), Color.parseColor("#88FFFFFF"))
                 }
-                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, o: Outline) {
+                        o.setRoundRect(0, 0, v.width, v.height, dp(8).toFloat())
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(34)).apply {
                     marginEnd = dp(9)
                 }
             }
@@ -4662,11 +5472,12 @@ class MainActivity : Activity() {
             txtCol.addView(tvT)
             txtCol.addView(tvS)
 
-            val tvMark = TextView(this).apply {
-                text = if (theme.id == LiquidGlassKit.currentThemeId) "✓" else ""
-                setTextColor(Color.WHITE)
-                textSize = 14f
-                typeface = Typeface.DEFAULT_BOLD
+            val tvMark = ImageView(this).apply {
+                setImageResource(R.drawable.ic_sp_check)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                val sz = dp(18)
+                layoutParams = LinearLayout.LayoutParams(sz, sz)
+                visibility = if (theme.id == LiquidGlassKit.currentThemeId) View.VISIBLE else View.INVISIBLE
             }
             wallSwatches.add(theme.id to tvMark)
 
@@ -4676,7 +5487,7 @@ class MainActivity : Activity() {
             card.setOnClickListener {
                 applyWallpaperTheme(theme.id, persist = true)
                 wallSwatches.forEach { (id, badge) ->
-                    badge.text = if (id == theme.id) "✓" else ""
+                    badge.visibility = if (id == theme.id) View.VISIBLE else View.INVISIBLE
                 }
                 LiquidGlassKit.refreshGlassTree(homeCustomOverlay)
                 Toast.makeText(this, "Обои: ${theme.title}", Toast.LENGTH_SHORT).show()
@@ -4803,6 +5614,14 @@ class MainActivity : Activity() {
             actionsRow.addView(btnHidden)
         }
 
+        val btnOpenMarket = makeTextIconPill(R.drawable.ic_market_app, "Маркет", gold = false) {
+            closeHomeCustomizationMenu(immediate = true)
+            launchMarket()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply {
+                marginEnd = dp(8)
+            }
+        }
         val btnOpenDrawer = makeTextIconPill(R.drawable.ic_yaos_apps, "Приложения", gold = false) {
             closeHomeCustomizationMenu(immediate = true)
             openAppsDrawer()
@@ -4816,6 +5635,7 @@ class MainActivity : Activity() {
         }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36))
         }
+        actionsRow.addView(btnOpenMarket)
         actionsRow.addView(btnOpenDrawer)
         actionsRow.addView(btnDone)
         panel.addView(actionsRow)
@@ -4855,9 +5675,16 @@ class MainActivity : Activity() {
             homeCustomOverlay.visibility = View.GONE
             homeCustomOverlay.alpha = 0f
             homeCustomOverlay.removeAllViews()
+            overlayReturnFocus = null
             return
         }
-        focusPageControlDirect(currentPage)
+        val returnTo = overlayReturnFocus
+        overlayReturnFocus = null
+        if (returnTo != null && returnTo.isAttachedToWindow && returnTo.isShown && returnTo.isFocusable) {
+            returnTo.requestFocus()
+        } else {
+            focusPageControlDirect(currentPage)
+        }
         homeCustomOverlay.animate().cancel()
         homeCustomOverlay.animate()
             .alpha(0f)
@@ -4868,7 +5695,9 @@ class MainActivity : Activity() {
                     homeCustomOverlay.visibility = View.GONE
                     homeCustomOverlay.removeAllViews()
                     syncLayerFocusability()
-                    if (!appsDrawerOpen && !appContextOpen && !appInfoOpen && currentPage == 0) {
+                    if (!appsDrawerOpen && !appContextOpen && !appInfoOpen && currentPage == 0 &&
+                        (currentFocus == null || isViewInside(currentFocus!!, homeCustomOverlay))
+                    ) {
                         focusPageControlDirect(0)
                     }
                 }
@@ -4879,7 +5708,7 @@ class MainActivity : Activity() {
     private fun syncServiceChips() {
         if (::tvServicePersona.isInitialized) {
             val eff = LiveOrbState.effectiveName()
-            tvServicePersona.text = "🎙 Имя: $eff"
+            tvServicePersona.text = eff
         }
         if (::tvServiceTimers.isInitialized) {
             val ringing = lastRingingAlarmJson
@@ -4888,14 +5717,16 @@ class MainActivity : Activity() {
                 lastAlarmsJson?.optJSONObject(it)?.optBoolean("enabled", false) == true
             }
             val isRingingTimer = ringing?.optBoolean("isTimer", false) == true
-            tvServiceTimers.text = when {
-                ringing != null && isRingingTimer -> "⏰ Сработал таймер!"
-                ringing != null -> "🔔 Звонит будильник!"
-                tCount > 0 -> "⏱ Таймеры ($tCount) · Буд: $aEnabled"
-                aEnabled > 0 -> "⏱ Будильники ($aEnabled)"
-                else -> "⏱ Таймеры и будильники"
+            val lbl = when {
+                ringing != null && isRingingTimer -> "Сработал таймер!"
+                ringing != null -> "Звонит будильник!"
+                tCount > 0 && aEnabled > 0 -> "Таймеров: $tCount · будильников: $aEnabled"
+                tCount > 0 -> "Активных таймеров: $tCount"
+                aEnabled > 0 -> "Будильников: $aEnabled"
+                else -> "Нет активных"
             }
-            tvServiceTimers.setTextColor(Color.parseColor(if (ringing != null) "#FCA5A5" else "#E2E8F0"))
+            tvServiceTimers.text = lbl
+            tvServiceTimers.setTextColor(if (ringing != null) Color.parseColor("#FCA5A5") else UiTokens.TEXT_MUTED)
         }
     }
 
@@ -4920,8 +5751,20 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun isViewInside(v: View, ancestor: View): Boolean {
+        var p: Any? = v
+        while (p is View) {
+            if (p === ancestor) return true
+            p = p.parent
+        }
+        return false
+    }
+
     private fun presentOverlayModal(panel: View, initialFocus: View?) {
         if (!::homeCustomOverlay.isInitialized) return
+        if (!homeCustomOpen) {
+            overlayReturnFocus = currentFocus?.takeIf { !isViewInside(it, homeCustomOverlay) }
+        }
         homeCustomOverlay.removeAllViews()
         val scrim = View(this).apply {
             setBackgroundColor(Color.parseColor("#A6030711"))
@@ -4931,20 +5774,33 @@ class MainActivity : Activity() {
             )
         }
         homeCustomOverlay.addView(scrim)
-        homeCustomOverlay.addView(panel)
+        val scrollHost = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            clipChildren = false
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        // The host is centered. Centering a tall child would put its top above scrollY = 0.
+        (panel.layoutParams as? FrameLayout.LayoutParams)?.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        scrollHost.addView(panel)
+        homeCustomOverlay.addView(scrollHost)
         homeCustomOpen = true
         homeCustomOverlay.animate().cancel()
         homeCustomOverlay.visibility = View.VISIBLE
         syncLayerFocusability()
         homeCustomOverlay.alpha = 0f
-        panel.scaleX = 0.94f
-        panel.scaleY = 0.94f
+        scrollHost.scaleX = 0.94f
+        scrollHost.scaleY = 0.94f
         homeCustomOverlay.animate()
             .alpha(1f)
             .setDuration(200L)
             .setInterpolator(easeOutCubic)
             .start()
-        panel.animate()
+        scrollHost.animate()
             .scaleX(1f)
             .scaleY(1f)
             .setDuration(220L)
@@ -4984,6 +5840,27 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
+    /**
+     * Splits [pills] into horizontal rows no wider than [maxWidthPx]; a short list stays a
+     * single row (as before the voice catalogue came from the daemon).
+     */
+    private fun addWrappedModalPills(pills: List<TextView>, maxWidthPx: Int, outRows: MutableList<LinearLayout>) {
+        var row: LinearLayout? = null
+        var used = 0
+        for (p in pills) {
+            p.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            val margin = (p.layoutParams as? ViewGroup.MarginLayoutParams)?.marginEnd ?: 0
+            val w = p.measuredWidth + margin
+            if (row == null || (used > 0 && used + w > maxWidthPx)) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                outRows.add(row)
+                used = 0
+            }
+            row.addView(p)
+            used += w
+        }
+    }
+
     private fun showAssistantPersonaModal() {
         timersScreenRef = null
         val panel = makeModalGlassPanel(690)
@@ -5012,7 +5889,9 @@ class MainActivity : Activity() {
         fun refreshHighlights() {
             val preset = listOf("Алиса", "Джарвис", "Пятница", "Макс")
                 .firstOrNull { it.equals(assistantNameState, ignoreCase = true) }
-            nameMap["custom"]?.text = if (preset == null) "✏ $assistantNameState" else "✏ Своё имя"
+            nameMap["custom"]?.let {
+                SpriteIcons.setBadge(it, R.drawable.ic_sp_edit, if (preset == null) assistantNameState else "Своё имя", 14, 5)
+            }
             nameMap.forEach { (k, tv) ->
                 val sel = (k == (preset ?: "custom"))
                 tv.isSelected = sel
@@ -5049,12 +5928,13 @@ class MainActivity : Activity() {
             assistantNameState = clean
             val patch = JSONObject().put("name", clean)
             val wantMale = AssistantPersonalities.isLikelyMaleName(clean)
-            val curIsMale = AssistantPersonalities.isMaleVoice(assistantVoiceState)
+            val curIsMale = AssistantPersonalities.isMaleVoice(assistantVoiceState, assistantProviderState)
             if (wantMale != curIsMale) {
-                assistantVoiceState = AssistantPersonalities.defaultVoiceForName(clean)
-                patch.put("voiceName", assistantVoiceState)
+                assistantVoiceState = AssistantPersonalities.defaultVoiceForName(clean, assistantProviderState)
+                assistantVoiceGenderState = assistantVoiceOptions.firstOrNull { it.id == assistantVoiceState }?.gender.orEmpty()
+                patch.put(AssistantPersonalities.voiceKey(assistantProviderState), assistantVoiceState)
             }
-            LiveOrbState.updateAssistantPersona(assistantNameState, assistantVoiceState)
+            LiveOrbState.updateAssistantPersona(assistantNameState, assistantVoiceState, assistantVoiceGenderState)
             renderOrbAssistantUi()
             syncServiceChips()
             refreshHighlights()
@@ -5063,6 +5943,11 @@ class MainActivity : Activity() {
         }
 
         panel.addView(makeModalSubHeading("Ключевое слово отклика (Wake Word)"))
+        val nameScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
         val nameRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         var firstFocusView: View? = null
         listOf("Алиса", "Джарвис", "Пятница", "Макс").forEachIndexed { idx, n ->
@@ -5073,7 +5958,7 @@ class MainActivity : Activity() {
             nameMap[n] = pill
             nameRow.addView(pill)
         }
-        val customBtn = makeModalChoicePill("✏ Своё имя", false) {
+        val customBtn = makeModalChoicePill("Своё имя", false) {
             val et = EditText(this).apply {
                 hint = "Например: Алиса, Джарвис, Ника..."
                 setText(assistantNameState)
@@ -5092,7 +5977,8 @@ class MainActivity : Activity() {
         }
         nameMap["custom"] = customBtn
         nameRow.addView(customBtn)
-        panel.addView(nameRow)
+        nameScroll.addView(nameRow)
+        panel.addView(nameScroll)
 
         wakeHeading = makeModalSubHeading("Слово активации (штатный споттер, для имени «Алиса»)")
         panel.addView(wakeHeading)
@@ -5114,33 +6000,41 @@ class MainActivity : Activity() {
         }
         panel.addView(wakeRow)
 
-        panel.addView(makeModalSubHeading("Голос ассистента (Gemini Live TTS)"))
-        val voiceRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
-            "Aoede" to "Aoede (жен.)",
-            "Kore" to "Kore (жен.)",
-            "Leda" to "Leda (живой)",
-            "Puck" to "Puck (муж.)",
-            "Charon" to "Charon (глуб.)",
-            "Fenrir" to "Fenrir (энерг.)"
-        ).forEach { (id, lbl) ->
+        panel.addView(makeModalSubHeading("Голос ассистента"))
+        val voiceOptions = AssistantPersonalities.voicesFor(
+            assistantProviderState,
+            assistantVoiceOptions,
+            fallbackGemini = AssistantPersonalities.geminiModalVoices
+        )
+        val voicePills = ArrayList<TextView>()
+        voiceOptions.forEach { opt ->
+            val id = opt.id
+            val lbl = opt.label.ifBlank { id }
             val pill = makeModalChoicePill(lbl, id == assistantVoiceState) {
                 assistantVoiceState = id
-                LiveOrbState.updateAssistantPersona(assistantNameState, id)
+                assistantVoiceGenderState = opt.gender
+                LiveOrbState.updateAssistantPersona(assistantNameState, id, opt.gender)
                 renderOrbAssistantUi()
                 refreshHighlights()
                 postAsync(
                     "http://127.0.0.1:8080/api/config",
-                    JSONObject().put("assistant", JSONObject().put("voiceName", id)).toString()
+                    JSONObject().put("assistant", JSONObject().put(AssistantPersonalities.voiceKey(assistantProviderState), id)).toString()
                 )
                 Toast.makeText(this, "Голос: $lbl", Toast.LENGTH_SHORT).show()
             }
             voiceMap[id] = pill
-            voiceRow.addView(pill)
+            voicePills.add(pill)
         }
-        panel.addView(voiceRow)
+        val voiceRows = ArrayList<LinearLayout>()
+        addWrappedModalPills(voicePills, dp(690) - dp(44), voiceRows)
+        voiceRows.forEach { panel.addView(it) }
 
         panel.addView(makeModalSubHeading("Характер ответов"))
+        val promptScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
         val promptRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         AssistantPersonalities.presets.forEach { (key, label, fullPrompt) ->
             val pill = makeModalChoicePill(label, key == curPromptKey) {
@@ -5156,7 +6050,8 @@ class MainActivity : Activity() {
             promptMap[key] = pill
             promptRow.addView(pill)
         }
-        panel.addView(promptRow)
+        promptScroll.addView(promptRow)
+        panel.addView(promptScroll)
 
         refreshHighlights()
 
@@ -5210,11 +6105,11 @@ class MainActivity : Activity() {
             "launcher" to "Домой (ТВ)",
             "none" to "Ничего"
         )
-        val baseCycle = listOf("play_pause", "next", "prev", "assistant", "stop_alarm", "mic_mute", "led_cycle", "bt_toggle", "none")
-        val longCycle = listOf("next", "prev", "play_pause", "push_to_talk", "stop_alarm", "mic_mute", "led_cycle", "none")
+        val baseCycle = StationCapabilities.inputActions
+        val longCycle = (StationCapabilities.inputActions.filter { it != "none" } + listOf("push_to_talk", "none")).distinct()
 
         lateinit var pillEcho: TextView
-        fun addCycleRow(title: String, getter: () -> String, setter: (String) -> Unit, field: String, allowPtt: Boolean = false) {
+        fun addCycleRow(title: CharSequence, getter: () -> String, setter: (String) -> Unit, field: String, allowPtt: Boolean = false) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -5252,15 +6147,15 @@ class MainActivity : Activity() {
             }
         }
         echoRow.addView(TextView(this).apply {
-            text = "Перебивание Алисы (VQE Echo Guard)"
+            text = "Защита от эха (игнорировать свой голос)"
             setTextColor(Color.WHITE)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        pillEcho = makeModalChoicePill(if (astEchoGuardState) "Умное Вкл" else "Прямое Вкл", true) {
+        pillEcho = makeModalChoicePill(if (astEchoGuardState) "Вкл" else "Выкл", true) {
             astEchoGuardState = !astEchoGuardState
-            pillEcho.text = if (astEchoGuardState) "Умное Вкл" else "Прямое Вкл"
+            pillEcho.text = if (astEchoGuardState) "Вкл" else "Выкл"
             postAsync(
                 "http://127.0.0.1:8080/api/config",
                 JSONObject().put("assistant", JSONObject().put("echoGuard", astEchoGuardState)).toString()
@@ -5269,12 +6164,57 @@ class MainActivity : Activity() {
         echoRow.addView(pillEcho)
         panel.addView(echoRow)
 
+        val bargeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        bargeRow.addView(TextView(this).apply {
+            text = "Голосовое перебивание"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        lateinit var pillBarge: TextView
+        val bargeModes = listOf("commands", "off", "full")
+        val bargeLabels = arrayOf("По имени и командам", "Выключено", "На любую речь (бэта)")
+        fun bargeLabel() = bargeLabels[bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)]
+        pillBarge = makeModalChoicePill(bargeLabel(), true) {
+            AlertDialog.Builder(this)
+                .setTitle("Голосовое перебивание")
+                .setSingleChoiceItems(bargeLabels, bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)) { dialog, which ->
+                    astVoiceBargeInMode = bargeModes[which]
+                    pillBarge.text = bargeLabel()
+                    postAsync(
+                        "http://127.0.0.1:8080/api/config",
+                        JSONObject().put("assistant", JSONObject().put("voiceBargeInMode", astVoiceBargeInMode)).toString()
+                    )
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
+        bargeRow.addView(pillBarge)
+        panel.addView(bargeRow)
+
         addCycleRow("Пульт: Алиса (1 нажатие)", { remoteShortState }, { remoteShortState = it }, "remoteShort")
         addCycleRow("Пульт: Алиса (2x тап)", { remoteDoubleState }, { remoteDoubleState = it }, "remoteDouble")
         addCycleRow("Пульт: Алиса (удержание)", { remoteLongState }, { remoteLongState = it }, "remoteLong", allowPtt = true)
         addCycleRow("Пульт: Play/Pause (2x тап)", { remotePlayDoubleState }, { remotePlayDoubleState = it }, "remotePlayDouble")
-        addCycleRow("Пульт: ◄ (удержание)", { remoteLeftLongState }, { remoteLeftLongState = it }, "remoteLeftLong")
-        addCycleRow("Пульт: ► (удержание)", { remoteRightLongState }, { remoteRightLongState = it }, "remoteRightLong")
+        addCycleRow(
+            SpriteIcons.makeInlineText(this, listOf(0 to "Пульт: ", R.drawable.ic_sp_arrow_left to " (удержание)"), 13),
+            { remoteLeftLongState },
+            { remoteLeftLongState = it },
+            "remoteLeftLong"
+        )
+        addCycleRow(
+            SpriteIcons.makeInlineText(this, listOf(0 to "Пульт: ", R.drawable.ic_sp_arrow_right to " (удержание)"), 13),
+            { remoteRightLongState },
+            { remoteRightLongState = it },
+            "remoteRightLong"
+        )
         addCycleRow("Пульт: Назад (удержание)", { remoteBackLongState }, { remoteBackLongState = it }, "remoteBackLong")
 
         val footer = LinearLayout(this).apply {
@@ -5298,6 +6238,134 @@ class MainActivity : Activity() {
         footer.addView(btnDone)
         panel.addView(footer)
         presentOverlayModal(panel, pillEcho)
+    }
+
+    private fun showKeyboardModal() {
+        timersScreenRef = null
+        val panel = makeModalGlassPanel(620)
+        panel.addView(TextView(this).apply {
+            text = "ВИРТУАЛЬНАЯ КЛАВИАТУРА"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            letterSpacing = 0.05f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        panel.addView(TextView(this).apply {
+            text = "Экранная клавиатура OpenStation для поиска и ввода текста с пульта ДУ в любом ТВ-приложении."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        val tvStatus = TextView(this).apply {
+            text = "Проверяю состояние клавиатуры…"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 13f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.parseColor("#18FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        panel.addView(tvStatus)
+
+        fun applyStatusJson(obj: JSONObject?) {
+            if (obj == null) {
+                val cur = try { Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD).orEmpty() } catch (_: Throwable) { "" }
+                tvStatus.text = "Текущая клавиатура: ${cur.ifBlank { "не выбрана" }}\nПоказ с пультом: локальная проверка"
+                return
+            }
+            val inst = obj.optBoolean("installed", false)
+            val en = obj.optBoolean("enabled", false)
+            val sel = obj.optBoolean("selected", false)
+            val hard = obj.optBoolean("showWithHardKeyboard", false)
+            val def = obj.optString("defaultIme", "")
+            val stateLine = when {
+                !inst -> "OpenStation Клавиатура не найдена (нажмите «Включить» или обновите прошивку через OTA)"
+                sel && en && hard -> "Активна: OpenStation Клавиатура (отображается с пультом и виртуальным пультом)"
+                else -> "Установлена, но требует активации (сейчас: ${def.ifBlank { "не выбрана" }})"
+            }
+            tvStatus.text = "$stateLine\nВключена: ${if (en) "да" else "нет"} · По умолчанию: ${if (sel) "да" else "нет"} · При пульте: ${if (hard) "да" else "нет"}"
+        }
+
+        fun queryImeStatus(activate: Boolean) {
+            thread(isDaemon = true) {
+                var parsed: JSONObject? = null
+                try {
+                    val conn = (java.net.URL("http://127.0.0.1:8080/api/system/ime").openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = 1500
+                        readTimeout = if (activate) 8000 else 2000
+                        requestMethod = if (activate) "POST" else "GET"
+                        if (activate) {
+                            doOutput = true
+                            setRequestProperty("Content-Type", "application/json")
+                            outputStream.use { it.write("{}".toByteArray()) }
+                        }
+                    }
+                    val code = conn.responseCode
+                    val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }
+                    conn.disconnect()
+                    if (!body.isNullOrBlank()) parsed = JSONObject(body)
+                } catch (_: Throwable) {}
+                runOnUiThread {
+                    applyStatusJson(parsed)
+                    if (activate && parsed != null) {
+                        val ok = parsed.optBoolean("ok", false)
+                        Toast.makeText(
+                            this,
+                            if (ok) "Клавиатура OpenStation активирована" else "OpenStationIME не установлена — запустите OTA-восстановление",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+
+        lateinit var btnActivate: TextView
+        btnActivate = makeModalChoicePill("Включить OpenStation Клавиатуру", true) {
+            tvStatus.text = "Активация OpenStation Клавиатуры…"
+            queryImeStatus(activate = true)
+        }
+        val rowActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        rowActions.addView(btnActivate)
+        val btnSysIme = makeModalChoicePill("Язык и ввод ТВ", false) {
+            closeHomeCustomizationMenu()
+            openSettingsIntent(Settings.ACTION_INPUT_METHOD_SETTINGS, "com.android.tv.settings")
+        }
+        (btnSysIme.layoutParams as? LinearLayout.LayoutParams ?: LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )).apply { marginStart = dp(8) }.also { btnSysIme.layoutParams = it }
+        rowActions.addView(btnSysIme)
+        panel.addView(rowActions)
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        val btnDone = TextView(this).apply {
+            text = "Готово"
+            setTextColor(Color.parseColor("#090D16"))
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            setBackgroundResource(R.drawable.bg_pill_gold)
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { closeHomeCustomizationMenu() }
+        }
+        footer.addView(btnDone)
+        panel.addView(footer)
+        presentOverlayModal(panel, btnActivate)
+        queryImeStatus(activate = false)
     }
 
     private fun showTimersModal() {
@@ -5581,7 +6649,7 @@ class MainActivity : Activity() {
 
     private fun startReorderMode(app: AppEntry) {
         if (app.pkg == PKG_OPENSTATION_APPS) {
-            Toast.makeText(this, "OPENSTATION APPS всегда закреплён первым", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Маркет приложений всегда закреплён первым", Toast.LENGTH_SHORT).show()
             return
         }
         reorderingPkg = app.pkg
@@ -5623,7 +6691,7 @@ class MainActivity : Activity() {
 
     private fun hideAppPackage(app: AppEntry) {
         if (app.pkg == PKG_OPENSTATION_APPS) {
-            Toast.makeText(this, "Нельзя скрыть OPENSTATION APPS", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Нельзя скрыть Маркет приложений", Toast.LENGTH_SHORT).show()
             return
         }
         val hidden = getHiddenAppPackages()
@@ -5703,6 +6771,7 @@ class MainActivity : Activity() {
         for (pkg in hidden) {
             val lbl = when (pkg) {
                 PKG_YANDEX_MUSIC -> "Музыка"
+                PKG_RADIO -> "Радио"
                 else -> try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (_: Throwable) { pkg }
             }
             val row = makeTextIconPill(R.drawable.ic_yaos_apps, "Вернуть: $lbl", gold = false) {
@@ -5802,13 +6871,17 @@ class MainActivity : Activity() {
 
         val details = ArrayList<Pair<String, String>>()
         if (app.pkg == PKG_OPENSTATION_APPS) {
-            details.add("Модуль" to "OPENSTATION APPS (Каталог ТВ и установка APK)")
+            details.add("Модуль" to "Маркет приложений (OPENSTATION APPS · Каталог ТВ и APK)")
             details.add("Версия" to fwVer)
             details.add("Позиция" to "Закреплён #1 в списке приложений")
         } else if (app.pkg == PKG_YANDEX_MUSIC) {
             details.add("Модуль" to "Нативный Hi-Fi плеер Яндекс Музыки")
             details.add("Версия" to fwVer)
             details.add("Режим" to "Винил · Моя волна · DSP 10-band")
+        } else if (app.pkg == PKG_RADIO) {
+            details.add("Модуль" to "Встроенный плеер Интернет-радио")
+            details.add("Версия" to fwVer)
+            details.add("Режим" to "ICY метаданные · Каталог Radio-Browser · Свои URL")
         } else {
             try {
                 val pi = packageManager.getPackageInfo(app.pkg, 0)
@@ -5818,7 +6891,9 @@ class MainActivity : Activity() {
                     val f = java.io.File(ai.sourceDir)
                     if (f.exists()) String.format(Locale.US, "%.1f МБ", f.length() / (1024f * 1024f)) else "—"
                 } catch (_: Throwable) { "—" }
-                details.add("Версия" to "${pi.versionName ?: "—"} (${pi.longVersionCode})")
+                @Suppress("DEPRECATION")
+                val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+                details.add("Версия" to "${pi.versionName ?: "—"} ($versionCode)")
                 details.add("Тип" to if (isSys) "Системный пакет" else "Установленное APK")
                 details.add("Формат" to if (app.leanback) "Android TV (Leanback)" else "Обычное Android")
                 details.add("Target SDK" to "API ${ai.targetSdkVersion}")
@@ -5903,7 +6978,7 @@ class MainActivity : Activity() {
         fun restoreFocusAfterInfo() {
             if (homeCustomOpen) {
                 homeCustomOverlay.requestFocus(View.FOCUS_DOWN)
-            } else if (prevPkg != null && (appsDrawerOpen || currentPage == 1)) {
+            } else if (prevPkg != null && (appsDrawerOpen || currentPage == 2)) {
                 focusAppTileByPkg(prevPkg)
             }
         }
@@ -6023,7 +7098,7 @@ class MainActivity : Activity() {
             if (::eqWidgetController.isInitialized && eqWidgetController.isAdjusting()) return false
             return true
         }
-        if (currentPage == 1 && findAppForView(focused) != null) return true
+        if (currentPage == 2 && (findAppForView(focused) != null || findPluginForView(focused) != null)) return true
         return false
     }
 
@@ -6035,10 +7110,15 @@ class MainActivity : Activity() {
             showAnchoredAppMenu(app, anchor ?: currentFocus ?: return)
             return
         }
-        if (currentPage == 1) {
+        if (currentPage == 2) {
             val app = findAppForView(anchor ?: currentFocus)
             if (app != null) {
                 showAnchoredAppMenu(app, anchor ?: currentFocus ?: return)
+                return
+            }
+            val plugin = findPluginForView(anchor ?: currentFocus)
+            if (plugin != null) {
+                showPluginDetails(plugin)
                 return
             }
         }
@@ -6047,9 +7127,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun findPluginForView(v: View?): PluginItem? {
+        val id = (v?.tag as? String)?.takeIf { it.startsWith("plugin:") }?.removePrefix("plugin:") ?: return null
+        return pluginItemsById[id]
+    }
+
     private fun findAppForView(v: View?): AppEntry? {
         val pkg = v?.tag as? String ?: return null
         return activeAppEntries.firstOrNull { it.pkg == pkg }
+    }
+
+    private fun findLastFocusableIn(root: ViewGroup): View? {
+        for (i in root.childCount - 1 downTo 0) {
+            val child = root.getChildAt(i) ?: continue
+            if (child.visibility != View.VISIBLE) continue
+            if (child is ViewGroup) {
+                findLastFocusableIn(child)?.let { return it }
+            }
+            if (child.isFocusable) return child
+        }
+        return null
     }
 
     private fun focusFirstVisibleHomeWidget(): Boolean {

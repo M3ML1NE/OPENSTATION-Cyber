@@ -1,41 +1,41 @@
 {
-    "name": "OpenStation Max Service ROM",
-    "device": "yandexstation_2",
-    "version": "1.6.43",
-    "buildTimeUtc": "2026-11-27T20:00:03Z",
-    "baseSource": "YAOSX 1.99",
-    "partitions": [
-        "vbmeta",
-        "vendor",
-        "system",
-        "logo"
-    ],
-    "files": {
-        "vbmeta": {
-            "fileName": "vbmeta.img",
-            "size": 2097152,
-            "sha256": "9b5a0a3e9854d7ab67cf838e03a713063cbcb0727c253f6cb4bceaab3045efaa"
-        },
-        "vendor": {
-            "fileName": "vendor.img",
-            "size": 536870912,
-            "sha256": "21a1876c62c3d83a504d6cc38c0417d0a2662be8d1c3d9812646cbe5bc825834"
-        },
-        "system": {
-            "fileName": "system.img",
-            "size": 1551892480,
-            "sha256": "a37ca411fc36de039ac1ae42cae918149e0f1b588380880b2f4a2fa94116acef"
-        },
-        "logo": {
-            "fileName": "logo.img",
-            "size": 2252608,
-            "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444"
-        }
+  "name": "OpenStation Max Service ROM",
+  "device": "yandexstation_2",
+  "version": "1.6.73",
+  "buildTimeUtc": "2026-12-09T12:19:33Z",
+  "baseSource": "YAOSX 1.99",
+  "partitions": [
+    "vbmeta",
+    "vendor",
+    "system",
+    "logo"
+  ],
+  "files": {
+    "vbmeta": {
+      "fileName": "vbmeta.img",
+      "size": 2097152,
+      "sha256": "9b5a0a3e9854d7ab67cf838e03a713063cbcb0727c253f6cb4bceaab3045efaa"
     },
-    "archive": {
-        "fileName": "OpenStationMax-ROM-v1.6.43.zip",
-        "size": 750787996,
-        "sha256": "35dc0e8a160e2256c6aa0e12335f1dcd99985d4138a4e69d0a1e80b8d902c441",
-        "tag": "v1.6.43-rom"
+    "vendor": {
+      "fileName": "vendor.img",
+      "size": 536870912,
+      "sha256": "d5b2f69723711769b020113ef5ecf82155fe30ff168cc2ed2d8a57599fe14c2f"
+    },
+    "system": {
+      "fileName": "system.img",
+      "size": 1551892480,
+      "sha256": "a8ee351d4562322698319ff395e10f330fd320306ddef85df7025e428cb14bbf"
+    },
+    "logo": {
+      "fileName": "logo.img",
+      "size": 2252608,
+      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444"
     }
+  },
+  "archive": {
+    "fileName": "OpenStationMax-ROM-v1.6.73.zip",
+    "size": 706717550,
+    "sha256": "d7039f9ebf635672ee036fd95fe90a994eeddad81910b911b5a9aaa48e6c36a8",
+    "tag": "v1.6.73-rom"
+  }
 }

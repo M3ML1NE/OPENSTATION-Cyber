@@ -1,17 +1,32 @@
 #include "hw/uinput_keys.hpp"
+#include "hw/safe_mode_keys.hpp"
 #include "utils/logger.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 namespace openstation {
 
 namespace {
+// Latches once Android has booted; until then safe-mode keys must not be synthesised.
+bool android_boot_completed_latched() {
+    static std::atomic<bool> done{false};
+    if (done.load(std::memory_order_relaxed)) return true;
+    char boot[PROP_VALUE_MAX] = {};
+    if (__system_property_get("sys.boot_completed", boot) > 0 && strcmp(boot, "1") == 0) {
+        done.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 constexpr int SUPPORTED_KEYS[] = {
     KEY_BACK, KEY_HOMEPAGE, KEY_MENU, KEY_ENTER, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT,
     KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_POWER, KEY_WAKEUP, KEY_SLEEP, KEY_PLAYPAUSE,
@@ -87,13 +102,18 @@ bool UinputKeys::emit(unsigned short type, unsigned short code, int val) {
 }
 
 bool UinputKeys::send_key(int linux_keycode) {
+    if (!synthetic_key_allowed(linux_keycode, android_boot_completed_latched())) {
+        // A held VOLUME_DOWN / DPAD_CENTER / MENU while system_server boots means safe mode.
+        LOGW("Uinput", "Key %d held back: Android is still booting (safe-mode guard)", linux_keycode);
+        return false;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ < 0) return false;
     bool ok = emit(EV_KEY, static_cast<unsigned short>(linux_keycode), 1);
-    emit(EV_SYN, SYN_REPORT, 0);
+    ok &= emit(EV_SYN, SYN_REPORT, 0);
     usleep(12000);
     ok &= emit(EV_KEY, static_cast<unsigned short>(linux_keycode), 0);
-    emit(EV_SYN, SYN_REPORT, 0);
+    ok &= emit(EV_SYN, SYN_REPORT, 0);
     return ok;
 }
 

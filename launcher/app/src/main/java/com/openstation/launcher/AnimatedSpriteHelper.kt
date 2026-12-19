@@ -2,6 +2,7 @@ package com.openstation.launcher
 
 import android.content.Context
 import android.graphics.ImageDecoder
+import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -24,7 +25,7 @@ object AnimatedSpriteHelper {
 
     private class SpriteEntry(
         val resId: Int,
-        val drawable: AnimatedImageDrawable
+        val drawable: Drawable
     )
 
     private val entries = WeakHashMap<ImageView, SpriteEntry>()
@@ -49,6 +50,16 @@ object AnimatedSpriteHelper {
         return context.getDrawable(resId)
     }
 
+    private val attachmentListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {
+            if (v is ImageView) entries[v]?.let { syncView(v, it.drawable) }
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {
+            if (v is ImageView) (entries[v]?.drawable as? Animatable)?.stop()
+        }
+    }
+
     fun attach(view: ImageView, resId: Int) {
         val prev = entries[view]
         if (prev != null && prev.resId == resId) {
@@ -58,7 +69,7 @@ object AnimatedSpriteHelper {
             syncView(view, prev.drawable)
             return
         }
-        prev?.drawable?.stop()
+        (prev?.drawable as? Animatable)?.stop()
 
         val d = loadDrawable(view.context, resId, autoStart = false)
         view.setImageDrawable(d)
@@ -67,22 +78,14 @@ object AnimatedSpriteHelper {
             entries[view] = SpriteEntry(resId, d)
             if (isNewView) {
                 attachedViews.add(WeakReference(view))
-                view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                    override fun onViewAttachedToWindow(v: View) {
-                        val entry = entries[view] ?: return
-                        syncView(view, entry.drawable)
-                    }
-
-                    override fun onViewDetachedFromWindow(v: View) {
-                        entries[view]?.drawable?.stop()
-                    }
-                })
+                view.addOnAttachStateChangeListener(attachmentListener)
             }
             view.post {
                 entries[view]?.let { syncView(view, it.drawable) }
             }
-        } else {
-            entries.remove(view)
+        } else if (entries.remove(view) != null) {
+            view.removeOnAttachStateChangeListener(attachmentListener)
+            attachedViews.removeAll { it.get() == null || it.get() === view }
         }
     }
 
@@ -110,7 +113,8 @@ object AnimatedSpriteHelper {
         syncAll()
     }
 
-    private fun syncView(view: ImageView, drawable: AnimatedImageDrawable) {
+    private fun syncView(view: ImageView, drawable: Drawable) {
+        if (drawable !is Animatable) return
         val shouldAnimate = view.drawable === drawable &&
             globalWindowActive &&
             view.isAttachedToWindow &&

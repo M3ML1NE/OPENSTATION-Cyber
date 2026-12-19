@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 2,
+  "apiVersion": 3,
+  "id": "live-personas",
+  "name": "Студия живых персонажей",
+  "version": "1.0.0",
+  "author": "OpenStation",
+  "category": "Ассистент",
+  "icon": "/sprites/plugin.svg",
+  "uiMode": "personas",
+  "builtin": true,
+  "description": "Живые ИИ-персонажи на Gemini Live: 30 голосов, характер, эмоции, LED-лицо, приветствие и память беседы.",
+  "assistantHint": "Скажи «смени персонажа на Джарвиса», «позови Макса» или «следующий».",
+  "permissions": [
+    "assistant.profile",
+    "assistant.announce",
+    "assistant.preview",
+    "led.animation",
+    "led.indicator",
+    "storage.kv"
+  ],
+  "settingsSchema": [
+    { "key": "activePersona", "label": "Активный персонаж", "type": "text", "default": "alice_live" },
+    { "key": "humanSpeech", "label": "Живая речь", "type": "bool", "default": true },
+    { "key": "affectiveDialog", "label": "Эмоциональный диалог", "type": "bool", "default": true },
+    { "key": "sessionMemory", "label": "Память беседы", "type": "bool", "default": true },
+    { "key": "keepWakeWordOnSwitch", "label": "Не менять слово активации", "type": "bool", "default": true },
+    { "key": "followUpSec", "label": "Пауза диалога, сек", "type": "number", "default": 8 }
+  ],
+  "actions": [
+    { "id": "select", "label": "Включить персонажа", "runner": { "type": "native" } },
+    { "id": "preview", "label": "Прослушать голос", "runner": { "type": "native" } },
+    { "id": "greet", "label": "Поприветствовать", "runner": { "type": "native" } },
+    { "id": "next_persona", "label": "Следующий персонаж", "runner": { "type": "native" } },
+    { "id": "save_persona", "label": "Сохранить своего персонажа", "runner": { "type": "native" } },
+    { "id": "delete_persona", "label": "Удалить своего персонажа", "runner": { "type": "native" } },
+    { "id": "reset", "label": "Сбросить к встроенным", "runner": { "type": "native" } }
+  ],
+  "tools": [
+    {
+      "name": "switch_persona",
+      "description": "Переключить живого персонажа по ID, имени или русскому алиасу.",
+      "parameters": {
+        "persona": { "type": "STRING", "description": "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик" },
+        "apply_visuals": { "type": "BOOLEAN", "description": "Показать LED-лицо персонажа (по умолчанию true)" }
+      },
+      "required": ["persona"],
+      "runner": { "type": "native" }
+    },
+    {
+      "name": "list_personas",
+      "description": "Показать список живых персонажей и активного персонажа.",
+      "parameters": {},
+      "runner": { "type": "native" }
+    },
+    {
+      "name": "set_face_style",
+      "description": "Сменить LED-лицо персонажа: classic, humanoid или cyber_demon.",
+      "parameters": {
+        "style": { "type": "STRING", "description": "classic | humanoid | cyber_demon" }
+      },
+      "runner": { "type": "native" }
+    }
+  ],
+  "voiceCommands": [
+    { "phrases": ["алиса", "алису", "включи алису", "смени персонажа на алису", "позови алису"], "actionId": "select", "args": { "persona": "alice_live", "greet": true } },
+    { "phrases": ["джарвис", "джарвиса", "включи джарвиса", "смени персонажа на джарвиса", "позови джарвиса"], "actionId": "select", "args": { "persona": "jarvis", "greet": true } },
+    { "phrases": ["демон", "демона", "кибер демон", "включи демона", "позови демона"], "actionId": "select", "args": { "persona": "cyber_demon", "greet": true } },
+    { "phrases": ["макс", "макса", "включи макса", "позови макса"], "actionId": "select", "args": { "persona": "bro_max", "greet": true } },
+    { "phrases": ["лиза", "лизу", "включи лизу", "позови лизу"], "actionId": "select", "args": { "persona": "liza_soul", "greet": true } },
+    { "phrases": ["комик", "комика", "включи комика", "позови комика"], "actionId": "select", "args": { "persona": "standup", "greet": true } },
+    { "phrases": ["следующий", "следующий персонаж", "другой персонаж", "смени персонажа"], "actionId": "next_persona" }
+  ]
+}

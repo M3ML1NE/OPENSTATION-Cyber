@@ -326,12 +326,16 @@ try {
     $defaultCfgJson = (($defaultCfgObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
     [System.IO.File]::WriteAllText((Join-Path $StageDir "config.default.json"), $defaultCfgJson, [System.Text.UTF8Encoding]::new($false))
 
-    # Разрешение RECORD_AUDIO по умолчанию для предустановленного OpenStationLauncher в /system/app/
+    # Разрешения по умолчанию для предустановленного OpenStationLauncher в /system/app/
     $defaultPermsXml = @'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
 <exceptions>
     <exception package="com.openstation.launcher">
         <permission name="android.permission.RECORD_AUDIO" fixed="false"/>
+        <permission name="android.permission.ACCESS_FINE_LOCATION" fixed="false"/>
+        <permission name="android.permission.ACCESS_COARSE_LOCATION" fixed="false"/>
+        <permission name="android.permission.READ_EXTERNAL_STORAGE" fixed="false"/>
+        <permission name="android.permission.WRITE_EXTERNAL_STORAGE" fixed="false"/>
     </exception>
 </exceptions>
 '@ -replace "`r`n", "`n"
@@ -345,6 +349,12 @@ try {
     # - На старте убирает Setup/FallbackHome, держит ADB USB ConfigFS (0x4e40) + TCP 5555, задаёт права/IME/Launcher и стартует openstationd
     $rcBlock = @'
 # --- OPENSTATION DAEMON START ---
+export ANDROID_DATA=${ANDROID_DATA:-/data}
+export ANDROID_ROOT=${ANDROID_ROOT:-/system}
+export ANDROID_ASSETS=${ANDROID_ASSETS:-/system/app}
+export ANDROID_STORAGE=${ANDROID_STORAGE:-/storage}
+export EXTERNAL_STORAGE=${EXTERNAL_STORAGE:-/sdcard}
+export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
 (
   ver_gt() {
     a="$1"
@@ -381,14 +391,25 @@ try {
     [ -n "$ROM_VER" ] || ROM_VER="1.2.3"
 
     DATA_VER=""
-    if [ -x "$OS_DATA/openstationd" ]; then
+    if [ -x "$OS_DATA/openstationd" ] && [ -s "$OS_DATA/openstationd" ]; then
       DATA_VER=$(LD_LIBRARY_PATH="$OS_DATA/lib:/vendor/lib64:/system/lib64" "$OS_DATA/openstationd" --version 2>/dev/null | head -n 1 | sed 's/^openstationd[ ]*//' | tr -d ' \r\n')
     fi
 
     NEED_SEED_BIN=0
-    if [ ! -x "$OS_DATA/openstationd" ]; then
-      NEED_SEED_BIN=1
-    elif [ -n "$DATA_VER" ] && ver_gt "$ROM_VER" "$DATA_VER"; then
+    if [ ! -x "$OS_DATA/openstationd" ] || [ ! -s "$OS_DATA/openstationd" ] || [ -z "$DATA_VER" ]; then
+      PREV_VER=""
+      if [ -x "$OS_DATA/openstationd.prev" ] && [ -s "$OS_DATA/openstationd.prev" ]; then
+        PREV_VER=$(LD_LIBRARY_PATH="$OS_DATA/lib:/vendor/lib64:/system/lib64" "$OS_DATA/openstationd.prev" --version 2>/dev/null | head -n 1 | sed 's/^openstationd[ ]*//' | tr -d ' \r\n')
+      fi
+      if [ -n "$PREV_VER" ]; then
+        cp -f "$OS_DATA/openstationd.prev" "$OS_DATA/openstationd.new"
+        chmod 755 "$OS_DATA/openstationd.new"
+        mv -f "$OS_DATA/openstationd.new" "$OS_DATA/openstationd"
+      else
+        rm -f "$OS_DATA/openstationd.prev" 2>/dev/null || true
+        NEED_SEED_BIN=1
+      fi
+    elif ver_gt "$ROM_VER" "$DATA_VER"; then
       NEED_SEED_BIN=1
     fi
 
@@ -721,15 +742,38 @@ try {
         pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true
         pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
         pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
+        pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true
+        pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true
         appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true
         appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true
         appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true
+        appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true
+        appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true
+        appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true
         appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
+        settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true
+        ime_attempt=0
+        while [ $ime_attempt -lt 8 ]; do
+          ime_all=$(ime list -a -s 2>/dev/null || true)
+          case "$ime_all" in
+            *com.openstation.ime/.OpenStationImeService*) break ;;
+          esac
+          ime_attempt=$((ime_attempt + 1))
+          sleep 1
+        done
         ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true
         cur_ime=$(settings get secure default_input_method 2>/dev/null | tr -d '\r\n')
-        if [ ! -f /data/local/openstation/.rom_boot_configured ] || [ -z "$cur_ime" ] || [ "$cur_ime" = "null" ]; then
-          ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
-        fi
+        case "$cur_ime" in
+          com.openstation.ime/.OpenStationImeService) ;;
+          ""|null|ru.yandex.androidkeyboard*)
+            ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
+            ;;
+          *)
+            if [ ! -f /data/local/openstation/.rom_boot_configured ]; then
+              ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
+            fi
+            ;;
+        esac
         cur_home=$(pm resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN 2>/dev/null | tr -d '\r\n')
         case "$cur_home" in
           *com.openstation.launcher*) ;;
@@ -917,6 +961,9 @@ inserted=0
 while IFS= read -r line || [ -n "$line" ]; do
     cl=$(printf '%s' "$line" | tr -d '\r')
     case "$cl" in
+        *"# --- OPENSTATION JTAG FIX ---"*)
+            continue
+            ;;
         *"# --- OPENSTATION DAEMON START ---"*)
             skip=1
             continue
@@ -927,6 +974,11 @@ while IFS= read -r line || [ -n "$line" ]; do
             ;;
     esac
     [ "$skip" -eq 1 ] && continue
+    case "$cl" in
+        *"setprop vendor.load_i2c_modules"*)
+            printf '[ -e /sys/bus/platform/drivers/jtag/jtag ] && printf jtag > /sys/bus/platform/drivers/jtag/unbind 2>/dev/null || true # --- OPENSTATION JTAG FIX ---\n' >> "$BUILD/rc_local.tmp"
+            ;;
+    esac
     if [ "$inserted" -eq 0 ]; then
         case "$cl" in
             *"while true; do sleep"*|"exit 0"*)
@@ -948,18 +1000,48 @@ chmod 755 "$RC_TGT"
 chcon u:object_r:rc_local_exec:s0 "$RC_TGT" 2>/dev/null || true
 rm -f "$BUILD/rc_local.tmp"
 
-# Перевести audio-hal hardvol_sy.xml в passthrough-режим (громкостью и балансом SY6045S управляет openstationd)
-if [ -f "$MNT/etc/hardvol_sy.xml" ]; then
-    cat <<'EOF' > "$MNT/etc/hardvol_sy.xml.tmp"
+# Перевести audio-hal hardvol XML в passthrough-режим (громкостью и балансом SY6045S/TAS5825M управляет openstationd)
+for hv in hardvol_sy.xml hardvol_ti.xml; do
+    if [ -f "$MNT/etc/$hv" ]; then
+        cat <<'EOF' > "$MNT/etc/${hv}.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/ES8156 curve + trims -->
+<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
-    chown 0:0 "$MNT/etc/hardvol_sy.xml.tmp"
-    chmod 644 "$MNT/etc/hardvol_sy.xml.tmp"
-    mv -f "$MNT/etc/hardvol_sy.xml.tmp" "$MNT/etc/hardvol_sy.xml"
-    chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/hardvol_sy.xml" 2>/dev/null || true
+        chown 0:0 "$MNT/etc/${hv}.tmp"
+        chmod 644 "$MNT/etc/${hv}.tmp"
+        mv -f "$MNT/etc/${hv}.tmp" "$MNT/etc/$hv"
+        chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/$hv" 2>/dev/null || true
+    fi
+done
+if [ -f "$MNT/etc/device_volume_tables.xml" ]; then
+    cat <<'EOF' > "$MNT/etc/device_volume_tables.xml.tmp"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<volumes>
+    <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="SPEAKER_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+</volumes>
+EOF
+    chown 0:0 "$MNT/etc/device_volume_tables.xml.tmp"
+    chmod 644 "$MNT/etc/device_volume_tables.xml.tmp"
+    mv -f "$MNT/etc/device_volume_tables.xml.tmp" "$MNT/etc/device_volume_tables.xml"
+    chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/device_volume_tables.xml" 2>/dev/null || true
 fi
 
 # Установка автономного post-script проверки и авто-ремонта misc (/vendor/bin/post_fix_misc.sh)
@@ -970,6 +1052,29 @@ if [ -f "$BUILD/payload/meta/post_fix_misc.sh" ]; then
     chmod 755 "$BUILD/post_fix_misc.sh.tmp"
     mv -f "$BUILD/post_fix_misc.sh.tmp" "$MNT/bin/post_fix_misc.sh"
     chcon u:object_r:vendor_file:s0 "$MNT/bin/post_fix_misc.sh" 2>/dev/null || true
+fi
+
+# Патч /vendor/lib64/hw/hwcomposer.amlogic.so (Issue #21): разрешить переход к LegacyVideoPlane (/dev/amvideo)
+# когда ioctl 0x451e на /dev/graphics/fb4 (кольцо OpenStation) возвращает ENOTTY, чтобы работало аппаратное масштабирование видео
+HWC64_TGT="$MNT/lib64/hw/hwcomposer.amlogic.so"
+if [ -f "$HWC64_TGT" ]; then
+    HWC64_SZ=$(wc -c < "$HWC64_TGT" 2>/dev/null | tr -d ' \r\n')
+    HWC64_SHA=$(sha256sum "$HWC64_TGT" 2>/dev/null | cut -d' ' -f1 | tr 'A-Z' 'a-z')
+    if [ "$HWC64_SZ" = "332848" ] && [ "$HWC64_SHA" = "edab7038f9414c086ed84ec5351ea1eef808dfa9b20dac164bb49a5a416b931c" ]; then
+        cp -f "$HWC64_TGT" "$BUILD/hwcomposer64.orig"
+        /vendor/xbin/busybox printf '\xc0\x08' | /vendor/xbin/busybox dd of="$HWC64_TGT" bs=1 seek=115448 count=2 conv=notrunc 2>/dev/null
+        HWC64_NEW_SHA=$(sha256sum "$HWC64_TGT" 2>/dev/null | cut -d' ' -f1 | tr 'A-Z' 'a-z')
+        if [ "$HWC64_NEW_SHA" != "959da6c669210a7241824f464f277898c80617a48561ddf7fe8ba6cbd970984e" ]; then
+            cp -f "$BUILD/hwcomposer64.orig" "$HWC64_TGT"
+            rm -f "$BUILD/hwcomposer64.orig"
+            echo "hwcomposer64 patch SHA-256 mismatch: $HWC64_NEW_SHA" >&2
+            exit 1
+        fi
+        rm -f "$BUILD/hwcomposer64.orig"
+        chown 0:0 "$HWC64_TGT"
+        chmod 644 "$HWC64_TGT"
+        chcon u:object_r:vendor_file:s0 "$HWC64_TGT" 2>/dev/null || true
+    fi
 fi
 
 # Патч /vendor/bin/multiwifi.sh: заполняем пустую ветку Intel (актуально при загрузке с dt_id=rev375f на платах 0008/00052 с Intel 7265)
@@ -1048,6 +1153,30 @@ case "$CHIP_TYPE" in
 "Realtek")
     echo Starting Realtek Wi-Fi/BT
     stop btlinux-1.0 2>/dev/null || true
+    if [ ! -d /sys/class/net/wlan0 ]; then
+      if grep -q '^88x2es ' /proc/modules 2>/dev/null; then
+        rmmod 88x2es 2>/dev/null || true
+        sleep 1
+      fi
+      # Never cut power under a loaded 88x2es. After the pulse the SDIO card must re-enumerate
+      # and settle before 88x2es probes it, otherwise the driver loses the chip (bSurpriseRemoved).
+      if [ -x /vendor/bin/wifi_power ] && ! grep -q '^88x2es ' /proc/modules 2>/dev/null; then
+        /vendor/bin/wifi_power 0 >/dev/null 2>&1 || true
+        sleep 1
+        /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true
+        rt_n=0
+        while [ $rt_n -lt 60 ]; do
+          rt_ok=0
+          for rt_d in /sys/bus/sdio/devices/*; do
+            [ "$(cat "$rt_d/vendor" 2>/dev/null)" = 0x024c ] && [ "$(cat "$rt_d/device" 2>/dev/null)" = 0xa822 ] && rt_ok=1
+          done
+          [ "$rt_ok" = 1 ] && break
+          rt_n=$((rt_n + 1))
+          sleep 0.1
+        done
+        sleep 3
+      fi
+    fi
     load_ko /vendor/lib/modules/cfg80211.ko
     load_ko /vendor/lib/modules/mac80211.ko
     load_ko /vendor/lib/modules/88x2es.ko

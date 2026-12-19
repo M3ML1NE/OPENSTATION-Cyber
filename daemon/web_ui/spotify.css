@@ -2,7 +2,7 @@
 .spotify-pane [hidden] { display: none !important; }
 .sp-layout { display: grid; grid-template-columns: minmax(210px, .8fr) minmax(0, 1.4fr); gap: 14px; align-items: start; }
 .sp-layout .card { margin: 0; min-width: 0; }
-.sp-player { display: grid; gap: 14px; align-content: start; }
+.sp-player { display: grid; gap: 14px; align-content: start; position: sticky; top: 14px; }
 .sp-art { position: relative; aspect-ratio: 1; width: min(100%, 280px); margin: 0 auto; display: grid; place-items: center; border-radius: 22px; overflow: hidden; color: #6ee7ad; background: radial-gradient(at 75% 0, #225844, #142a35 65%, #102027); }
 .sp-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #101722; }
 .sp-caption { color: #a4e4c4; font-weight: 700; margin: 0 0 5px; }
@@ -13,7 +13,9 @@
 .sp-timestamps { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; color: #bed0df; font-size: .82rem; }
 .sp-controls { margin-top: 10px; justify-content: center; }
 #spSeek { width: 100%; accent-color: #76c4fc; }
-.sp-header, .sp-connect, .sp-context { display: flex; gap: 10px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.sp-header, .sp-connect, .sp-context { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.sp-header > *, .sp-connect > *, .sp-context > * { margin: 0 10px 6px 0; }
+.sp-header > :last-child, .sp-connect > :last-child, .sp-context > :last-child { margin-right: 0; }
 .sp-header .seg-group, #spTypes { flex-wrap: wrap; }
 .sp-notice { margin: 12px 0 0; color: #f5cc91; }
 .sp-account, #spCatalog { display: grid; gap: 12px; margin-top: 14px; }
@@ -22,34 +24,53 @@
 .sp-account ol { padding-left: 22px; }
 .sp-account li + li { margin-top: 6px; }
 .sp-account code { overflow-wrap: anywhere; }
-#spQuery, #spAuthUrl, #spClient {
+#spQuery, #spAuthUrl, #spClient, #scQuery, #scTokenInput {
   min-width: 0;
-  border: 1px solid rgba(193, 217, 247, .24);
+  border: 1px solid rgba(255, 255, 255, .14);
   border-radius: 12px;
   padding: 9px 12px;
   color: #eef4fc;
-  background: #0e1727;
+  background: rgba(255, 255, 255, .05);
   font: inherit;
 }
-#spQuery, #spAuthUrl { flex: 1; }
+#spQuery, #spAuthUrl, #scQuery, #scTokenInput { flex: 1; }
 #spClient { width: 100%; }
-#spQuery::placeholder, #spAuthUrl::placeholder, #spClient::placeholder { color: #a8bbd2; }
+#spQuery::placeholder, #spAuthUrl::placeholder, #spClient::placeholder,
+#scQuery::placeholder, #scTokenInput::placeholder { color: #a8bbd2; }
 #spBegin { margin-top: 10px; }
 #spFinish { margin-top: 10px; }
 #spSetupQr { display: block; background: white; padding: 6px; border-radius: 12px; }
-.sp-results { display: grid; gap: 6px; }
-.sp-result { display: flex; align-items: stretch; gap: 5px; min-width: 0; }
-.sp-item { display: flex; flex: 1; align-items: center; gap: 10px; text-align: left; min-width: 0; border: 1px solid rgba(199,221,245,.17); padding: 5px 10px 5px 5px; border-radius: 12px; color: #eaf2fd; font: inherit; cursor: pointer; background: rgba(133,168,220,.08); }
-.sp-item img, .sp-art-placeholder { width: 42px; height: 42px; flex: none; object-fit: cover; border-radius: 7px; background: rgba(188,216,254,.11); }
-.sp-item-text { display: grid; gap: 2px; min-width: 0; }
+#spCatalog, #scCatalog, .sp-results, .sp-header .seg-group { min-width: 0; }
+#spSearch, #scSearchForm { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+#spQuery, #scQuery { width: 100%; }
+.sp-results { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
+.sp-result { display: flex; align-items: stretch; min-width: 0; }
+.sp-item { display: flex; flex: 1; align-items: center; text-align: left; min-width: 0; border: 1px solid rgba(199,221,245,.17); padding: 5px 10px 5px 5px; border-radius: 12px; color: #eaf2fd; font: inherit; cursor: pointer; background: rgba(133,168,220,.08); }
+.sp-item img, .sp-art-placeholder { width: 42px; height: 42px; flex: none; object-fit: cover; border-radius: 7px; background: rgba(188,216,254,.11); margin-right: 10px; }
+.sp-item-text { display: grid; grid-gap: 2px; gap: 2px; min-width: 0; }
 .sp-item-text > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.sp-open { display: grid; place-items: center; box-sizing: border-box; flex: 0 0 36px; border-radius: 10px; color: #c2defd; text-decoration: none; }
+.sp-open { display: grid; place-items: center; box-sizing: border-box; flex: 0 0 36px; border-radius: 10px; color: #c2defd; text-decoration: none; margin-left: 5px; }
 .sp-open:hover, .sp-item:hover { background: rgba(133,168,220,.20); }
 .spotify-pane :focus-visible { outline: 2px solid #99d5ff; outline-offset: 2px; }
 .sp-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-.spotify-tv { padding: 4px 6px 12px; }
+.spotify-tv { padding: 4px 8px 18px; }
 .spotify-tv .sp-player { position: sticky; top: 4px; }
-.spotify-tv .sp-layout { grid-template-columns: minmax(210px, .8fr) minmax(0, 1.4fr); }
+.spotify-tv .sp-layout { grid-template-columns: minmax(210px, .8fr) minmax(0, 1.4fr); grid-gap: 14px; gap: 14px; }
+.spotify-tv .sp-library { padding: 14px 16px; }
+.spotify-tv #spTvLogin { display: flex; align-items: center; margin-top: 8px; }
+.spotify-tv #spSetupQr { width: 112px; height: 112px; flex: none; margin-right: 14px; }
+.spotify-tv #spSetupAddress { margin: 0; }
+.spotify-pane #scCatalog { margin-top: 10px; }
+/* Chrome 66 (Android 9 WebView) ignores flexbox gap — use explicit margins */
+.spotify-pane .input-send-row:not(#scSearchForm):not(#spSearch) { gap: 0; }
+.spotify-pane .input-send-row:not(#scSearchForm):not(#spSearch) > * + * { margin-left: 8px; }
+.spotify-pane .btn-row { gap: 0; margin-left: -4px; margin-right: -4px; }
+.spotify-pane .btn-row > * { margin: 0 4px 6px; }
+.spotify-pane .seg-group { gap: 0; }
+.spotify-pane .seg-group > * + * { margin-left: 4px; }
+.spotify-pane #scLogin > p.hint { margin: 10px 0 8px; }
+.spotify-pane #scTvAuthRow { margin: 10px 0 12px; }
+.spotify-tv #scCatalog { margin-top: 10px; }
 @media (max-width: 650px) {
   .spotify-pane:not(.spotify-tv) .sp-layout { grid-template-columns: 1fr; }
   .spotify-pane:not(.spotify-tv) .sp-art { max-width: 190px; }

@@ -134,8 +134,9 @@ class WeatherOverlayView @JvmOverloads constructor(
     fun showWeather(temp: Int, condition: String, conditionText: String, city: String) {
         val sign = if (temp > 0) "+" else ""
         tvTemp.text = "$sign$temp°"
-        tvCity.text = "📍 $city"
+        SpriteIcons.setBadge(tvCity, R.drawable.ic_sp_pin, city, 15, 6)
         tvCondition.text = conditionText.ifEmpty { "Ясно" }
+        SpriteIcons.setStart(tvCondition, SpriteIcons.weatherDrawableRes(condition), 18, 6)
 
         particleCanvas.setCondition(condition)
 

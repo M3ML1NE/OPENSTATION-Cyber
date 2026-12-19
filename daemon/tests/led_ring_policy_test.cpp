@@ -5,6 +5,13 @@
 int main() {
     using namespace openstation;
 
+    double lux = 0.0;
+    assert(parse_ambient_lux("0.400000", lux) && lux == 0.4);
+    for (const char* bad : {"", "err", "10abc", "-1", "nan", "inf"}) {
+        assert(!parse_ambient_lux(bad, lux) && lux == 0.4);
+    }
+    assert(parse_ambient_lux("0", lux) && lux == 0.0);
+
     // Mode "off" must drop hardware backlight to 0 even when brightness slider is high,
     // unless a transient visual override (volume OSD, BT, startup, assistant) is active.
     assert(effective_ring_backlight("off", false, false, 0.9f, 220) == 0);

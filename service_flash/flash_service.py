@@ -369,10 +369,12 @@ def _bootrom_password_error(info: dict) -> str:
     if info.get("password_blocked"):
         return (
             "BootROM требует пароль (Need Password=1), но пароль не принят "
-            "(Password OK=0). Передача BL2 отменена. Используйте только "
-            "официальный/предусмотренный проектом способ авторизации; "
-            "USB-таймауты после этого статуса не являются доказательством "
-            "неисправности кабеля или образа."
+            "(Password OK=0). Передача BL2 отменена. Утилита checkpass выполняет "
+            "только диагностику и не снимает защиту BootROM; предусмотренного проектом "
+            "способа обхода нет, поэтому USB-прошивка и полный дамп eMMC через сервисный "
+            "порт на этой ревизии невозможны (если станция загружается и доступен root ADB, "
+            "используйте FLASH_OPENSTATION.bat). USB-таймауты после этого статуса не "
+            "являются доказательством неисправности кабеля или образа."
         )
     return ""
 
@@ -942,11 +944,11 @@ def boot_uboot_via_yasta(revision: str = "auto") -> bool:
     return False
 
 
-PINNED_ROM_VERSION = "1.6.43"
-PINNED_ROM_TAG = "v1.6.43"
-PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.43.zip"
-PINNED_ROM_SIZE = 750787996
-PINNED_ROM_SHA256 = "35dc0e8a160e2256c6aa0e12335f1dcd99985d4138a4e69d0a1e80b8d902c441"
+PINNED_ROM_VERSION = "1.6.73"
+PINNED_ROM_TAG = "v1.6.73"
+PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.73.zip"
+PINNED_ROM_SIZE = 706717550
+PINNED_ROM_SHA256 = "d7039f9ebf635672ee036fd95fe90a994eeddad81910b911b5a9aaa48e6c36a8"
 
 
 def _parse_rom_manifest_files(manifest: dict) -> dict:
@@ -1060,7 +1062,7 @@ def _resolve_latest_rom_release() -> dict:
     raise RuntimeError("Не найден совместимый релиз ROM на GitHub")
 
 
-def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20) -> str:
+def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20, force_download: bool = False) -> str:
     """Download the latest verified ROM release (or pinned fallback) before extraction."""
     try:
         meta = _resolve_latest_rom_release()
@@ -1088,6 +1090,8 @@ def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20) 
     extract_dir = os.path.join(dest_cache, f"rom_v{meta['version']}_verified")
     cached_manifest_path = os.path.join(extract_dir, "rom_manifest.json")
     try:
+        if force_download:
+            raise RuntimeError("forced download")
         if manifest_bytes is not None:
             if not os.path.isfile(cached_manifest_path):
                 raise RuntimeError("cache manifest missing")
@@ -1249,8 +1253,8 @@ def wait_for_usb_or_adb_reboot() -> None:
 
 ROM_FILES = {
     "vbmeta.img": (2097152, "9b5a0a3e9854d7ab67cf838e03a713063cbcb0727c253f6cb4bceaab3045efaa"),
-    "vendor.img": (536870912, "21a1876c62c3d83a504d6cc38c0417d0a2662be8d1c3d9812646cbe5bc825834"),
-    "system.img": (1551892480, "a37ca411fc36de039ac1ae42cae918149e0f1b588380880b2f4a2fa94116acef"),
+    "vendor.img": (536870912, "d5b2f69723711769b020113ef5ecf82155fe30ff168cc2ed2d8a57599fe14c2f"),
+    "system.img": (1551892480, "a8ee351d4562322698319ff395e10f330fd320306ddef85df7025e428cb14bbf"),
 }
 
 BASE_PARTITION_FILES = {
@@ -1326,7 +1330,7 @@ def verify_rom(rom_dir):
 def verify_base_compatibility(rom_dir):
     manifest_path = os.path.join(rom_dir, "rom_manifest.json")
     if not os.path.isfile(manifest_path):
-        # verify_rom has already required exact hashes of the pinned 1.6.43 ROM.
+        # verify_rom has already required exact hashes of the pinned ROM.
         return
     with open(manifest_path, "r", encoding="utf-8-sig") as mf:
         manifest = json.load(mf)
@@ -1468,34 +1472,6 @@ def ensure_burn_mode() -> bool:
     return False
 
 
-MISC_SHA256 = {
-    "misc.img": "9e52b0fc6c40a4db81193f4066c09b2c2d41fe6aa1f0b9a4c521d7422b80b6c8",
-    "misc_00053.img": "4d85187efb08dcdc49202a73e8e37e5e297326a89f44ce11c9173bc906bbcae9",
-}
-
-
-def resolve_misc_image(revision="auto"):
-    """Выбирает и проверяет образ misc по явно указанной ревизии платы."""
-    rev = (revision or "auto").strip().lower()
-    if rev in ("auto", "skip", "none", ""):
-        return None
-    if rev in ("0008", "00052"):
-        name = "misc.img"
-    elif rev == "00053":
-        name = "misc_00053.img"
-    else:
-        raise RuntimeError(f"Неизвестная ревизия платы '{revision}'; допустимы 0008, 00052, 00053 или auto")
-
-    path = os.path.join(SCRIPT_DIR, name)
-    if os.path.isfile(path):
-        expected = MISC_SHA256[name]
-        with open(path, "rb") as misc_file:
-            if hashlib.sha256(misc_file.read()).hexdigest() != expected:
-                raise RuntimeError(f"Контрольная сумма {name} не совпала; запись не начата")
-        return path
-    raise RuntimeError(f"Отсутствует образ {name}; запись не начата")
-
-
 def run_flash(args):
     emit_progress(2, "Проверка подключения и драйвера...")
     if not check_worldcup_driver():
@@ -1509,13 +1485,14 @@ def run_flash(args):
         raise RuntimeError("Не удалось подготовить станцию к записи. Данные выше помогут определить причину; запись не начата.")
 
     emit_progress(6, "Подготовка актуальной прошивки...")
-    rom_dir = args.rom_dir or ""
+    force_dl = bool(getattr(args, "download_latest", False))
+    rom_dir = "" if force_dl else (args.rom_dir or "")
     if rom_dir and not os.path.isdir(rom_dir):
         raise FileNotFoundError("Указанная папка прошивки не существует")
     if not rom_dir:
         cache_dir = os.path.join(os.environ.get("LOCALAPPDATA", SCRIPT_DIR),
                                  "OpenStation", "rom_cache")
-        rom_dir = download_latest_rom(cache_dir, base_pct=6, span_pct=18)
+        rom_dir = download_latest_rom(cache_dir, base_pct=6, span_pct=18, force_download=force_dl)
 
     for req in ("vbmeta.img", "vendor.img", "system.img"):
         fp = os.path.join(rom_dir, req)
@@ -1525,7 +1502,6 @@ def run_flash(args):
     emit_progress(24, "Проверка контрольных сумм прошивки...")
     verify_rom(rom_dir)
     verify_base_compatibility(rom_dir)
-    misc_path = resolve_misc_image(getattr(args, "revision", "auto"))
     base_dir = os.path.join(os.environ.get("LOCALAPPDATA", SCRIPT_DIR), "OpenStation", "base_199")
     base = prepare_base_partitions(base_dir)
 
@@ -1541,16 +1517,9 @@ def run_flash(args):
     flash_partition("vendor", os.path.join(rom_dir, "vendor.img"), 43, 55)
     flash_partition("system", os.path.join(rom_dir, "system.img"), 55, 92)
 
-    misc_error = None
-    if misc_path:
-        try:
-            flash_partition("misc", misc_path, 92, 95)
-        except Exception as ex:
-            misc_error = ex
-            emit("[ERROR] Не удалось записать misc: %s; выполняю оставшиеся команды after_ubt." % ex)
-    else:
-        emit("[MISC] Ревизия платы не указана (auto): раздел misc оставлен без изменений (автонастройка при первом запуске).")
-        emit_progress(95, "Подготовка к завершению...")
+    # Раздел misc больше не прошивается: заводской загрузочный профиль остаётся нетронутым.
+    emit("[MISC] Раздел misc не изменяется (прошивка не пишет misc).")
+    emit_progress(95, "Подготовка к завершению...")
 
     emit_progress(95, "Обязательный завершающий этап after_ubt...")
     after_error = None
@@ -1559,11 +1528,8 @@ def run_flash(args):
         after_warning = run_after_ubt()
     except Exception as ex:
         after_error = ex
-    if misc_error or after_error:
-        failures = []
-        if misc_error: failures.append("misc: " + str(misc_error))
-        if after_error: failures.append("after_ubt: " + str(after_error))
-        raise RuntimeError("; ".join(failures))
+    if after_error:
+        raise RuntimeError("after_ubt: " + str(after_error))
 
     if after_warning:
         emit_progress(100, "Запись разделов завершена")
@@ -1583,8 +1549,7 @@ def main():
     parser.add_argument("--flash", action="store_true", help="Прошить станцию полностью автоматически")
     parser.add_argument("--rom-dir", default="", help="Путь к локальной папке с vbmeta.img/vendor.img/system.img")
     parser.add_argument("--download-latest", action="store_true", help="Принудительно скачать свежий ROM с GitHub")
-    parser.add_argument("--keep-data", action="store_true", help="Не стирать пользовательские данные (data/cache)")
-    parser.add_argument("--revision", default="auto", choices=["auto", "skip", "0008", "00052", "00053"])
+    parser.add_argument("--keep-data", action="store_true", help="Не стирать пользовательские данные (включено по умолчанию)")
     parser.add_argument("--usb-boot-step", default="", help=argparse.SUPPRESS)
     parser.add_argument("--usb-service", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()

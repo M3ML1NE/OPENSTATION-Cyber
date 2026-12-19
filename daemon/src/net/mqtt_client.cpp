@@ -48,13 +48,14 @@ MqttClient::~MqttClient() {
     stop();
 }
 
-void MqttClient::start(const MqttConfig& cfg, CommandCallback cmd_cb) {
+void MqttClient::start(const MqttConfig& cfg, CommandCallback cmd_cb, SyncCallback sync_cb) {
     if (running_.load()) stop();
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_ = cfg;
     }
     cmd_cb_ = std::move(cmd_cb);
+    sync_cb_ = std::move(sync_cb);
     running_.store(true);
     worker_ = std::thread(&MqttClient::worker_loop, this);
 }
@@ -76,9 +77,12 @@ void MqttClient::update_config(const MqttConfig& cfg) {
                    cfg_.username != cfg.username ||
                    cfg_.password != cfg.password ||
                    cfg_.base_topic != cfg.base_topic ||
+                   cfg_.zigbee_mirror != cfg.zigbee_mirror ||
+                   cfg_.zigbee_pairing != cfg.zigbee_pairing ||
                    cfg_.discovery != cfg.discovery);
         if (changed) {
             cfg_ = cfg;
+            ++cfg_gen_;
         }
     }
     if (changed) {
@@ -128,7 +132,7 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
         return false;
     }
 
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    int fd = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
     if (fd < 0) {
         freeaddrinfo(res);
         return false;
@@ -162,7 +166,23 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     vh.push_back(30); // KeepAlive 30s
 
     std::vector<uint8_t> pl;
-    append_mqtt_str(pl, "openstation_max");
+    std::string client_id = "openstation_max";
+    if (FILE* mf = fopen("/sys/class/net/wlan0/address", "r")) {
+        char mbuf[32] {};
+        if (fgets(mbuf, sizeof(mbuf), mf)) {
+            std::string suffix;
+            for (const char* p = mbuf; *p; ++p) {
+                if (std::isxdigit(static_cast<unsigned char>(*p))) {
+                    suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+                }
+            }
+            if (suffix.size() >= 6) {
+                client_id += "_" + suffix.substr(suffix.size() - 6);
+            }
+        }
+        fclose(mf);
+    }
+    append_mqtt_str(pl, client_id);
     if (!c.username.empty()) append_mqtt_str(pl, c.username);
     if (!c.password.empty()) append_mqtt_str(pl, c.password);
 
@@ -187,12 +207,20 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     }
 
     // Use short SO_RCVTIMEO after handshake so stop() / config reload stay responsive
-    struct timeval rtv {0, 500000};
+    struct timeval rtv {0, 100000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
 
     connected_.store(true);
     LOGI("MQTT", "Connected to %s:%d", c.host.c_str(), c.port);
     subscribe_raw(c.base_topic + "/+/set");
+    subscribe_raw(c.base_topic + "/zigbee/+/set");
+    subscribe_raw(c.base_topic + "/zigbee/+/set_mode");
+    subscribe_raw(c.base_topic + "/zigbee/+/set_temp");
+    if (c.zigbee_mirror) {
+        subscribe_raw("zigbee2mqtt/+/set");
+        subscribe_raw("zigbee2mqtt/+/set_temp");
+        subscribe_raw("zigbee2mqtt/+/set_mode");
+    }
     if (c.discovery) publish_discovery(c);
     publish_raw(c.base_topic + "/availability", "online", true);
     return true;
@@ -328,90 +356,44 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
         tp["unit_of_measurement"] = Value::make_str("°C");
         pub_cfg("sensor", "temp", std::move(tp));
     }
+}
 
-    // 6. Zigbee Coordinator Bridge (Home Assistant Discovery)
-    {
-        Value zb = Value::make_obj();
-        zb["name"] = Value::make_str("Zigbee Coordinator");
-        zb["unique_id"] = Value::make_str("openstation_max_zigbee");
-        zb["state_topic"] = Value::make_str(c.base_topic + "/zigbee/state");
-        zb["json_attributes_topic"] = Value::make_str(c.base_topic + "/zigbee/attributes");
-        zb["icon"] = Value::make_str("mdi:zigbee");
-        pub_cfg("sensor", "zigbee", std::move(zb));
-
-        publish_raw(c.base_topic + "/zigbee/state", "online", true);
-        Value attr = Value::make_obj();
-        attr["hardware"] = Value::make_str("Telink B91 (TLSR9518)");
-        attr["firmware"] = Value::make_str("ZBOSS Zigbee 3.0 NCP/RCP");
-        attr["tcp_bridge"] = Value::make_str("tcp://127.0.0.1:8888");
-        attr["baudrate"] = Value::make_int(115200);
-        attr["device"] = Value::make_str("/dev/lp_uart");
-        publish_raw(c.base_topic + "/zigbee/attributes", attr.dump(-1), true);
-    }
-
-    // 7. Master Volume Number (0..100%)
-    {
-        Value mv = Value::make_obj();
-        mv["name"] = Value::make_str("Volume");
-        mv["unique_id"] = Value::make_str("openstation_max_volume");
-        mv["state_topic"] = Value::make_str(c.base_topic + "/volume/state");
-        mv["command_topic"] = Value::make_str(c.base_topic + "/volume/set");
-        mv["min"] = Value::make_int(0);
-        mv["max"] = Value::make_int(100);
-        mv["unit_of_measurement"] = Value::make_str("%");
-        mv["icon"] = Value::make_str("mdi:volume-high");
-        pub_cfg("number", "volume", std::move(mv));
-    }
-
-    // 8. LED Screen Mode Select
-    {
-        Value sm = Value::make_obj();
-        sm["name"] = Value::make_str("LED Screen Mode");
-        sm["unique_id"] = Value::make_str("openstation_max_screen_mode");
-        sm["state_topic"] = Value::make_str(c.base_topic + "/screen_mode/state");
-        sm["command_topic"] = Value::make_str(c.base_topic + "/screen_mode/set");
-        Value opts = Value::make_arr();
-        for (const char* o : {"clock", "text", "spectrum", "snake", "off"}) {
-            opts.push(Value::make_str(o));
+void MqttClient::enqueue_publish(std::string topic, std::string payload, bool retain) {
+    std::lock_guard<std::mutex> lk(outbox_mu_);
+    // Coalesce duplicate topic updates so stale state never piles up
+    for (auto& m : outbox_) {
+        if (m.topic == topic) {
+            m.payload = std::move(payload);
+            m.retain = retain;
+            return;
         }
-        sm["options"] = std::move(opts);
-        sm["icon"] = Value::make_str("mdi:led-strip-variant");
-        pub_cfg("select", "screen_mode", std::move(sm));
     }
-
-    // 9. LED Screen Text Input
-    {
-        Value st = Value::make_obj();
-        st["name"] = Value::make_str("LED Screen Text");
-        st["unique_id"] = Value::make_str("openstation_max_screen_text");
-        st["state_topic"] = Value::make_str(c.base_topic + "/screen_text/state");
-        st["command_topic"] = Value::make_str(c.base_topic + "/screen_text/set");
-        st["max"] = Value::make_int(120);
-        st["icon"] = Value::make_str("mdi:message-text-outline");
-        pub_cfg("text", "screen_text", std::move(st));
+    if (outbox_.size() >= 64) {
+        outbox_.erase(outbox_.begin());
     }
+    outbox_.push_back(OutboundMsg{std::move(topic), std::move(payload), retain});
+}
 
-    // 10. LED Screen Brightness Number (0..100%)
+void MqttClient::flush_outbound_queue() {
+    std::vector<OutboundMsg> batch;
     {
-        Value sb = Value::make_obj();
-        sb["name"] = Value::make_str("LED Screen Brightness");
-        sb["unique_id"] = Value::make_str("openstation_max_screen_brightness");
-        sb["state_topic"] = Value::make_str(c.base_topic + "/screen_brightness/state");
-        sb["command_topic"] = Value::make_str(c.base_topic + "/screen_brightness/set");
-        sb["min"] = Value::make_int(0);
-        sb["max"] = Value::make_int(100);
-        sb["unit_of_measurement"] = Value::make_str("%");
-        sb["icon"] = Value::make_str("mdi:brightness-6");
-        pub_cfg("number", "screen_brightness", std::move(sb));
+        std::lock_guard<std::mutex> lk(outbox_mu_);
+        if (outbox_.empty()) return;
+        batch.swap(outbox_);
+    }
+    for (const auto& m : batch) {
+        if (!connected_.load() || !running_.load()) break;
+        if (!publish_raw(m.topic, m.payload, m.retain)) {
+            disconnect_broker();
+            break;
+        }
     }
 }
 
 void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                                const std::string& hex_color, bool mic_muted,
                                int woofer_vol, const std::string& route,
-                               double lux, double temp_c, bool jack_plugged,
-                               int master_vol_pct, const std::string& screen_mode,
-                               const std::string& screen_text, int screen_brightness) {
+                               double lux, double temp_c, bool jack_plugged) {
     if (!connected_.load()) return;
     MqttConfig c;
     {
@@ -431,21 +413,17 @@ void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int b
     col["b"] = json::Value::make_int(b);
     ring["color"] = std::move(col);
 
-    publish_raw(c.base_topic + "/ring/state", ring.dump(-1), true);
-    publish_raw(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
-    publish_raw(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
-    publish_raw(c.base_topic + "/route/state", route, true);
-    publish_raw(c.base_topic + "/volume/state", std::to_string(std::clamp(master_vol_pct, 0, 100)), true);
-    publish_raw(c.base_topic + "/screen_mode/state", screen_mode, true);
-    publish_raw(c.base_topic + "/screen_text/state", screen_text.substr(0, 120), true);
-    publish_raw(c.base_topic + "/screen_brightness/state", std::to_string(std::clamp(screen_brightness, 0, 100)), true);
+    enqueue_publish(c.base_topic + "/ring/state", ring.dump(-1), true);
+    enqueue_publish(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
+    enqueue_publish(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
+    enqueue_publish(c.base_topic + "/route/state", route, true);
 
     char lbuf[32], tbuf[32];
     snprintf(lbuf, sizeof(lbuf), "%.1f", lux);
     snprintf(tbuf, sizeof(tbuf), "%.1f", temp_c);
-    publish_raw(c.base_topic + "/lux/state", lbuf);
-    publish_raw(c.base_topic + "/temp/state", tbuf);
-    publish_raw(c.base_topic + "/jack/state", jack_plugged ? "ON" : "OFF");
+    enqueue_publish(c.base_topic + "/lux/state", lbuf, false);
+    enqueue_publish(c.base_topic + "/temp/state", tbuf, false);
+    enqueue_publish(c.base_topic + "/jack/state", jack_plugged ? "ON" : "OFF", false);
 }
 
 void MqttClient::worker_loop() {
@@ -456,27 +434,62 @@ void MqttClient::worker_loop() {
     };
 
     auto last_ping = std::chrono::steady_clock::now();
+    auto last_rx_tp = last_ping;
+    bool awaiting_pingresp = false;
+    auto next_sync = last_ping;
+    uint64_t active_gen = 0;
     while (running_.load()) {
         MqttConfig c;
+        uint64_t snap_gen = 0;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
+            cfg_dirty_.store(false);
             c = cfg_;
+            snap_gen = cfg_gen_;
         }
-        cfg_dirty_.store(false);
+        if (active_gen != snap_gen && connected_.load()) {
+            disconnect_broker();
+            active_gen = 0;
+        }
 
         if (!c.enabled || c.host.empty()) {
             disconnect_broker();
+            active_gen = 0;
             sleep_interruptible(2000);
             continue;
         }
 
+        bool reconnected = false;
         if (!connected_.load()) {
             disconnect_broker();
+            active_gen = 0;
             if (!connect_broker(c)) {
                 sleep_interruptible(5000);
                 continue;
             }
+            bool stale = false;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                stale = (cfg_gen_ != snap_gen);
+            }
+            if (stale) {
+                disconnect_broker();
+                continue;
+            }
+            active_gen = snap_gen;
             last_ping = std::chrono::steady_clock::now();
+            last_rx_tp = last_ping;
+            awaiting_pingresp = false;
+            reconnected = true;
+        }
+
+        flush_outbound_queue();
+        if (!connected_.load()) continue;
+
+        // Reconcile on this worker only. Radio callbacks never block on a socket.
+        if (sync_cb_ && (sync_requested_.exchange(false) || reconnected || std::chrono::steady_clock::now() >= next_sync)) {
+            sync_cb_(c, reconnected);
+            next_sync = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }
 
         int fd = -1;
@@ -502,12 +515,31 @@ void MqttClient::worker_loop() {
                 continue;
             }
         } else {
-            // Decode varint remaining length
+            // Decode varint remaining length with bounded deadline (handles slow TCP segmentation)
+            auto read_exact_deadline = [&](uint8_t* dst, size_t len) -> bool {
+                size_t got = 0;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (got < len && running_.load()) {
+                    ssize_t r = recv(fd, dst + got, len - got, 0);
+                    if (r > 0) {
+                        got += static_cast<size_t>(r);
+                        continue;
+                    }
+                    if (r == 0) return false;
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        if (std::chrono::steady_clock::now() >= deadline) return false;
+                        continue;
+                    }
+                    return false;
+                }
+                return got == len;
+            };
             size_t rem_len = 0, mult = 1;
             uint8_t d = 0;
             bool ok = true;
             do {
-                if (recv(fd, &d, 1, MSG_WAITALL) != 1) { ok = false; break; }
+                if (!read_exact_deadline(&d, 1)) { ok = false; break; }
                 rem_len += (d & 0x7F) * mult;
                 mult *= 128;
             } while ((d & 0x80) != 0 && mult <= 2097152);
@@ -517,19 +549,16 @@ void MqttClient::worker_loop() {
                 continue;
             }
             std::vector<uint8_t> body(rem_len);
-            size_t got = 0;
-            while (got < rem_len) {
-                ssize_t r = recv(fd, body.data() + got, rem_len - got, 0);
-                if (r <= 0) { ok = false; break; }
-                got += static_cast<size_t>(r);
-            }
-            if (!ok) {
+            if (rem_len > 0 && !read_exact_deadline(body.data(), rem_len)) {
                 disconnect_broker();
                 continue;
             }
+            last_rx_tp = std::chrono::steady_clock::now();
 
             uint8_t ptype = hdr_b & 0xF0;
-            if (ptype == 0x30 && body.size() >= 2) { // PUBLISH
+            if (ptype == 0xD0) { // PINGRESP
+                awaiting_pingresp = false;
+            } else if (ptype == 0x30 && body.size() >= 2) { // PUBLISH
                 uint16_t tlen = (static_cast<uint16_t>(body[0]) << 8) | body[1];
                 if (2u + tlen <= body.size()) {
                     std::string topic(reinterpret_cast<const char*>(body.data() + 2), tlen);
@@ -538,18 +567,35 @@ void MqttClient::worker_loop() {
                     std::string payload(reinterpret_cast<const char*>(body.data() + pl_off),
                                         body.size() - pl_off);
                     std::string prefix = c.base_topic + "/";
-                    if (topic.rfind(prefix, 0) == 0 && cmd_cb_) {
-                        cmd_cb_(topic.substr(prefix.size()), payload);
+                    const bool retained = (hdr_b & 1) != 0;
+                    if (cmd_cb_ && topic.rfind(prefix, 0) == 0) {
+                        const auto suffix = topic.substr(prefix.size());
+                        if (suffix == "zigbee/permit_join/set" && !c.zigbee_pairing) continue;
+                        if (retained && suffix.rfind("zigbee/", 0) == 0) continue;
+                        cmd_cb_(suffix, payload);
+                    } else if (cmd_cb_ && !retained && c.zigbee_mirror &&
+                               topic.rfind("zigbee2mqtt/", 0) == 0) {
+                        cmd_cb_(topic, payload);
                     }
                 }
             }
         }
 
         auto now = std::chrono::steady_clock::now();
+        if (awaiting_pingresp && (now - last_ping) >= std::chrono::seconds(15)) {
+            LOGW("MQTT", "PINGRESP timeout; reconnecting broker");
+            disconnect_broker();
+            awaiting_pingresp = false;
+            continue;
+        }
         if (now - last_ping >= std::chrono::seconds(20)) {
             uint8_t pingreq[2] = {0xC0, 0x00};
-            if (!send_packet(pingreq, 2)) disconnect_broker();
-            last_ping = now;
+            if (!send_packet(pingreq, 2)) {
+                disconnect_broker();
+            } else {
+                awaiting_pingresp = true;
+                last_ping = now;
+            }
         }
     }
 }

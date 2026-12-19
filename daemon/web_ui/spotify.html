@@ -3,7 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer">
+  <meta name="referrer" content="same-origin">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/spotify.css">
   <script defer src="/spotify.js"></script>
@@ -20,17 +23,19 @@
         <p class="sp-caption">Spotify</p>
         <h2 id="spTitle">Музыка на станции</h2>
         <p id="spArtist" class="hint">Выберите трек из каталога или включите музыку через Spotify Connect.</p>
-        <a id="spTrackLink" class="sp-source-link" target="_blank" rel="noopener noreferrer" hidden>Открыть в Spotify ↗</a>
+        <a id="spTrackLink" class="sp-source-link" target="_blank" rel="noopener noreferrer" hidden>Открыть в Spotify <img class="sp-ico" src="/sprites/ext.svg" alt="" aria-hidden="true" /></a>
       </div>
       <div id="spTransport" hidden>
-        <label class="sp-sr-only" for="spSeek">Позиция трека</label>
-        <input id="spSeek" type="range" min="0" max="1" value="0">
-        <div class="sp-timestamps"><span id="spPosition">0:00</span><span id="spDuration">0:00</span></div>
+        <div id="spTimeline">
+          <label class="sp-sr-only" for="spSeek">Позиция трека</label>
+          <input id="spSeek" type="range" min="0" max="1" value="0">
+          <div class="sp-timestamps"><span id="spPosition">0:00</span><span id="spDuration">0:00</span></div>
+        </div>
         <div class="btn-row sp-controls">
-          <button type="button" class="btn btn-sm" data-transport="previous" aria-label="Предыдущий трек" title="Предыдущий трек">⏮</button>
+          <button type="button" class="btn btn-sm" data-transport="previous" aria-label="Предыдущий трек" title="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
           <button type="button" class="btn btn-accent" data-transport="toggle" id="spPlayPause">Пауза</button>
-          <button type="button" class="btn btn-sm" data-transport="next" aria-label="Следующий трек" title="Следующий трек">⏭</button>
-          <button type="button" class="btn btn-sm" id="spSave" aria-label="Добавить в избранное" title="Добавить в избранное">♡</button>
+          <button type="button" class="btn btn-sm" data-transport="next" aria-label="Следующий трек" title="Следующий трек"><img class="sp-ico sp-ico-btn" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-sm" id="spSave" aria-label="Добавить в избранное" title="Добавить в избранное"><img class="sp-ico sp-ico-btn" src="/sprites/heart.svg" alt="" aria-hidden="true" /></button>
         </div>
       </div>
     </section>
@@ -46,7 +51,13 @@
       <p class="hint sp-notice" id="spNotice" role="status" hidden></p>
       <p class="hint sp-notice" id="spApiStatus" role="status" hidden></p>
       <div id="spAccount" class="sp-account">
-        <div class="sp-connect">
+        <label for="spPlayer">Плеер Spotify</label>
+        <select id="spPlayer">
+          <option value="connect">Spotify Connect</option>
+          <option value="tv">Spotify TV</option>
+        </select>
+        <p id="spTvHint" class="hint" hidden>Войдите в Spotify TV на станции. При запуске трека откроется приложение на телевизоре.</p>
+        <div class="sp-connect" id="spConnect">
           <div><strong>Spotify Connect</strong><p class="hint" id="spReceiverState">Проверяем станцию…</p></div>
           <button class="btn btn-sm" id="spReceiver" type="button" hidden>Включить</button>
         </div>
@@ -60,17 +71,19 @@
           <div id="spWebLogin">
             <details class="adv-details" id="spClientSetup">
               <summary>Настройка Client ID</summary>
-              <ol class="hint">
-                <li>Создайте приложение в <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify for Developers</a> и выберите Web API.</li>
-                <li>Добавьте Redirect URI <code id="spRedirect"></code> и разрешите в настройках приложения вход вашему аккаунту.</li>
-                <li>Скопируйте Client ID из приложения.</li>
-              </ol>
-              <label class="sp-sr-only" for="spClient">Client ID</label>
-              <input id="spClient" type="text" placeholder="Client ID" maxlength="32" autocomplete="off" spellcheck="false">
+              <div class="adv-details-body">
+                <ol class="hint">
+                  <li>Создайте приложение в <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify for Developers</a> и выберите Web API.</li>
+                  <li>Добавьте Redirect URI <code id="spRedirect"></code> и разрешите в настройках приложения вход вашему аккаунту.</li>
+                  <li>Скопируйте Client ID из приложения.</li>
+                </ol>
+                <label class="sp-sr-only" for="spClient">Client ID</label>
+                <input id="spClient" type="text" placeholder="Client ID" maxlength="32" autocomplete="off" spellcheck="false">
+              </div>
             </details>
             <button class="btn btn-accent" id="spBegin" type="button">Войти в Spotify</button>
             <div id="spFinish" hidden>
-              <a class="btn btn-sm" id="spLoginLink" target="_blank" rel="noopener noreferrer">Открыть вход Spotify ↗</a>
+              <a class="btn btn-sm" id="spLoginLink" target="_blank" rel="noopener noreferrer">Открыть вход Spotify <img class="sp-ico" src="/sprites/ext.svg" alt="" aria-hidden="true" /></a>
               <p class="hint">После входа скопируйте весь адрес из строки браузера, даже если страница 127.0.0.1 не открылась.</p>
               <form class="input-send-row" id="spFinishForm">
                 <label class="sp-sr-only" for="spAuthUrl">Адрес после входа</label>

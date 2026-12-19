@@ -34,12 +34,13 @@ object MarketRepository {
     )
 
     fun loadCatalog(context: Context, customUrl: String, forceRefresh: Boolean): MarketCatalog {
+        val bundled = loadBundledDemo(context)
         val trimmedUrl = customUrl.trim()
         if (trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("http://")) {
             if (!forceRefresh) {
                 readCache(context)?.let { cachedRaw ->
                     try {
-                        return parseCatalog(cachedRaw, CatalogSource.CACHE)
+                        return mergeCatalogs(parseCatalog(cachedRaw, CatalogSource.CACHE), bundled)
                     } catch (_: Throwable) {
                     }
                 }
@@ -48,20 +49,78 @@ object MarketRepository {
                 val body = fetchText(trimmedUrl)
                 val parsed = parseCatalog(body, CatalogSource.NETWORK)
                 saveCache(context, body)
-                return parsed
+                return mergeCatalogs(parsed, bundled)
             } catch (e: Throwable) {
                 readCache(context)?.let { cachedRaw ->
                     try {
                         val c = parseCatalog(cachedRaw, CatalogSource.CACHE)
-                        return c.copy(warning = "Нет сети (${friendlyErr(e)}) — показан кэш")
+                        return mergeCatalogs(c, bundled).copy(warning = "Нет сети (${friendlyErr(e)}) — показан кэш")
                     } catch (_: Throwable) {
                     }
                 }
-                val demo = loadBundledDemo(context)
-                return demo.copy(warning = "Не удалось загрузить URL (${friendlyErr(e)}) — показан встроенный каталог")
+                return bundled.copy(warning = "Не удалось загрузить URL (${friendlyErr(e)}) — показан встроенный каталог")
             }
         }
-        return loadBundledDemo(context)
+        return bundled
+    }
+
+    fun loadFastCatalog(context: Context): MarketCatalog {
+        val bundled = loadBundledDemo(context)
+        readCache(context)?.let { cachedRaw ->
+            try {
+                return mergeCatalogs(parseCatalog(cachedRaw, CatalogSource.CACHE), bundled)
+            } catch (_: Throwable) {
+            }
+        }
+        return bundled
+    }
+
+    fun mergeCatalogs(primary: MarketCatalog, bundled: MarketCatalog): MarketCatalog {
+        val bundledByPkg = LinkedHashMap<String, MarketApp>(bundled.apps.size)
+        for (app in bundled.apps) {
+            bundledByPkg[app.packageName] = app
+        }
+        val merged = ArrayList<MarketApp>(maxOf(primary.apps.size, bundled.apps.size))
+        val seenPkgs = HashSet<String>()
+        for (p in primary.apps) {
+            if (!seenPkgs.add(p.packageName)) continue
+            val b = bundledByPkg[p.packageName]
+            if (b != null && b.versionCode > p.versionCode) {
+                merged.add(b)
+            } else {
+                merged.add(p)
+            }
+        }
+        for (b in bundled.apps) {
+            if (!seenPkgs.add(b.packageName)) continue
+            val lastCatIdx = merged.indexOfLast { it.category == b.category }
+            if (lastCatIdx >= 0) {
+                merged.add(lastCatIdx + 1, b)
+            } else {
+                merged.add(b)
+            }
+        }
+        val primaryNewer = compareCatalogVersion(primary.catalogVersion, bundled.catalogVersion) > 0
+        return primary.copy(
+            catalogVersion = if (primaryNewer) primary.catalogVersion.ifEmpty { bundled.catalogVersion } else bundled.catalogVersion.ifEmpty { primary.catalogVersion },
+            generatedAt = if (primaryNewer) primary.generatedAt.ifEmpty { bundled.generatedAt } else bundled.generatedAt.ifEmpty { primary.generatedAt },
+            apps = merged
+        )
+    }
+
+    private fun compareCatalogVersion(a: String, b: String): Int {
+        if (a.isBlank() && b.isBlank()) return 0
+        if (a.isBlank()) return -1
+        if (b.isBlank()) return 1
+        val pa = a.split('.', '-', '_').mapNotNull { it.toIntOrNull() }
+        val pb = b.split('.', '-', '_').mapNotNull { it.toIntOrNull() }
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return a.compareTo(b)
     }
 
     private fun loadBundledDemo(context: Context): MarketCatalog {
@@ -155,7 +214,7 @@ object MarketRepository {
             val pkg = pi.packageName ?: continue
             val sysFlag = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val updatedSys = (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-            if (!includeSystem && sysFlag && !updatedSys && pkg != context.packageName) {
+            if (!includeSystem && ((sysFlag && !updatedSys) || PROTECTED_PACKAGES.contains(pkg))) {
                 continue
             }
             if (!includeSystem && (pkg.startsWith("com.android.cts") || pkg.startsWith("com.google.android.overlay"))) {

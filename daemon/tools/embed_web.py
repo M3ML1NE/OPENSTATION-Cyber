@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import os
 import sys
 
@@ -33,7 +34,7 @@ def main():
 
     with open(out_hdr, "w", encoding="utf-8") as out:
         out.write("#pragma once\n#include <cstddef>\n#include <cstdint>\n#include <string_view>\n\nnamespace openstation::web_assets {\n\n")
-        out.write("struct Asset {\n    const char* path;\n    const char* mime;\n    const uint8_t* data;\n    size_t size;\n};\n\n")
+        out.write("struct Asset {\n    const char* path;\n    const char* mime;\n    const char* etag;\n    const uint8_t* data;\n    size_t size;\n};\n\n")
         for idx, (rel, mime, data) in enumerate(files):
             out.write(f"static const uint8_t asset_data_{idx}[] = {{\n")
             for i in range(0, len(data), 16):
@@ -45,7 +46,8 @@ def main():
 
         out.write("static const Asset ALL_ASSETS[] = {\n")
         for idx, (rel, mime, data) in enumerate(files):
-            out.write(f'    {{"/{rel}", "{mime}", asset_data_{idx}, {len(data)}}},\n')
+            etag = hashlib.sha256(data).hexdigest()[:16]
+            out.write(f'    {{"/{rel}", "{mime}", "\\"{etag}\\"", asset_data_{idx}, {len(data)}}},\n')
         out.write("};\n\n")
         out.write("inline const Asset* find(std::string_view req_path) {\n")
         out.write('    if (req_path == "/" || req_path.empty()) req_path = "/index.html";\n')

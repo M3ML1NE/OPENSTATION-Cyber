@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 2,
+  "apiVersion": 3,
+  "id": "alerts",
+  "name": "Оповещения 24/7",
+  "version": "1.0.0",
+  "author": "OpenStation",
+  "category": "Безопасность",
+  "icon": "/sprites/plugin.svg",
+  "uiMode": "alerts",
+  "builtin": true,
+  "description": "БПЛА, ракеты, сильный ветер и шторм: radar-map, open-meteo, RSS МЧС, строгая озвучка, LED и webhook.",
+  "assistantHint": "Спроси «какая сейчас тревога» — плагин проверит обстановку.",
+  "permissions": [
+    "assistant.announce",
+    "led.animation",
+    "led.indicator",
+    "storage.kv",
+    "net.outbound",
+    "net.local",
+    "http.route"
+  ],
+  "settingsSchema": [
+    { "key": "enabled", "label": "Мониторинг включён", "type": "bool", "default": true },
+    { "key": "pollSec", "label": "Интервал опроса, сек", "type": "number", "default": 45 },
+    { "key": "scope", "label": "Область: city или region", "type": "text", "default": "city" },
+    { "key": "city", "label": "Город", "type": "text", "default": "" },
+    { "key": "region", "label": "Регион", "type": "text", "default": "" },
+    { "key": "bpla", "label": "БПЛА", "type": "bool", "default": true },
+    { "key": "rocket", "label": "Ракеты", "type": "bool", "default": true },
+    { "key": "wind", "label": "Сильный ветер", "type": "bool", "default": true },
+    { "key": "sea_storm", "label": "Шторм на море", "type": "bool", "default": true },
+    { "key": "voice", "label": "Голосовое оповещение", "type": "bool", "default": true },
+    { "key": "chime", "label": "Сирена перед оповещением", "type": "bool", "default": true },
+    { "key": "led", "label": "LED-анимации и индикация", "type": "bool", "default": true },
+    { "key": "announce_clear", "label": "Озвучивать отбой", "type": "bool", "default": true },
+    { "key": "repeatMin", "label": "Повтор, мин", "type": "number", "default": 5 },
+    { "key": "windThresholdMs", "label": "Порог ветра, м/с", "type": "number", "default": 14 },
+    { "key": "waveThresholdM", "label": "Порог волны, м", "type": "number", "default": 1.5 },
+    { "key": "radiusKm", "label": "Радиус поиска, км", "type": "number", "default": 55 },
+    { "key": "mchsRssUrl", "label": "RSS МЧС (best-effort)", "type": "text", "default": "" },
+    { "key": "webhookToken", "label": "Токен webhook", "type": "secret", "default": "" }
+  ],
+  "actions": [
+    { "id": "check", "label": "Проверить сейчас", "runner": { "type": "native" } },
+    { "id": "ack", "label": "Подтвердить (тише)", "runner": { "type": "native" } },
+    { "id": "reset", "label": "Сбросить тревогу", "runner": { "type": "native" } },
+    { "id": "test_bpla", "label": "Тест БПЛА", "runner": { "type": "native" } },
+    { "id": "test_rocket", "label": "Тест ракеты", "runner": { "type": "native" } },
+    { "id": "test_wind", "label": "Тест ветра", "runner": { "type": "native" } },
+    { "id": "test_storm", "label": "Тест шторма", "runner": { "type": "native" } }
+  ],
+  "tools": [
+    {
+      "name": "check_safety_alerts",
+      "description": "Проверить текущий статус тревог (БПЛА, ракеты, ветер, шторм).",
+      "parameters": {},
+      "runner": { "type": "native" }
+    },
+    {
+      "name": "show_alert_visual",
+      "description": "Показать LED-анимацию тревоги: bpla, rocket, wind, sea_storm, clear.",
+      "parameters": {
+        "kind": { "type": "STRING", "description": "bpla | rocket | wind | sea_storm | clear" }
+      },
+      "required": ["kind"],
+      "runner": { "type": "native" }
+    }
+  ]
+}

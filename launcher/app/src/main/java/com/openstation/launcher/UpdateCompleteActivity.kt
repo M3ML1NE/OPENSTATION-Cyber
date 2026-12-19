@@ -1,6 +1,7 @@
 package com.openstation.launcher
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -26,6 +27,7 @@ class UpdateCompleteActivity : Activity() {
     private lateinit var orb: AliceOrbView
     private var closing = false
     private val prefs by lazy { getSharedPreferences("openstation_update_intro", MODE_PRIVATE) }
+    private val launcherPrefs by lazy { getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE) }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun background(color: Int, radius: Int, stroke: Int = Color.TRANSPARENT) = GradientDrawable().apply {
@@ -125,7 +127,28 @@ class UpdateCompleteActivity : Activity() {
         closing = true
         thread(isDaemon = true) {
             post("/api/setup/dismiss_ota_wizard", "{}")
-            runOnUiThread { if (!isFinishing) finish() }
+            val dismissed = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
+            val openWizard = WizardLaunchPolicy.shouldOpenWizard(
+                dismissed,
+                SetupWizardActivity.CURRENT_WIZARD_VER,
+                postOtaPending = false
+            )
+            if (openWizard) {
+                post("/api/setup/reset", "{}")
+                launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
+            }
+            runOnUiThread {
+                if (!isFinishing) {
+                    if (openWizard) {
+                        startActivity(Intent(this, SetupWizardActivity::class.java).apply {
+                            putExtra(SetupWizardActivity.EXTRA_MANUAL, false)
+                            putExtra(SetupWizardActivity.EXTRA_POST_OTA_VER, version)
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        })
+                    }
+                    finish()
+                }
+            }
         }
     }
     @Deprecated("Used by TV remotes on Android 9")

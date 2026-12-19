@@ -236,13 +236,18 @@ int connect_tcp(const std::string& host,
     }
 
     int last_err = ETIMEDOUT;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
     for (struct addrinfo* p : order) {
         if (aborted(abort_req)) {
             freeaddrinfo(res);
             err_out = "aborted";
             return -1;
         }
-        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int left_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count());
+        if (left_ms <= 0) break;
+        int fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
         if (fd < 0) {
             last_err = errno;
             continue;
@@ -261,7 +266,7 @@ int connect_tcp(const std::string& host,
             continue;
         }
 
-        int per_addr_ms = std::min(timeout_ms, 4000);
+        int per_addr_ms = std::min(left_ms, 4000);
         int pr = wait_fd(fd, POLLOUT, per_addr_ms, abort_req);
         if (pr > 0) {
             int so_err = 0;
@@ -379,7 +384,10 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     }
 
     std::string conn_err;
-    int fd = connect_tcp(u.host, u.port, std::max(1000, rem_ms()), req.abort_req, conn_err);
+    const std::string& tcp_host = !req.connect_host_override.empty()
+                                      ? req.connect_host_override
+                                      : (req.connect_host.empty() ? u.host : req.connect_host);
+    int fd = connect_tcp(tcp_host, u.port, std::max(1000, rem_ms()), req.abort_req, conn_err);
     if (fd < 0) {
         resp.error = conn_err;
         return resp;
@@ -484,7 +492,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             } else {
                 ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
                 if (n > 0) { off += static_cast<size_t>(n); continue; }
-                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+                if (n == 0) return false;
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
                 rc = MBEDTLS_ERR_SSL_WANT_WRITE;
             }
             int r = rem_ms();
@@ -497,13 +506,15 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
 
     auto read_some = [&](uint8_t* dst, size_t cap, int& err_code) -> int {
         err_code = 0;
+        short want_ev = POLLIN;
         while (!aborted(req.abort_req)) {
-            if (use_tls && mbedtls_ssl_get_bytes_avail(&ssl) == 0) {
+            if (use_tls && (want_ev == POLLOUT || mbedtls_ssl_get_bytes_avail(&ssl) == 0)) {
                 int r = rem_ms();
                 if (r <= 0) return 0; // timeout
-                int pr = wait_fd(fd, POLLIN, r, req.abort_req);
+                int pr = wait_fd(fd, want_ev, r, req.abort_req);
                 if (pr == 0) return 0;
                 if (pr < 0) { err_code = -1; return -1; }
+                want_ev = POLLIN;
             } else if (!use_tls) {
                 int r = rem_ms();
                 if (r <= 0) return 0;
@@ -515,7 +526,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             if (use_tls) {
                 int rc = mbedtls_ssl_read(&ssl, dst, cap);
                 if (rc > 0) return rc;
-                if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                if (rc == MBEDTLS_ERR_SSL_WANT_READ) { want_ev = POLLIN; continue; }
+                if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) { want_ev = POLLOUT; continue; }
                 if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0) return -2;
                 err_code = rc;
                 return -1;
@@ -538,11 +550,28 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     std::string host_hdr = u.host;
     if (u.explicit_port) host_hdr += ":" + std::to_string(u.port);
 
+    auto has_crlf = [](const std::string& s) {
+        for (unsigned char c : s) {
+            if (c == '\r' || c == '\n' || c == '\0') return true;
+        }
+        return false;
+    };
+    if (has_crlf(method) || has_crlf(u.target) || has_crlf(host_hdr)) {
+        resp.error = "Invalid control chars in HTTP request line";
+        cleanup();
+        return resp;
+    }
+
     bool has_ua = false;
     bool has_accept = false;
     bool has_ct = false;
     std::string extra_hdrs;
     for (const auto& [k, v] : req.headers) {
+        if (has_crlf(k) || has_crlf(v)) {
+            resp.error = "Invalid CR/LF in HTTP header";
+            cleanup();
+            return resp;
+        }
         std::string lk = to_lower_ascii(k);
         if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "accept-encoding") continue;
         if (lk == "user-agent") has_ua = true;
@@ -644,12 +673,44 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     const size_t cap = std::max<size_t>(4096, req.max_body_bytes);
     const size_t raw_cap = cap + 65536; // room for chunk headers
 
+    bool io_incomplete = false;
+    bool body_timed_out = false;
+    // Incremental O(N) chunked terminator tracker (replaces naive "\r\n0\r\n" substring scan)
+    size_t chunk_scan_pos = 0;
+    bool chunk_finished = false;
+    auto advance_chunk_scan = [&]() {
+        while (!chunk_finished) {
+            const size_t eol = body_raw.find("\r\n", chunk_scan_pos);
+            if (eol == std::string::npos) return;
+            std::string sz_line = body_raw.substr(chunk_scan_pos, eol - chunk_scan_pos);
+            const size_t semi = sz_line.find(';');
+            if (semi != std::string::npos) sz_line.resize(semi);
+            sz_line = trim_ws(sz_line);
+            if (sz_line.empty()) return;
+            char* endp = nullptr;
+            const unsigned long long csz = std::strtoull(sz_line.c_str(), &endp, 16);
+            if (!endp || endp == sz_line.c_str()) return;
+            if (csz == 0) {
+                // Zero-length final chunk: wait for trailing CRLF (or end of trailers "\r\n\r\n")
+                const size_t after_zero = eol + 2;
+                if (body_raw.size() >= after_zero + 2 &&
+                    body_raw[after_zero] == '\r' && body_raw[after_zero + 1] == '\n') {
+                    chunk_finished = true;
+                } else if (body_raw.find("\r\n\r\n", eol) != std::string::npos) {
+                    chunk_finished = true;
+                }
+                return;
+            }
+            const size_t next_chunk = eol + 2 + static_cast<size_t>(csz) + 2;
+            if (next_chunk < eol + 2 || body_raw.size() < next_chunk) return;
+            chunk_scan_pos = next_chunk;
+        }
+    };
     if (!no_body) {
         while (true) {
             if (is_chunked) {
-                if (body_raw.find("\r\n0\r\n") != std::string::npos ||
-                    body_raw.rfind("0\r\n\r\n", 0) == 0 ||
-                    body_raw.size() >= raw_cap) {
+                advance_chunk_scan();
+                if (chunk_finished || body_raw.size() >= raw_cap) {
                     break;
                 }
             } else if (content_len >= 0) {
@@ -660,7 +721,10 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 break;
             }
 
-            if (rem_ms() <= 0) break;
+            if (rem_ms() <= 0) {
+                body_timed_out = true;
+                break;
+            }
             int rerr = 0;
             int n = read_some(buf, sizeof(buf), rerr);
             if (n > 0) {
@@ -669,7 +733,12 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                     req.on_body_progress(body_raw.size());
                 continue;
             }
-            if (n == -2 || n == 0) break;
+            if (n == -2) break;
+            if (n == 0) {
+                body_timed_out = true;
+                break;
+            }
+            io_incomplete = true;
             break;
         }
     }
@@ -685,14 +754,20 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         } else if (!decoded.empty()) {
             resp.body = std::move(decoded);
             resp.truncated = true;
+            io_incomplete = true;
         } else {
             if (body_raw.size() > cap) {
                 body_raw.resize(cap);
                 resp.truncated = true;
             }
             resp.body = std::move(body_raw);
+            io_incomplete = true;
         }
     } else {
+        if (content_len >= 0 && static_cast<int64_t>(body_raw.size()) < content_len && body_raw.size() < cap) {
+            io_incomplete = true;
+            resp.truncated = true;
+        }
         if (content_len >= 0 && static_cast<size_t>(content_len) < body_raw.size()) {
             body_raw.resize(static_cast<size_t>(content_len));
         }
@@ -703,7 +778,12 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         resp.body = std::move(body_raw);
     }
 
-    resp.ok = (resp.status_code > 0);
+    if (body_timed_out && resp.error.empty()) {
+        resp.error = "HTTP body read timeout";
+    } else if (io_incomplete && resp.error.empty()) {
+        resp.error = "HTTP response truncated before completion";
+    }
+    resp.ok = (resp.status_code > 0 && !body_timed_out && (!io_incomplete || resp.body.size() >= cap));
     return resp;
 }
 
@@ -752,7 +832,18 @@ bool is_valid_utf8(const std::string& s) {
 HttpClientResponse http_perform(const HttpClientRequest& req) {
     HttpClientRequest cur = req;
     int max_redirs = std::clamp(req.max_redirects, 0, 10);
+    const auto total_deadline = std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(std::clamp(req.timeout_ms, 500, 180000));
     for (int hop = 0; hop <= max_redirs; ++hop) {
+        const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            total_deadline - std::chrono::steady_clock::now()).count();
+        if (left_ms <= 0) {
+            HttpClientResponse timeout_resp;
+            timeout_resp.final_url = cur.url;
+            timeout_resp.error = "HTTP request total timeout exceeded";
+            return timeout_resp;
+        }
+        cur.timeout_ms = static_cast<int>(std::max<int64_t>(500, left_ms));
         HttpClientResponse r = perform_single(cur);
         if (!r.ok) return r;
         if ((r.status_code == 301 || r.status_code == 302 || r.status_code == 303 ||
@@ -769,6 +860,8 @@ HttpClientResponse http_perform(const HttpClientRequest& req) {
                         to_lower_ascii(target.host) == to_lower_ascii(base.host) &&
                         target.port == base.port;
                     if (!same_origin) {
+                        cur.connect_host.clear();
+                        cur.connect_host_override.clear();
                         for (auto it = cur.headers.begin(); it != cur.headers.end();) {
                             std::string name = to_lower_ascii(it->first);
                             if (name == "authorization" || name == "proxy-authorization" ||
