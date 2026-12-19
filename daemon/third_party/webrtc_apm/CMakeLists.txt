@@ -279,11 +279,6 @@ else()
     list(APPEND _WEBRTC_SOURCES "${_w}/rtc_base/synchronization/rw_lock_posix.cc")
 endif()
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64|i[3-6]86")
-    list(APPEND _WEBRTC_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/x86_simd_fallback.cc")
-endif()
-
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     list(APPEND _WEBRTC_SOURCES
         "${_w}/common_audio/fir_filter_neon.cc"
