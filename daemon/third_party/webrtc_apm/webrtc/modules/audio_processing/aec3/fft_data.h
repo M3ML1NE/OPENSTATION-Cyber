@@ -64,7 +64,9 @@ struct FftData {
                                         im[kFftLengthBy2] * im[kFftLengthBy2];
       } break;
       case Aec3Optimization::kAvx2:
-        SpectrumAVX2(power_spectrum);
+        // No fft_data_avx2.cc in this tree. Same sum-of-squares as the default.
+        std::transform(re.begin(), re.end(), im.begin(), power_spectrum.begin(),
+                       [](float a, float b) { return a * a + b * b; });
         break;
 #endif
       default:

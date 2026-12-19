@@ -6259,6 +6259,13 @@ fi
         }
     } pcm_tap;
     pcm_tap.start(9851);
+    if (::access("/data/local/openstation/wakeword/wakeword", X_OK) == 0) {
+        spawn_detached({"/system/bin/sh", "-c",
+                        "pgrep -x wakeword >/dev/null 2>&1 || exec /data/local/openstation/wakeword/wakeword run "
+                        "-data /data/local/openstation/wakeword/data "
+                        "-negatives /data/local/openstation/wakeword/negatives.bin "
+                        "-listen :8780 >> /data/local/openstation/wakeword/wakeword.log 2>&1"});
+    }
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms, float raw_noise) {

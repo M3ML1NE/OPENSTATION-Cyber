@@ -60,7 +60,7 @@ class VectorMath {
         }
       } break;
       case Aec3Optimization::kAvx2:
-        SqrtAVX2(x);
+        std::for_each(x.begin(), x.end(), [](float& a) { a = sqrtf(a); });
         break;
 #endif
 #if defined(WEBRTC_HAS_NEON)
@@ -141,7 +141,8 @@ class VectorMath {
         }
       } break;
       case Aec3Optimization::kAvx2:
-        MultiplyAVX2(x, y, z);
+        std::transform(x.begin(), x.end(), y.begin(), z.begin(),
+                       std::multiplies<float>());
         break;
 #endif
 #if defined(WEBRTC_HAS_NEON)
@@ -191,7 +192,7 @@ class VectorMath {
         }
       } break;
       case Aec3Optimization::kAvx2:
-        AccumulateAVX2(x, z);
+        for (size_t i = 0; i < x.size(); ++i) z[i] += x[i];
         break;
 #endif
 #if defined(WEBRTC_HAS_NEON)

@@ -86,7 +86,7 @@ void ComputeErl(const Aec3Optimization& optimization,
       aec3::ErlComputer_SSE2(H2, erl);
       break;
     case Aec3Optimization::kAvx2:
-      aec3::ErlComputer_AVX2(H2, erl);
+      aec3::ErlComputer(H2, erl);
       break;
 #endif
 #if defined(WEBRTC_HAS_NEON)

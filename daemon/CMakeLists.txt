@@ -319,6 +319,8 @@ if(OPENSTATION_BUILD_TESTS)
             src/hw/webrtc_apm_filter.cpp
         )
         target_link_libraries(webrtc_apm_filter_test PRIVATE webrtc_apm m)
+        openstation_add_test(sinc_scalar_test tests/sinc_scalar_test.cpp)
+        target_link_libraries(sinc_scalar_test PRIVATE webrtc_apm m)
 
         if(ANDROID)
             openstation_add_test(audio_capture_test

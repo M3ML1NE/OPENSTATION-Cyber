@@ -35,16 +35,8 @@ FIRFilter* CreateFirFilter(const float* coefficients,
   FIRFilter* filter = nullptr;
 // If we know the minimum architecture at compile time, avoid CPU detection.
 #if defined(WEBRTC_ARCH_X86_FAMILY)
-  // x86 CPU detection required.
-  if (GetCPUInfo(kAVX2)) {
-    filter =
-        new FIRFilterAVX2(coefficients, coefficients_length, max_input_length);
-  } else if (GetCPUInfo(kSSE2)) {
-    filter =
-        new FIRFilterSSE2(coefficients, coefficients_length, max_input_length);
-  } else {
-    filter = new FIRFilterC(coefficients, coefficients_length);
-  }
+  // No fir_filter_avx2/sse .cc in this tree. Scalar FIRFilterC is the in-tree path.
+  filter = new FIRFilterC(coefficients, coefficients_length);
 #elif defined(WEBRTC_HAS_NEON)
   filter =
       new FIRFilterNEON(coefficients, coefficients_length, max_input_length);
